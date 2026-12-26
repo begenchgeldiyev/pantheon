@@ -1,0 +1,185 @@
+"""Scope public observations, suppress stale polls and queue cited changes."""
+import json
+import re
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+if __package__:
+    from . import hestia_jobs as jobs, hestia_state as state, hestia_memory as memory, hestia_access as access
+else:
+    import hestia_jobs as jobs
+    import hestia_state as state
+    import hestia_memory as memory
+    import hestia_access as access
+
+
+KEY=jobs.KEY
+DENIED=jobs.DENIED
+DEFAULT={'flights':21600,'concert':3600,'hotel':86400,'series':604800}
+
+
+def _init(db):
+    jobs._init(db)
+    db.execute('''CREATE TABLE IF NOT EXISTS watches(
+        account TEXT,forum TEXT,ref TEXT,topic TEXT,revision INTEGER,criteria TEXT,threshold INTEGER,
+        deadline INTEGER,cadence INTEGER,once_only INTEGER,next_at INTEGER,lease INTEGER,stopped INTEGER,
+        last_value INTEGER,announced TEXT,failures INTEGER,actor TEXT,message TEXT,
+        PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
+    db.execute('''CREATE TABLE IF NOT EXISTS initiatives(
+        account TEXT,forum TEXT,subject TEXT,occasion TEXT,at INTEGER,
+        PRIMARY KEY(account,forum,subject,occasion)) WITHOUT ROWID''')
+
+
+def _start(db,key,src,args,now):
+    fields={'criteria','threshold','deadline','once'}
+    if set(args) not in [fields,fields|{'cadence'}]:
+        return DENIED
+    criteria=args['criteria']
+    if type(criteria) is not dict or set(criteria) not in [{'kind','subjects'},{'kind','subjects','month'}]:
+        return DENIED
+    subjects=criteria['subjects']
+    if (criteria['kind'] not in DEFAULT or not isinstance(subjects,list) or not 1<=len(subjects)<=6 or
+            any(not isinstance(s,str) or not re.fullmatch('[a-z][a-z0-9_-]{0,63}',s) for s in subjects) or
+            ('month' in criteria and not re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])',criteria['month']))):
+        return DENIED
+    cadence=args.get('cadence',DEFAULT[criteria['kind']])
+    threshold=args['threshold']
+    if (type(cadence) is not int or not 300<=cadence<=2592000 or type(args['once']) is not bool or
+            type(args['deadline']) is not int or args['deadline']<=now or
+            (threshold is not None and (type(threshold) is not int or threshold<=0))):
+        return DENIED
+    ref=uuid4().hex
+    db.execute('INSERT INTO watches VALUES(?,?,?,?,1,?,?,?,?,?,?,NULL,0,NULL,NULL,0,?,?)',
+               (*key,ref,src['topic'],json.dumps(criteria),threshold,args['deadline'],cadence,args['once'],now,
+                src['actor'],src['message']))
+    return dict(status='ok',data=dict(ref=ref,revision=1))
+
+
+def manage(db,cmd,now):
+    try:
+        src=state.command(cmd)['source']
+        key=access._scope(src)
+        op,args,rev=cmd['op'],cmd['args'],cmd['revision']
+        with state.write(db):
+            _init(db)
+            grant=memory._active(db,key)
+            if not grant or src['epoch']!=grant['epoch'] or src['actor'] not in grant['pair'] or not jobs._open(db,key,src['topic']):
+                return DENIED
+            if state.claim_in_transaction(db,cmd)!='claimed':
+                return state.receipt(db,cmd)
+            outcome=DENIED
+            if op=='watch.start' and not rev:
+                outcome=_start(db,key,src,args,now)
+            elif op in ('watch.change','watch.stop'):
+                stop=op=='watch.stop'
+                state._fields(args,'ref' if stop else 'ref cadence')
+                ref=args['ref']
+                state._token(ref)
+                cadence=args.get('cadence',3600)
+                if type(cadence) is not int or not 300<=cadence<=2592000:
+                    raise ValueError('bad cadence')
+                changed=db.execute('UPDATE watches SET revision=revision+1,stopped=?,cadence=?,next_at=?,lease=NULL '
+                                   'WHERE '+KEY+' AND ref=? AND revision=? AND deadline>? AND (stopped=0 OR ?)',
+                                   (stop,cadence,now+cadence,*key,ref,rev,now,stop))
+                if changed.rowcount:
+                    if stop:
+                        db.execute('DELETE FROM reminders WHERE '+KEY+' AND plan=?',(*key,'watch:'+ref))
+                    outcome=dict(status='ok',data=dict(ref=ref,revision=rev+1))
+                else:
+                    outcome=jobs.CONFLICT
+            state.settle_in_transaction(db,cmd,outcome)
+            return outcome
+    except (ValueError,TypeError,KeyError):
+        return DENIED
+
+
+def polls(db,scope,now):
+    key=access._scope(scope)
+    with state.write(db):
+        _init(db)
+        grant=memory._active(db,key)
+        if not grant:
+            return []
+        rows=db.execute('SELECT ref,topic,revision,criteria FROM watches WHERE '+KEY+
+                        ' AND next_at<=? AND stopped=0 AND deadline>? AND (lease IS NULL OR lease<=?)',
+                        (*key,now,now,now-120)).fetchall()
+        ready=[]
+        for ref,topic,rev,criteria in rows:
+            if jobs._open(db,key,topic):
+                db.execute('UPDATE watches SET lease=? WHERE '+KEY+' AND ref=?',(now,*key,ref))
+                ready.append(dict(criteria=json.loads(criteria),source=dict(scope=scope,job=ref,revision=rev,
+                                  occurrence=now,epoch=grant['epoch'])))
+        return ready
+
+
+def _reliable(observation):
+    try:
+        url=observation['url']
+        parts=urlsplit(url)
+        return (type(observation['value']) is int and 0<=observation['value']<=state.MAX_INT and
+                isinstance(url,str) and len(url)<=240 and parts.scheme=='https' and parts.netloc==parts.hostname and
+                re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}',parts.hostname) and not re.search(r'\s',url) and
+                not parts.hostname.endswith(('.internal','.local','.localhost','.home','.lan')))
+    except (ValueError,TypeError,KeyError):
+        return False
+
+
+def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
+    key=access._scope(ref['scope'])
+    with state.write(db):
+        _init(db)
+        grant=memory._active(db,key)
+        where=KEY+' AND ref=? AND revision=? AND lease=? AND deadline>? AND stopped=0'
+        params=(*key,ref['job'],ref['revision'],ref['occurrence'],now)
+        row=db.execute('SELECT topic,threshold,cadence,once_only,last_value,announced,failures,deadline FROM watches WHERE '+where,params).fetchone()
+        if not grant or grant['epoch']!=ref['epoch'] or not row or not 0<=now-ref['occurrence']<120:
+            return DENIED
+        topic,threshold,cadence,once,last,announced,errors,deadline=row
+        if not jobs._open(db,key,topic):
+            return DENIED
+        if not _reliable(observation) or (threshold is not None and not observation['value']):
+            delay=cadence*2**min(5,errors+1)
+            db.execute('UPDATE watches SET next_at=?,lease=NULL,failures=failures+1 WHERE '+where,(now+delay,*params))
+            return dict(status='failed',data={})
+        value=observation['value']
+        change=str(value) if threshold is None else 'threshold'
+        significant=(last is not None and value!=last) if threshold is None else value<=threshold
+        plan='watch:'+ref['job']
+        pending=db.execute('SELECT ref FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,plan)).fetchone()
+        notify=significant and change!=announced
+        # A queued observation can expire before transport. Refresh only from
+        # fresh evidence, invalidating a worker that still has the old quote.
+        if pending:
+            db.execute('DELETE FROM reminders WHERE '+KEY+' AND ref=?',(*key,pending[0]))
+            notify=threshold is None or value<=threshold
+        if last!=value:
+            db.execute('UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan))
+        if notify:
+            body=f"Обновление: {value} — {observation['url']}"
+            jobs._insert(db,key,topic,now,min(deadline,now+cadence),body,plan)
+            announced=change
+        elif threshold is not None and value>threshold:
+            announced=None
+        db.execute('UPDATE watches SET last_value=?,announced=?,next_at=?,lease=NULL,failures=0,stopped=? WHERE '+where,
+                   (value,announced,now+cadence,bool(once and notify),*params))
+        return dict(status='ok',data=dict(queued=notify))
+
+
+def suggest(db,scope,idea,now):
+    key=access._scope(scope)
+    with state.write(db):
+        _init(db)
+        if (not memory._active(db,key) or not jobs._open(db,key,idea['topic']) or
+                idea['reason'] not in ('release','anniversary','opening','shared-interest') or
+                type(idea['expires']) is not int or not now<idea['expires']<=now+86400 or
+                not isinstance(idea['text'],str) or not 1<=len(idea['text'].strip())<=300):
+            return False
+        subject,occasion=idea['subject'],idea['occasion']
+        state._token(subject)
+        state._token(occasion)
+        if db.execute('SELECT 1 FROM initiatives WHERE '+KEY+' AND subject=? AND (occasion=? OR at>?)',
+                      (*key,subject,occasion,now-7*86400)).fetchone():
+            return False
+        db.execute('INSERT INTO initiatives VALUES(?,?,?,?,?)',(*key,subject,occasion,now))
+        jobs._insert(db,key,idea['topic'],now,idea['expires'],idea['text'],'idea:'+uuid4().hex)
+        return True

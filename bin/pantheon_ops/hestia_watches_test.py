@@ -1,0 +1,115 @@
+from contextlib import closing
+from pathlib import Path
+import tempfile
+import unittest
+
+import hestia_access as access
+import hestia_memory as memory
+import hestia_jobs as jobs
+import hestia_watches as watches
+from hestia_state import open_store
+
+
+class WatchTest(unittest.TestCase):
+    def setUp(self):
+        root=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db=self.enterContext(closing(open_store(root)))
+        self.scope=dict(account='fixture',forum='-100111')
+        access.configure(self.db,self.scope,pair=['123','456'],bot='789')
+        access.observe(self.db,self.scope,dict(kind='snapshot',count=3,members=['123','456','789'],
+                                               ticket=access.begin_check(self.db,self.scope)))
+        self.src=dict(self.scope,actor='123',message='12',update='21',topic='34',epoch=1)
+        memory.topic(self.db,self.scope,'34',21,name='Еда',opened=True)
+        self.criteria=dict(kind='flights',subjects=['tomsk','colombo'],month='2027-01')
+        self.cmd=dict(v=1,op='watch.start',source=self.src,revision=0,item='watch',
+                      args=dict(criteria=self.criteria,threshold=50000,deadline=900000,cadence=3600,once=False))
+        self.obs=dict(value=49000,url='https://example.org/flights')
+
+    def start(self):
+        return watches.manage(self.db,self.cmd,100)['data']
+
+    def poll(self,now):
+        rows=watches.polls(self.db,self.scope,now)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['criteria'],self.criteria)
+        return rows[0]['source']
+
+    def test_first_threshold_once(self):
+        ref=self.start()
+        self.assertEqual(self.start(),ref)
+        src=self.poll(100)
+        for _ in range(2):
+            watches.observe_watch(self.db,src,self.obs,101)
+        ready,=jobs.due(self.db,self.scope,102)
+        self.assertIn(self.obs['url'],ready['text'])
+        self.assertEqual(jobs.resolve(self.db,ready['source'],102)['topic'],'34')
+        watches.observe_watch(self.db,self.poll(3701),self.obs,3702)
+        self.assertEqual(len(jobs.due(self.db,self.scope,3702)),1)
+        stop=dict(self.cmd,op='watch.stop',revision=1,args=dict(ref=ref['ref']),
+                  source=dict(self.src,actor='456',message='15'))
+        self.assertEqual(watches.manage(self.db,stop,3703)['status'],'ok')
+        self.assertIsNone(jobs.resolve(self.db,ready['source'],3704))
+        self.assertEqual(watches.polls(self.db,self.scope,7400),[])
+
+    def test_watch_backoff_and_expiry(self):
+        self.start()
+        watches.observe_watch(self.db,self.poll(100),{},101)
+        self.assertEqual(jobs.due(self.db,self.scope,101),[])
+        self.assertEqual(watches.polls(self.db,self.scope,3701),[])
+        src=self.poll(800000)
+        self.assertEqual(watches.polls(self.db,self.scope,800001),[])
+        watches.observe_watch(self.db,src,dict(self.obs,value=60000),800002)
+        self.assertEqual(watches.polls(self.db,self.scope,800003),[])
+        self.assertEqual(watches.polls(self.db,self.scope,900000),[])
+        self.assertEqual(jobs.due(self.db,self.scope,900001),[])
+
+    def test_sent_price_not_repeated_and_outdated_offer_withdrawn(self):
+        from hestia_state import write
+        self.start()
+        watches.observe_watch(self.db,self.poll(100),self.obs,101)
+        ready,=jobs.due(self.db,self.scope,102)
+        with write(self.db):
+            self.assertTrue(jobs.submit(self.db,ready['source'],102))
+        watches.observe_watch(self.db,self.poll(3701),self.obs,3702)
+        self.assertEqual(jobs.due(self.db,self.scope,3703),[])
+        for at,price in [(7400,55000),(11100,49000),(14800,48000)]:
+            watches.observe_watch(self.db,self.poll(at),dict(self.obs,value=price),at+1)
+        updated,=jobs.due(self.db,self.scope,14802)
+        self.assertIn('48000',updated['text'])
+        self.assertNotIn('49000',updated['text'])
+
+    def test_zero_placeholder_is_not_a_free_flight(self):
+        self.start()
+        watches.observe_watch(self.db,self.poll(100),dict(self.obs,value=0),101)
+        self.assertEqual(jobs.due(self.db,self.scope,102),[])
+
+    def test_terminal_goal_can_be_stopped_before_transport(self):
+        self.cmd['args']['once']=True
+        ref=self.start()
+        watches.observe_watch(self.db,self.poll(100),self.obs,101)
+        ready,=jobs.due(self.db,self.scope,102)
+        self.assertEqual(watches.polls(self.db,self.scope,3800),[])
+        stop=dict(self.cmd,op='watch.stop',revision=1,args=dict(ref=ref['ref']),source=dict(self.src,message='13'))
+        self.assertEqual(watches.manage(self.db,stop,103)['status'],'ok')
+        self.assertIsNone(jobs.resolve(self.db,ready['source'],104))
+
+    def test_edited_cadence_invalidates_previous_poll(self):
+        ref=self.start()
+        old=self.poll(100)
+        change=dict(self.cmd,op='watch.change',args=dict(ref=ref['ref'],cadence=7200),revision=1,
+                    source=dict(self.src,actor='456',message='13'))
+        self.assertEqual(watches.manage(self.db,change,103)['status'],'ok')
+        self.assertNotEqual(watches.observe_watch(self.db,old,self.obs,104)['status'],'ok')
+        self.assertEqual(jobs.due(self.db,self.scope,105),[])
+        self.assertEqual(watches.polls(self.db,self.scope,3700),[])
+        self.assertEqual(self.poll(7400)['revision'],2)
+
+    def test_initiative_at_night(self):
+        now=18*3600  # 01:00 in Tomsk
+        idea=dict(topic='34',subject='cinema',occasion='premiere',reason='release',text='Вышел фильм',expires=now+3600)
+        for invalid in [dict(idea,reason='timer'),dict(idea,topic='98'),dict(idea,expires=now)]:
+            self.assertFalse(watches.suggest(self.db,self.scope,invalid,now))
+        self.assertTrue(watches.suggest(self.db,self.scope,idea,now))
+        self.assertFalse(watches.suggest(self.db,self.scope,dict(idea,text='Новый фильм'),now+1))
+        self.assertEqual(len(jobs.due(self.db,self.scope,now+1)),1)
+        self.assertEqual(jobs.due(self.db,self.scope,now+3601),[])

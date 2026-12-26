@@ -55,6 +55,7 @@ CONFLICT=dict(status='conflict',data={})
 def _init(db):
     db.execute('''CREATE TABLE IF NOT EXISTS reminder_plans(
         account TEXT,forum TEXT,ref TEXT,detail TEXT NOT NULL,offsets TEXT,version INTEGER NOT NULL,
+        scheduled_at INTEGER NOT NULL,pruned_at INTEGER NOT NULL,
         PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
     db.execute('''CREATE TABLE IF NOT EXISTS reminders(
         account TEXT,forum TEXT,ref TEXT,revision INTEGER NOT NULL,topic TEXT NOT NULL,
@@ -70,8 +71,9 @@ def _insert(db,key,topic,at,expires,body,plan=None,revision=1):
                    (*key,topic,at,body)).fetchone()
     if row and (not plan or not row[2] or row[2]==plan):
         if plan and not row[2]:
-            db.execute('UPDATE reminders SET plan=?,expires=?,batch=NULL WHERE '+KEY+' AND ref=?',
-                       (plan,expires,*key,row[0]))
+            db.execute('UPDATE reminders SET plan=?,revision=?,expires=?,batch=NULL WHERE '+KEY+' AND ref=?',
+                       (plan,revision,expires,*key,row[0]))
+            return dict(ref=row[0],revision=revision)
         return dict(ref=row[0],revision=row[1])
     ref=uuid4().hex
     epoch=access.current(db,dict(account=key[0],forum=key[1]))['epoch']
@@ -79,17 +81,21 @@ def _insert(db,key,topic,at,expires,body,plan=None,revision=1):
     return dict(ref=ref,revision=revision)
 
 
+def occurrences(plan,offsets,scheduled_at):
+    if plan['cancelled']:
+        return
+    for at in times(plan,offsets):
+        if at>scheduled_at:
+            expires=plan['start'] if plan['kind'] in ('flight','cinema','restaurant') else max(plan['start'],at+3600)
+            yield at,expires
+
+
 def _schedule(db,key,plan,offsets,now):
     # Keep submission evidence, but detach even submitted members from the
     # old batch. A final transport check requires the full original membership.
     db.execute('UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan['ref']))
     db.execute('DELETE FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,plan['ref']))
-    if plan['cancelled']:
-        return
-    for at in times(plan,offsets):
-        if at<=now:
-            continue
-        expires=plan['start'] if plan['kind'] in ('flight','cinema','restaurant') else max(plan['start'],at+3600)
+    for at,expires in occurrences(plan,offsets,now):
         _insert(db,key,plan['topic'],at,expires,plan['title'],plan['ref'],plan['revision'])
 
 
@@ -106,9 +112,11 @@ def sync_event(db,previous,current):
             raise ValueError('stale plan')
     if current['revision']!=(previous['revision']+1 if previous else 1):
         raise ValueError('invalid plan revision')
-    db.execute('INSERT INTO reminder_plans VALUES(?,?,?,?,NULL,1) ON CONFLICT(account,forum,ref) '
-               'DO UPDATE SET detail=excluded.detail,version=version+1',(*key,ref,json.dumps(current)))
-    _schedule(db,key,current,json.loads(row[1]) if row and row[1] else None,int(time.time()))
+    now=int(time.time())
+    db.execute('INSERT INTO reminder_plans VALUES(?,?,?,?,NULL,1,?,0) ON CONFLICT(account,forum,ref) '
+               'DO UPDATE SET detail=excluded.detail,version=version+1,scheduled_at=excluded.scheduled_at,pruned_at=0',
+               (*key,ref,json.dumps(current),now))
+    _schedule(db,key,current,json.loads(row[1]) if row and row[1] else None,now)
 
 
 def _open(db,key,topic):
@@ -152,7 +160,8 @@ def _apply(db,cmd,now,key):
         plan=row and json.loads(row[0])
         if not plan or row[1]!=revision or plan['cancelled'] or _fenced(db,key,ref):
             return CONFLICT
-        db.execute('UPDATE reminder_plans SET offsets=?,version=version+1 WHERE '+KEY+' AND ref=?',(json.dumps(offsets),*key,ref))
+        db.execute('UPDATE reminder_plans SET offsets=?,version=version+1,scheduled_at=?,pruned_at=0 WHERE '+KEY+
+                   ' AND ref=?',(json.dumps(offsets),now,*key,ref))
         revision+=1
         _schedule(db,key,plan,offsets,now)
     else:
@@ -232,6 +241,10 @@ def due(db,scope,now):
         if not grant:
             return []
         epoch=grant['epoch']
+        # Recovery must distinguish intentionally retired occurrences from
+        # lost work, even if the backup is verified long after the event.
+        db.execute('UPDATE reminder_plans SET pruned_at=max(pruned_at,?) WHERE '+KEY+
+                   ' AND ref IN (SELECT plan FROM reminders WHERE '+KEY+' AND expires<=?)',(now,*key,*key,now))
         db.execute('DELETE FROM reminders WHERE '+KEY+' AND expires<=?',(*key,now))
         pending=db.execute('SELECT id,occurrence FROM reminder_batches WHERE '+KEY+' AND id IN '
                            '(SELECT batch FROM reminders WHERE submitted=0)',key).fetchall()

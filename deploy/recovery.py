@@ -22,18 +22,14 @@ SHARED_TABLES = 'receipts forum_access roster_checks topics facts derived forgot
 HERMES_TABLES = 'receipts fixed_calendar owned_events writes'.split()
 
 
-def check_pending_calendar(db, expected):
-    # Use the same command validation and receipt keys as the private helpers.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
-    try:
-        from pantheon_ops import hestia_calendar, hestia_state
-    finally:
-        sys.path.pop(0)
+def check_pending_calendar(db, expected, hestia_calendar, hestia_state):
     writes = {identity:(provider,etag,start,end) for identity,provider,etag,start,end in db.execute(
         'SELECT identity,provider_id,etag,starts,ends FROM hermes.writes')}
     submitted = {r[0] for r in db.execute("SELECT identity FROM hermes.receipts WHERE phase='submitted'")}
     if submitted != writes.keys():
         raise ValueError('incomplete calendar write evidence')
+    fences = {(a,f,r):identity for a,f,r,identity in db.execute(
+        'SELECT account,forum,ref,fence FROM shared_events WHERE fence IS NOT NULL')}
     for identity, ref, raw, phase, fingerprint, remote, remote_fingerprint, outcome in db.execute('''
             SELECT c.identity,c.ref,c.pending,s.phase,s.fingerprint,h.phase,h.fingerprint,h.outcome
             FROM calendar_requests c JOIN main.receipts s USING(identity)
@@ -50,8 +46,7 @@ def check_pending_calendar(db, expected):
         if cmd['revision'] != expected.get(key,(0,False))[0]:
             raise ValueError('unexpected shared calendar revision')
         if op != 'create':
-            fence = db.execute('SELECT fence FROM shared_events WHERE account=? AND forum=? AND ref=?',key).fetchone()
-            if args['ref'] != ref or fence != (identity,):
+            if args['ref'] != ref or fences.pop(key,None) != identity:
                 raise ValueError('missing calendar fence')
         if remote == 'submitted':
             provider, etag, start, end = writes.pop(identity)
@@ -66,9 +61,65 @@ def check_pending_calendar(db, expected):
                 expected[key] = (revision,op=='cancel')
     if writes:
         raise ValueError('orphaned calendar write')
+    # A provider conflict retires the request but deliberately leaves the
+    # event blocked. Only matching final receipts can explain such a fence.
+    for identity in fences.values():
+        row = db.execute('''SELECT s.outcome FROM main.receipts s JOIN hermes.receipts h
+            USING(identity,fingerprint) WHERE identity=? AND s.phase='settled'
+            AND h.phase='settled' AND s.outcome=h.outcome''',(identity,)).fetchone()
+        if not row or json.loads(row[0]) != hestia_calendar.result('conflict'):
+            raise ValueError('orphaned calendar fence')
+
+
+def check_reminders(db, published, jobs, state):
+    # Reconstruct the schedule at its last change, not at restore time. Only
+    # a committed pruning pass can explain a missing expired occurrence.
+    expected = {}
+    plans = {}
+    for a,f,r,detail,offsets,version,scheduled,pruned in db.execute('''
+            SELECT account,forum,ref,detail,offsets,version,scheduled_at,pruned_at FROM reminder_plans'''):
+        key = (a,f,r)
+        plan = plans[key] = json.loads(detail)
+        if plan != published.get(key) or version < plan['revision']:
+            raise ValueError('inconsistent shared reminder plan')
+        rules = json.loads(offsets) if offsets is not None else None
+        for at,expires in jobs.occurrences(plan,rules,scheduled):
+            if expires > pruned:
+                expected[key,at] = (plan['revision'],plan['topic'],plan['title'],expires)
+    if plans.keys() != published.keys():
+        raise ValueError('missing shared reminder plans')
+    for a,f,r,at,revision,topic,body,expires,batch,submitted in db.execute('''
+            SELECT account,forum,plan,at,revision,topic,body,expires,batch,submitted FROM reminders
+            WHERE plan IS NOT NULL AND plan NOT LIKE 'watch:%' AND plan NOT LIKE 'idea:%' '''):
+        if submitted and batch is None:
+            continue  # Retained evidence detached by a later plan revision.
+        if expected.pop(((a,f,r),at),None) != (revision,topic,body,expires):
+            raise ValueError('unexpected calendar reminder')
+        if batch is not None:
+            row = db.execute('''SELECT epoch,occurrence FROM reminder_batches
+                WHERE account=? AND forum=? AND id=?''',(a,f,batch)).fetchone()
+            if not row:
+                raise ValueError('missing calendar reminder batch')
+            source = dict(scope=dict(account=a,forum=f),job=batch,revision=1,epoch=row[0],occurrence=row[1])
+            identity,_ = state._keys(dict(v=1,source=source,op='output',item='part:0',revision=0,args={}))
+            receipt = db.execute('SELECT phase,outcome FROM receipts WHERE identity=?',(identity,)).fetchone()
+            # A revocation can settle the claim as denied on either side of
+            # submission. The job flag records which side won the race.
+            if receipt and receipt[0]=='settled' and json.loads(receipt[1])==dict(status='denied',data={}):
+                continue
+            if submitted != bool(receipt and receipt[0] in ('submitted','settled')):
+                raise ValueError('inconsistent calendar reminder submission')
+    if expected:
+        raise ValueError('missing calendar reminders')
 
 
 def shared_tables(root: Path, files: dict) -> dict:
+    # Use the same scheduling, validation and receipt keys as the private helpers.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
+    try:
+        from pantheon_ops import hestia_calendar, hestia_jobs, hestia_state
+    finally:
+        sys.path.pop(0)
     # Compare copies from the same sealed point. SQLite may recover a rollback
     # journal or rebuild a WAL index; never do that in the original capture.
     counts = {}
@@ -103,10 +154,7 @@ def shared_tables(root: Path, files: dict) -> dict:
                 # request and a matching successful Hermes receipt.
                 published = {(a,f,r):dict(json.loads(detail),account=a,forum=f,ref=r,revision=v)
                              for a,f,r,v,detail in db.execute('SELECT account,forum,ref,revision,detail FROM shared_events')}
-                plans = {(a,f,r):json.loads(detail) for a,f,r,detail in db.execute(
-                    'SELECT account,forum,ref,detail FROM reminder_plans')}
-                if plans != published:
-                    raise ValueError('inconsistent shared reminder plans')
+                check_reminders(db,published,hestia_jobs,hestia_state)
                 confirmed = set()
                 for outcome, in db.execute('''SELECT h.outcome FROM hermes.receipts h JOIN main.receipts s
                         USING(identity,fingerprint) WHERE s.phase='settled' AND h.phase='settled' AND s.outcome=h.outcome'''):
@@ -120,7 +168,7 @@ def shared_tables(root: Path, files: dict) -> dict:
                     expected[key] = (event['revision'],event['cancelled'])
                 owned = {(a,f,r):(v,c) for a,f,r,v,c in db.execute(
                     'SELECT account,forum,ref,revision,cancelled FROM hermes.owned_events')}
-                check_pending_calendar(db, expected)
+                check_pending_calendar(db,expected,hestia_calendar,hestia_state)
                 if expected != owned:
                     raise ValueError('inconsistent shared calendar snapshot')
         except (sqlite3.Error, KeyError, TypeError, ValueError) as error:

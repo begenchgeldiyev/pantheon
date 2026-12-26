@@ -161,6 +161,13 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(len(self.call('list')['data']['items']),1)
         self.assertEqual(jobs.due(self.db,self.scope,self.now+100000),[])
 
+    def test_matching_manual_job_adopts_moved_event_revision(self):
+        self.sync(None,self.plan)
+        self.call('create',at=self.now+10400,text='Кино')
+        self.sync(self.plan,dict(self.plan,start=self.now+14000,end=self.now+15000,revision=2))
+        item,=self.call('list')['data']['items']
+        self.assertEqual((item['plan'],item['revision']),('film',2))
+
     def test_simultaneous_regular_reminders_keep_their_own_topic(self):
         self.call('create',at=self.now+10,text='Ключи')
         self.call('create',13,topic='72',at=self.now+10,text='Билеты')

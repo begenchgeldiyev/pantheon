@@ -121,6 +121,113 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(ValueError):
             inventory(self.snapshot)
 
+    def move(self,db,start):
+        epoch = access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)['epoch']
+        cmd = self.cmd('calendar.move',ref=self.ref,start=start,end=start+600,zone='Asia/Tomsk')
+        return dict(cmd,revision=1,source=dict(self.origin,message='102',epoch=epoch))
+
+    def test_move_lost_before_hermes_must_not_leave_an_orphan_fence(self):
+        with closing(state.open_store(self.shared)) as db:
+            move = self.move(db,600)
+            self.assertEqual(calendar._reserve(db,move,'move')['ref'],self.ref)
+            inventory(self.snapshot)
+            db.execute('DELETE FROM calendar_requests')
+            self.assertEqual(calendar.reconcile(db,self.scope,move['source']['epoch'],self.fail),0)
+            self.assertEqual(state.receipt(db,move)['status'],'unknown')
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+            self.assertTrue(calendar.event(db,self.scope,self.ref)['fenced'])
+
+    def future_cinema(self,db,now):
+        move = self.move(db,now+9000)
+        provider = hermes.GoogleCalendar('fixture',self.google)
+        with closing(state.open_store(self.private)) as private, patch('time.time',return_value=now):
+            outcome = calendar.calendar(db,move,lambda r:hermes.execute(private,r,provider,authority=db))
+        self.assertEqual(outcome['status'],'ok')
+        return move['source']
+
+    def test_future_job_required_even_when_plan_and_event_match(self):
+        now = int(datetime.now(UTC).timestamp())
+        with closing(state.open_store(self.shared)) as db:
+            self.future_cinema(db,now)
+            inventory(self.snapshot)
+        for mutation in ('DELETE FROM reminders','UPDATE reminders SET submitted=1',
+                         'UPDATE reminders SET revision=1','UPDATE reminders SET at=at+1',
+                         'UPDATE reminders SET expires=at',"UPDATE reminders SET topic='77'"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                copy = Path(temp)/'capture'
+                shutil.copytree(self.snapshot,copy)
+                with closing(state.open_store(copy/'pantheon/hestia')) as db:
+                    self.assertEqual(db.execute(mutation+' WHERE plan=?',(self.ref,)).rowcount,1)
+                with self.assertRaises(ValueError):
+                    inventory(copy)
+
+    def test_missed_unexpired_job_required_but_not_past_offsets_or_disabled_jobs(self):
+        now = int(datetime.now(UTC).timestamp())
+        with closing(state.open_store(self.shared)) as db:
+            source = self.future_cinema(db,now-6000)
+            def rules(version,offsets):
+                cmd = self.cmd('reminder.rules',ref=self.ref,offsets=offsets)
+                cmd.update(source=dict(source,message=str(200+version)),revision=version)
+                self.assertEqual(jobs.manual(db,cmd,now)['status'],'ok')
+                inventory(self.snapshot)
+            inventory(self.snapshot)
+            self.assertEqual(db.execute('DELETE FROM reminders WHERE plan=?',(self.ref,)).rowcount,1)
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+            rules(2,[3600,1200,1200])
+            self.assertEqual(db.execute('SELECT at FROM reminders WHERE plan=?',(self.ref,)).fetchall(),[(now+1800,)])
+            rules(3,[])
+            self.assertEqual(jobs.due(db,self.scope,now+1800),[])
+
+    def test_submitted_calendar_job_needs_receipt_until_expiry(self):
+        now = int(datetime.now(UTC).timestamp())
+        with closing(state.open_store(self.shared)) as db:
+            self.future_cinema(db,now-6000)
+            job, = jobs.due(db,self.scope,now)
+            cmd = dict(self.cmd('output',topic='general',part=dict(kind='text',text=job['text'])),
+                       source=job['source'],item='part:0')
+            state.claim(db,cmd)
+            with state.write(db):
+                state.submit_in_transaction(db,cmd)
+                self.assertTrue(jobs.submit(db,job['source'],now))
+            inventory(self.snapshot)
+            self.assertEqual(jobs.due(db,self.scope,now),[])
+            db.execute('DELETE FROM receipts WHERE identity=?',(state._keys(cmd)[0],))
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+
+    def test_revocation_after_claim_keeps_unsubmitted_reminder_for_digest(self):
+        now = int(datetime.now(UTC).timestamp())
+        with closing(state.open_store(self.shared)) as db:
+            self.future_cinema(db,now-6000)
+            job, = jobs.due(db,self.scope,now)
+            cmd = dict(self.cmd('output',topic='general',part=dict(kind='text',text=job['text'])),
+                       source=job['source'],item='part:0')
+            state.claim(db,cmd)
+            access.controls(db,self.scope,owner_paused=True,calendar_enabled=True)
+            state.settle(db,cmd,calendar.result('denied'))
+            inventory(self.snapshot)
+            access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)
+            new, = jobs.due(db,self.scope,now)
+            self.assertNotEqual(new['source']['job'],job['source']['job'])
+            self.assertEqual(new['text'],job['text'])
+            with patch('time.time',return_value=now+3000):
+                self.assertEqual(jobs.due(db,self.scope,now+3000),[])
+                inventory(self.snapshot)
+
+    def test_external_change_keeps_a_settled_conflict_fenced(self):
+        with closing(state.open_store(self.shared)) as db, closing(state.open_store(self.private)) as private:
+            self.event['etag'] = 'external'
+            provider = hermes.GoogleCalendar('fixture',self.google)
+            result = calendar.calendar(db,self.move(db,600),lambda r:hermes.execute(private,r,provider,authority=db))
+            self.assertEqual(result['status'],'conflict')
+            self.assertTrue(calendar.event(db,self.scope,self.ref)['fenced'])
+            inventory(self.snapshot)
+            private.execute('DELETE FROM receipts WHERE identity=?',db.execute('SELECT fence FROM shared_events').fetchone())
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+
     def test_missing_ownership_receipts_and_divergent_cancellation_block_sealing(self):
         with closing(state.open_store(self.private)) as db:
             db.execute('UPDATE owned_events SET cancelled=1')

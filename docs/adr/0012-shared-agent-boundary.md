@@ -1,0 +1,3 @@
+# Run the shared agent in the same gateway with separate authority
+
+Hestia serves two people through the existing Telegram bot, whereas the household serves one owner. A second gateway would require another inbound router and duplicated operations, so keep one Telegram consumer but bind Hestia to one forum, with separate state and no general access to household tools, sessions or destinations. Enforce the only crossings outside the model: owner controls through Zeus's private chat and limited calendar operations through Hermes; this trusts the gateway and its operator, not conversation text or a separate session key as a security boundary.

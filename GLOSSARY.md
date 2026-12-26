@@ -17,6 +17,34 @@ _Avoid_: gods directory, template set, agent list
 Hermes or Seneca as seen from Zeus's routing role: a target he hands work to. Zeus himself is never a specialist.
 _Avoid_: subagent, worker, child agent
 
+**Shared agent**:
+An agent, such as Hestia, that serves both participants as equals while keeping its memory separate from the household's. It can request specific calendar help from Hermes without sharing conversation histories.
+_Avoid_: group Zeus
+
+**Participant**:
+One of the two people the shared agent assists. Both can make requests, but only the owner manages the agent and grants access to the owner's private data through a private conversation with Zeus.
+_Avoid_: guest, secondary user
+
+**Topic context**:
+The current conversation in one topic of the shared chat. It stays separate from conversations in other topics.
+_Avoid_: shared history
+
+**Shared memory**:
+What the shared agent remembers for both participants across topics, such as preferences and agreed plans. It is separate from the household's memory.
+_Avoid_: group transcript, household memory
+
+**Shared event**:
+A calendar event created through the shared agent for both participants. An event created elsewhere remains outside this category even if both participants attend.
+_Avoid_: any event attended by both participants
+
+**Shared watch**:
+A standing request from either participant to check public information for a change that matters to them. Either participant can end it.
+_Avoid_: shared reminder, portfolio monitor
+
+**Shared budget**:
+The spending record for both participants, covering all purchases they report in the shared chat, including personal purchases. It tracks who paid and what they bought without implying that either participant owes the other money.
+_Avoid_: joint purchases only, debt ledger
+
 **Parked**:
 A persona, with its retained history, for an agent that is not configured and is not a hand-off target (Athena, Heracles, Aphrodite).
 _Avoid_: disabled, inactive, archived, removed
@@ -58,6 +86,10 @@ An isolated agent for a non-owner user, named after that user's numeric Telegram
 _Avoid_: guest agent, user god
 
 ## Reminders
+
+**Shared reminder**:
+A reminder for both participants in the topic where either of them requested it or made the plan it concerns.
+_Avoid_: personal reminder
 
 **Wrapper** vs **impl**:
 The per-agent script that pins one agent id and execs the real helper; `bin/remind-impl/remind*` are those real helpers, which take the agent id as their first argument.
@@ -118,7 +150,7 @@ _Avoid_: delivered (as a synonym for sent), success
 ## Operations
 
 **Model profile**:
-A choice of subscription, model and reasoning level for the household or an individual god. Each god uses one active profile at a time.
+A choice of subscription, model and reasoning level for the household, an individual god or the shared agent. Each agent uses one active profile at a time.
 _Avoid_: subscription, visitor profile
 
 **Tracked subscription**:

@@ -14,10 +14,18 @@ const accountId = 'fixture';
 const chat = {type:'supergroup', is_forum:true, id:-1001234567};
 const sessionKey = `agent:hestia:telegram:group:${chat.id}:topic:34`;
 const message = {message_id:21, chat, from:{id:123, is_bot:false}, text:'Еда'};
+const binding = {agentId:'hestia',match:{channel:'telegram',accountId,peer:{kind:'group',id:String(chat.id)}}};
+const shared = {agents:{entries:{zeus:{},hestia:{}}},bindings:[binding]};
 
 // Expose the native callback factory without substituting its authorization path.
 registerHooks({load(url, context, next) {
   const result = next(url, context);
+  if (url.endsWith('/agent-runner-run-CNAUVUvb.mjs')) {
+    const source=String(result.source).replace('await claimPendingAgentQuestionAnswerFromCaller(',
+      'await globalThis.fixtureAnswer(');
+    assert.ok(source.includes('await globalThis.fixtureAnswer('));
+    return {...result,source:`${source}\nexport {runReplyQuestionInput};`};
+  }
   if (url.endsWith('/session-restart-resume-DiaH0kcx.mjs')) {
     // Replace the gateway's login and event sink, retaining native store
     // discovery, target resolution, marker ownership and failure settlement.
@@ -53,6 +61,9 @@ test('membership: request updates about other users as well as the bot', async (
 });
 
 test('pre-buffer admission: neither polling nor webhook stores denied media; a post-turn hook is too late', async t => {
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
+  setConfig(shared);
+  t.after(clear);
   const {r: setRuntime} = await load('runtime-f0I8QO6W');
   const {n: monitor} = await load('transport-status-BFEwY-mj');
   const stored = [], observed = [], errors = [];
@@ -79,12 +90,18 @@ test('pre-buffer admission: neither polling nor webhook stores denied media; a p
     await ingress.admit({...denied, update_id:44});
     await ingress.admit({...denied, update_id:45}, {facts:{eventId:'45', laneKey:'fake'}});
     delete globalThis[gate];
-    await assert.rejects(ingress.admit({...denied, update_id:46}), /admission unavailable/);
+    await ingress.admit({...denied, update_id:46});
+    await ingress.admit({...unrelated, update_id:47});
+    await ingress.admit({update_id:48,message:{...message,chat:{type:'group',id:-999}}});
+    await ingress.admit({update_id:49,callback_query:{id:'button',from:message.from,message,data:'fixture'}});
+    await ingress.admit({...change,update_id:50});
+    setConfig({agents:{entries:{zeus:{}}}});
+    await ingress.admit({...unrelated,update_id:51});
     await ingress.waitForIdle();
   } finally { await ingress.stop(); }
   assert.deepEqual(errors, []);
-  assert.deepEqual(stored, [43]);
-  assert.deepEqual(observed, [denied, change, unrelated, {...denied, update_id:44},
+  assert.deepEqual(stored, [43,47,48,51]);
+  assert.deepEqual(observed, [denied, change, {...denied, update_id:44},
     {...denied, update_id:45}].map(u => [accountId, u]));
 });
 
@@ -120,11 +137,17 @@ test('General and a future topic are distinct from an ordinary group', async () 
   assert.deepEqual(thread({...message, chat:{type:'group', id:-45}}), {scope:'none'});
 });
 
-test('native final and queued sending hooks can cancel independently', async () => {
+test('native final and queued sending hooks can cancel independently', async t => {
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
+  setConfig(shared);
+  t.after(clear);
+  const gate=Symbol.for('pantheon.telegram.outbound');
+  globalThis[gate]=async()=>true;
+  t.after(()=>{delete globalThis[gate];});
   const {n: final, t: queued} = await load('deliver-hooks-C_IGrVxf');
   const seen = [];
   const payload = {text:'fixture'};
-  const context = {channelId:'telegram', accountId, sessionKey};
+  const context = {channelId:'telegram', accountId, sessionKey,conversationId:String(chat.id)};
   const hooks = {
     hasHooks: name => name === 'reply_payload_sending',
     runReplyPayloadSending(event, ctx) { seen.push([event.kind, ctx.sessionKey]); return {cancel:true}; },
@@ -136,6 +159,67 @@ test('native final and queued sending hooks can cancel independently', async () 
     accountId, sessionKey, to:String(chat.id), threadId:34});
   assert.equal(send.cancelled, true);
   assert.deepEqual(seen, [['final', sessionKey], [String(chat.id), 34, accountId]]);
+});
+
+test('native final and queued batches suppress missing, failed and throwing checks before transport', async t => {
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
+  const {C:activate}=await load('runtime-Dn2DfHFr');
+  const {t:empty}=await load('registry-empty-zFwjoaX9');
+  const {t:runner}=await load('hooks-D0igLe1v');
+  const {t:prepare}=await load('deliver-prepare-DzGX9sJ5');
+  const gate=Symbol.for('pantheon.telegram.outbound');
+  const registry=empty();
+  registry.channels.push({plugin:{id:'telegram',meta:{},config:{},capabilities:{chatTypes:['group']},
+    outbound:{deliveryMode:'direct',sendText:assert.fail}}});
+  activate(registry);
+  setConfig(shared);
+  t.after(()=>{delete globalThis[gate];clear();activate(empty());});
+  async function batch(key, to, phase, hookRunner) {
+    const context={channelId:'telegram',accountId,sessionKey:key,conversationId:to};
+    const result=await prepare({cfg:shared,channel:'telegram',accountId,to,session:{key},threadId:34,
+      payloads:[{text:'fixture'}],replyPayloadSendingHook:phase==='final'?
+        {kind:'final',channel:'telegram',sessionKey:key,context}:undefined},{hookRunner});
+    return result.entries.map(e=>e.status);
+  }
+  const denied=async()=>{throw new Error('permission service unavailable');};
+  for (const phase of ['final','queued']) {
+    delete globalThis[gate];
+    const target=String(chat.id);
+    assert.deepEqual(await batch('agent:zeus:main','123',phase,runner(registry)),['accepted']);
+    for (const reject of [undefined,denied,async()=>false,async()=>undefined]) {
+      globalThis[gate]=reject;
+      assert.deepEqual(await batch(sessionKey,target,phase,runner(registry)),['suppressed']);
+      assert.deepEqual(await batch('agent:zeus:main',target,phase,runner(registry)),['suppressed']);
+    }
+    globalThis[gate]=async()=>true;
+    assert.deepEqual(await batch(sessionKey,target,phase,runner(registry)),['accepted']);
+    for (const address of [`telegram:group:${target}:topic:34`, `tg: telegram:group:${target}:34`,
+      `${target}:direct-topic:34`, `group:${target}:34`, target.replace('-', '-0')]) {
+      assert.deepEqual(await batch('agent:zeus:main',address,phase,runner(registry)),['suppressed'],address);
+    }
+    assert.deepEqual(await batch(sessionKey,'123',phase,runner(registry)),['suppressed']);
+    const hookName=phase==='final'?'reply_payload_sending':'message_sending';
+    const hooks=runner({...registry,typedHooks:[{pluginId:'fixture',hookName,handler:denied}]});
+    assert.deepEqual(await batch(sessionKey,target,phase,hooks),['suppressed']);
+  }
+});
+
+test('media: a Reply to a missing owner photo cannot answer an unrelated pending question', async t => {
+  const {runReplyQuestionInput:answer}=await load('agent-runner-run-CNAUVUvb');
+  const {photoContext}=await load('pantheon-photo-context');
+  const claims=[];
+  globalThis.fixtureAnswer=async ({text})=>{claims.push(text);return true;};
+  t.after(()=>{delete globalThis.fixtureAnswer;});
+  const missing=photoContext({dir:tmpdir(),account:accountId,owner:'123',messageId:'22',media:[],
+    message:{text:'да',reply_to_message:{message_id:20,chat:{id:123},photo:[{file_id:'lost'}]}}});
+  assert.deepEqual(missing.media,[]);
+  const input={sessionKey:'agent:zeus:main',commandBody:'да',sessionCtx:{Provider:'telegram'},
+    followupRun:{run:{senderIsOwner:true,agentId:'zeus',sessionKey:'agent:zeus:main',sessionId:crypto.randomUUID(),config:{}},
+      media:missing.media,images:[]}};
+  assert.deepEqual(await answer({...input,followupRun:{...input.followupRun,pantheonPhotoTurn:missing.photos}}),{handled:false});
+  assert.equal(claims.length,0);
+  assert.equal((await answer(input)).handled,true);
+  assert.deepEqual(claims,['да']);
 });
 
 test('tool caller retains channel, account, topic and session across await only inside the turn', async () => {

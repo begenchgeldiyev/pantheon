@@ -4,6 +4,8 @@ from pathlib import Path
 
 from .native_images import HELPER, HELPERS, _patch_package
 
+HELPERS = {**HELPERS, 'pantheon-telegram-boundary.mjs': 'telegram-boundary.mjs'}
+
 
 VERSION = '2026.12.20'
 ARCHIVE_SHA256 = '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a'
@@ -87,12 +89,43 @@ PATCHES = {
         ('assertSourceCurrent:t.assertSourceCurrent,operatorAuthority:t.operatorAuthority,',
          'assertSourceCurrent:e.foregroundSource??t.assertSourceCurrent,operatorAuthority:t.operatorAuthority,'),
     ),
-    'deliver-hooks-C_IGrVxf.mjs': ('e11c4b09126d82ea5ef6a808e43f50bacc8c4348754783fccc643230ccee7051',),
+    'runtime-snapshot-CHOx-IX-.mjs': ('bf65e873166f4329490e2f6752ee3bb6e0dca27d49ec845b37d2001c94bca87c',),
+    'targets-CsXx-Ab0.mjs': ('4d9602af4faefd3d5f823fb1b344d0573c37fcb88274468fb86387407601f6bf',),
+    'deliver-prepare-DzGX9sJ5.mjs': ('a588dfb300df3783eb0a3b4a681fb1c906701e47ca015492dab7b9008ac25b0b',),
+    'hooks-D0igLe1v.mjs': (
+        'f44fdf9afd293bc2f29d267cb7a3f4ea1ac0ac2f7702cc55910b2dc1403232ba',
+        _before('function createHookRunner(e,t={}){',
+                'import {protectedTurn} from "./pantheon-telegram-boundary.mjs";'),
+        ('catch(e){const n=!(e instanceof HookIsolationError)&&shouldCatchHookErrors(t);a.onHandlerError?.(l,n);', '''
+          catch(e){
+            if((t==='message_sending'||t==='reply_payload_sending') && protectedTurn(c?.sessionKey??r.sessionKey))
+              return {cancel:true};
+            const n=!(e instanceof HookIsolationError)&&shouldCatchHookErrors(t);a.onHandlerError?.(l,n);'''),
+    ),
+    'deliver-hooks-C_IGrVxf.mjs': (
+        'e11c4b09126d82ea5ef6a808e43f50bacc8c4348754783fccc643230ccee7051',
+        _before('async function runReplyPayloadSendingHook(e,t=getGlobalHookRunner()){',
+                'import {allowTelegram,protectedTurn} from "./pantheon-telegram-boundary.mjs";'),
+        _before('if(!t?.hasHooks(`reply_payload_sending`))return e.payload;',
+                'if(!await allowTelegram("reply",e))return null;'),
+        ('const r=await t.runReplyPayloadSending({payload:e.payload,',
+         'let r;try{r=await t.runReplyPayloadSending({payload:e.payload,'),
+        ('usageState:e.usageState},e.context);if(r?.cancel)return null;',
+         'usageState:e.usageState},e.context)}catch(error){if(protectedTurn(e.sessionKey))return null;throw error}'
+         'if(r?.cancel)return null;'),
+        _before('if(!e.enabled)return unchanged();',
+                'if(!await allowTelegram("message",e))return {...unchanged(),cancelled:true};'),
+        ('catch{return unchanged()}}async function applyReplyPayloadSendingHook',
+         'catch{return protectedTurn(e.sessionKey)?{...unchanged(),cancelled:true}:unchanged()}}'
+         'async function applyReplyPayloadSendingHook'),
+    ),
     'outbound-adapter-AogTtxr2.mjs': ('8563f1c4ad2a0af8819bfaf3f369dedcc87ce11081394583620a5c0185d7e812',),
     'polling-session-BdBWkWLx.mjs': ('783c7a07ba5ad85201d6a44d1478cd8e510707a7a9dc6f88051293fd7530b73c',),
     'webhook-tgKPL2cp.mjs': ('d28549b2b9fff6ec53e625a96439068bd16b29626a5cea334469d16e03ce14d6',),
     'agent-runner-run-CNAUVUvb.mjs': (
         '5e34e82b84081364c0bfaaddb02c63b6b256f73fe5b54fa3bcdd105ac885fe7e',
+        ('if(!r||e.steeringIntent?.kind===`new-execution`',
+         'if(t.pantheonPhotoTurn||!r||e.steeringIntent?.kind===`new-execution`'),
         _before('async function handleReplyAgentRunError(e,t){', '''
           import {allowMissingOwnerReply,isOwnerPrivateTelegramZeus,markSyntheticOwnerFailure,ownerFailurePresentation}
             from './pantheon-native-images.mjs';
@@ -492,12 +525,10 @@ PATCHES = {
         ('{kind:X.kind,unavailable:n}]:[]', '{sourceMessageId:String(E.message_id),kind:X.kind,unavailable:n}]:[]'),
         _before('...t!=null?{messageIdOverride:String(t)}:{},...promptContextBoundaryOptions(',
                 'pantheonAlbumMessages:e.messages.map(({msg})=>msg),'),
+        _before('function createTelegramIngressMonitor(e){',
+                'import {admitTelegram} from "./pantheon-telegram-boundary.mjs";'),
         ('return createChannelIngressMonitor({queue:e.queue,inspect,', '''return createChannelIngressMonitor({
-          pantheonAdmit: async update => {
-            const admit = globalThis[Symbol.for('pantheon.telegram.admission')];
-            if (typeof admit !== 'function') throw new Error('Telegram admission unavailable');
-            return admit(e.accountId, update);
-          },queue:e.queue,inspect,'''),
+          pantheonAdmit:update=>admitTelegram(e.getConfig(),e.accountId,update),queue:e.queue,inspect,'''),
         _before('const J=buildTelegramConversationId({chatId:r,thread:L});', '''
         if (m.startsWith('ph:')) {
           const click = globalThis[Symbol.for('pantheon.telegram.callback')];

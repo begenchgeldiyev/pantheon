@@ -292,6 +292,30 @@ test('a paraphrase or recomputed deadline cannot create another action for one r
   assert.equal((await b.invoke(pair,'reminder.list',{})).data.items.length,3);
 });
 
+test('a purpose, reason or continuation is not another instruction',async t=>{
+  const {bridge:b}=await fixture(t);
+  const at=now()+3600;
+  for(const [i,suffix] of [', чтобы дома был запас',' и пополнить запас','\nНа случай если кончится запас'].entries()){
+    const turn=await b.admit('test',update(630+i,'Напомни через час купить чай'+suffix));
+    assert.equal((await b.invoke(turn,'reminder.create',{at:at+i,text:'Купить чай'})).status,'ok');
+    assert.equal((await b.invoke(turn,'reminder.create',{at:at+i+1,text:'Пополнить запас заварки'})).status,'conflict');
+    assert.equal((await b.invoke(turn,'reminder.list',{})).data.items.length,i+1);
+  }
+});
+
+test('priced list entries retain identities when the second purchase is recorded first',async t=>{
+  const {bridge:b}=await fixture(t);
+  const turn=await b.admit('test',update(640,'Покупки:\nМолоко 95 ₽\nЧай 170 ₽'));
+  const add=(purpose,amount)=>b.invoke(turn,'budget.add',{purpose,amount,date:'2026-12-24',currency:'RUB',
+    category:'еда',completed:true,payer:'11'});
+  const tea=await add('чай','170');
+  assert.equal(tea.status,'ok');
+  assert.equal((await add('молоко','95')).status,'ok');
+  assert.deepEqual(await add('чай','170'),tea);
+  assert.equal((await add('чай чёрный','175')).status,'conflict');
+  assert.equal((await b.invoke(turn,'budget.totals',{})).data.kopecks,26500);
+});
+
 test('confirmation and independent final each have one receipt, neither blocks the other',async t=>{
   const {bridge:b,load}=await fixture(t);
   const {deliver}=await load('outbound');

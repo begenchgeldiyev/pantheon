@@ -25,36 +25,46 @@ const writes=['calendar.create','calendar.move','calendar.cancel'] as const;
 const reserved=['actor','account','forum','topic','source','update','epoch','message','grant','policy','scope',
   'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote'];
 
-// Number the original clauses, never the calls. Only an unambiguous match can
-// select a clause in a list; model wording and times stay in the fingerprint.
 function words(text:string):string[]{
   return text.toLowerCase().replaceAll('ё','е').match(/[\p{L}\p{N}]+/gu)??[];
 }
 
-function logicalItem(msg:Message,op:string,args:Data,terms:Settings['terms']){
-  let description:unknown;
-  switch(op){
-    case 'budget.add': description=args.purpose;break;
-    case 'reminder.create': description=args.text;break;
-    case 'memory.add': description=args.value;break;
-    case 'calendar.create': description=args.title;break;
-    case 'watch.start': description=(args.criteria as PublicCriteria).subjects.map(id=>terms[id]).join(' ');break;
-    case 'calendar.busy': return `range:${args.start}:${args.end}`;
-    default:return typeof args.ref==='string'?args.ref:'first';
+// By default one message has one slot per creation operation. A separator
+// alone is not a second instruction. Recognize only explicit source lists:
+// separately priced purchases, or repeated action verbs with named objects.
+function sourceItems(text:string,op:string){
+  if(op!=='budget.add' && op!=='reminder.create')return [];
+  const parts=text.toLowerCase().split(/(?:[;\n]+|,\s+|\s+и\s+)/u).map(s=>s.trim()).filter(Boolean);
+  if(parts.length<2)return [];
+  const both=op==='reminder.create' && /^напомни (?:про |об )?(?:оба|обе|обоих|все|кажд\p{L}*)[.!]?$/u.test(parts.at(-1)!);
+  if(op==='budget.add'||both){
+    const items=[];
+    for(const part of parts){
+      const priced=part.match(/^(.+?)\s+(?:за\s+)?\d+(?:[.,]\d+)?(?:\s*(?:₽|руб\p{L}*|[a-z]{3}))?[.!]?$/u);
+      if(!priced)continue;
+      const name=priced[1].replace(/^купил[аи]?\s+/u,'');
+      if(/^[\p{L}-]+(?:\s+[\p{L}-]+){0,3}$/u.test(name))items.push(words(name));
+    }
+    return items;
   }
-  const clauses=(msg.text??msg.caption??'').split(/(?:[;\n]+|,\s+|\s+и\s+)/iu)
-    .map(words).filter(tokens=>tokens.length);
-  if(clauses.length<=1)return 'first';
-  const anchors=new Map<string,number|null>();
-  clauses.forEach((clause,i)=>{
-    for(const word of new Set(clause))anchors.set(word,anchors.has(word)?null:i);
-  });
-  const matches=new Set<number>();
-  for(const word of words(typeof description==='string'?description:'')){
-    const index=anchors.get(word);
-    if(index!=null)matches.add(index);
+  const items=[];
+  for(const part of parts){
+    const action=part.match(/^(?:напомни\s+)?(купить|забрать|оплатить|позвонить|заказать|проверить)\s+([\p{L}-]+(?:\s+[\p{L}-]+){0,3})[.!]?$/u);
+    if(!action)return [];
+    items.push(words(action[2]));
   }
-  return matches.size===1?`clause:${[...matches][0]}`:null;
+  return items;
+}
+
+function logicalItem(msg:Message,op:string,args:Data){
+  if(op==='calendar.busy')return `range:${args.start}:${args.end}`;
+  if(typeof args.ref==='string')return args.ref;
+  const items=sourceItems(msg.text??msg.caption??'',op);
+  if(items.length<=1)return 'first';
+  const description=op==='budget.add'?args.purpose:args.text;
+  const tokens=new Set(words(typeof description==='string'?description:''));
+  const matches=items.flatMap((item,i)=>item.every(word=>tokens.has(word))?[i]:[]);
+  return matches.length===1?`item:${matches[0]}`:null;
 }
 
 export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
@@ -145,7 +155,7 @@ export class Bridge {
     if(!this.turns.has(turn)||!input || Object.getPrototypeOf(input)!==Object.prototype ||
        Object.keys(input).some(k=>reserved.includes(k)))return denied;
     const {revision=0,...args}=structuredClone(input);
-    const item=logicalItem(this.turns.get(turn)!,op,args,this.settings.terms);
+    const item=logicalItem(this.turns.get(turn)!,op,args);
     if(item===null)return {status:'clarify',data:{}};
     const cmd=command({v:1,source:turn.origin,op,item,revision,args});
     if(!await this.current(turn))return denied;

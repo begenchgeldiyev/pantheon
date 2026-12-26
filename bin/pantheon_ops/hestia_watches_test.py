@@ -83,6 +83,20 @@ class WatchTest(unittest.TestCase):
         watches.observe_watch(self.db,self.poll(100),dict(self.obs,value=0),101)
         self.assertEqual(jobs.due(self.db,self.scope,102),[])
 
+    def test_expiry_before_poll_restores_only_unsubmitted_alerts(self):
+        from hestia_state import write
+        self.start()
+        watches.observe_watch(self.db,self.poll(100),self.obs,101)
+        self.assertEqual(jobs.due(self.db,self.scope,3701),[])
+        watches.observe_watch(self.db,self.poll(3701),self.obs,3702)
+        ready=jobs.due(self.db,self.scope,3703)
+        self.assertEqual(len(ready),1)
+        with write(self.db):
+            self.assertTrue(jobs.submit(self.db,ready[0]['source'],3703))
+        self.assertEqual(jobs.due(self.db,self.scope,7302),[])
+        watches.observe_watch(self.db,self.poll(7302),self.obs,7303)
+        self.assertEqual(jobs.due(self.db,self.scope,7304),[])
+
     def test_terminal_goal_can_be_stopped_before_transport(self):
         self.cmd['args']['once']=True
         ref=self.start()

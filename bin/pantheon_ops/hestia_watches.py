@@ -23,8 +23,14 @@ def _init(db):
     db.execute('''CREATE TABLE IF NOT EXISTS watches(
         account TEXT,forum TEXT,ref TEXT,topic TEXT,revision INTEGER,criteria TEXT,threshold INTEGER,
         deadline INTEGER,cadence INTEGER,once_only INTEGER,next_at INTEGER,lease INTEGER,stopped INTEGER,
-        last_value INTEGER,announced TEXT,failures INTEGER,actor TEXT,message TEXT,
+        last_value INTEGER,announced TEXT,failures INTEGER,actor TEXT,message TEXT,queued TEXT,
         PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
+    # Persist evidence in the scheduler's submission transaction. Expiring an
+    # unsubmitted reminder must never turn it into an announcement.
+    db.execute('''CREATE TRIGGER IF NOT EXISTS watch_submission AFTER UPDATE OF submitted ON reminders
+        WHEN OLD.submitted=0 AND NEW.submitted=1 AND NEW.plan LIKE 'watch:%'
+        BEGIN UPDATE watches SET announced=queued,queued=NULL
+            WHERE account=NEW.account AND forum=NEW.forum AND ref=substr(NEW.plan,7); END''')
     db.execute('''CREATE TABLE IF NOT EXISTS initiatives(
         account TEXT,forum TEXT,subject TEXT,occasion TEXT,at INTEGER,
         PRIMARY KEY(account,forum,subject,occasion)) WITHOUT ROWID''')
@@ -49,7 +55,7 @@ def _start(db,key,src,args,now):
             (threshold is not None and (type(threshold) is not int or threshold<=0))):
         return DENIED
     ref=uuid4().hex
-    db.execute('INSERT INTO watches VALUES(?,?,?,?,1,?,?,?,?,?,?,NULL,0,NULL,NULL,0,?,?)',
+    db.execute('INSERT INTO watches VALUES(?,?,?,?,1,?,?,?,?,?,?,NULL,0,NULL,NULL,0,?,?,NULL)',
                (*key,ref,src['topic'],json.dumps(criteria),threshold,args['deadline'],cadence,args['once'],now,
                 src['actor'],src['message']))
     return dict(status='ok',data=dict(ref=ref,revision=1))
@@ -131,10 +137,10 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
         grant=memory._active(db,key)
         where=KEY+' AND ref=? AND revision=? AND lease=? AND deadline>? AND stopped=0'
         params=(*key,ref['job'],ref['revision'],ref['occurrence'],now)
-        row=db.execute('SELECT topic,threshold,cadence,once_only,last_value,announced,failures,deadline FROM watches WHERE '+where,params).fetchone()
+        row=db.execute('SELECT topic,threshold,cadence,once_only,last_value,announced,failures,deadline,queued FROM watches WHERE '+where,params).fetchone()
         if not grant or grant['epoch']!=ref['epoch'] or not row or not 0<=now-ref['occurrence']<120:
             return DENIED
-        topic,threshold,cadence,once,last,announced,errors,deadline=row
+        topic,threshold,cadence,once,last,announced,errors,deadline,queued=row
         if not jobs._open(db,key,topic):
             return DENIED
         if not _reliable(observation) or (threshold is not None and not observation['value']):
@@ -143,7 +149,7 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
             return dict(status='failed',data={})
         value=observation['value']
         change=str(value) if threshold is None else 'threshold'
-        significant=(last is not None and value!=last) if threshold is None else value<=threshold
+        significant=(last is not None and (value!=last or queued==change)) if threshold is None else value<=threshold
         plan='watch:'+ref['job']
         pending=db.execute('SELECT ref FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,plan)).fetchone()
         notify=significant and change!=announced
@@ -151,17 +157,15 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
         # fresh evidence, invalidating a worker that still has the old quote.
         if pending:
             db.execute('DELETE FROM reminders WHERE '+KEY+' AND ref=?',(*key,pending[0]))
-            notify=threshold is None or value<=threshold
         if last!=value:
             db.execute('UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan))
         if notify:
             body=f"Обновление: {value} — {observation['url']}"
             jobs._insert(db,key,topic,now,min(deadline,now+cadence),body,plan)
-            announced=change
         elif threshold is not None and value>threshold:
             announced=None
-        db.execute('UPDATE watches SET last_value=?,announced=?,next_at=?,lease=NULL,failures=0,stopped=? WHERE '+where,
-                   (value,announced,now+cadence,bool(once and notify),*params))
+        db.execute('UPDATE watches SET last_value=?,announced=?,queued=?,next_at=?,lease=NULL,failures=0,stopped=? WHERE '+where,
+                   (value,announced,change if notify else None,now+cadence,bool(once and notify),*params))
         return dict(status='ok',data=dict(queued=notify))
 
 

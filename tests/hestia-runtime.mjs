@@ -1,7 +1,7 @@
 // Only run in a disconnected namespace with a disposable package and HOME.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, symlinkSync, linkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
@@ -137,6 +137,97 @@ test('General and a future topic are distinct from an ordinary group', async () 
   assert.deepEqual(thread({...message, chat:{type:'group', id:-45}}), {scope:'none'});
 });
 
+test('no household crossover even with broad session visibility and explicit creator access',async()=>{
+  const {t:guard}=await load('session-visibility-internal-DBJbqVoc');
+  const policy={enabled:true,isAllowed:()=>true,resolveSendAccess:()=>true};
+  const check=(requester,target,action,agentId)=>guard({requesterSessionKey:requester,action,
+    a2aPolicy:policy,visibility:'all',creatorReads:{visibility:'all',privateAudience:true,config:shared}})
+    .check({key:target,agentId,requesterCreated:true}).allowed;
+  for(const action of ['history','send','list','status']) {
+    assert.equal(check('agent:zeus:main','agent:main:main',action),true);
+    assert.equal(check('agent:zeus:main',sessionKey,action),false);
+    assert.equal(check('agent:zeus:main',sessionKey,action,'zeus'),false);
+    assert.equal(check(sessionKey,'agent:zeus:main',action),false);
+    assert.equal(check(sessionKey,sessionKey.replace('34','78'),action),false);
+  }
+});
+
+test('no household crossover through wrapped, deferred or indirect tools', async t=>{
+  const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
+  setConfig(shared);
+  t.after(clear);
+  const calls=[];
+  const invoke=async (name,agentId,params)=>{
+    const tool=wrap({name,description:'fixture',parameters:{type:'object'},execute:async()=>{
+      calls.push(name);return {content:[{type:'text',text:'fixture'}]};}},
+      {agentId,sessionKey:agentId==='hestia'?sessionKey:'agent:zeus:main',config:shared});
+    return tool.execute('fixture-'+name,params);
+  };
+  for (const [agent,name,params] of [['hestia','read',{path:'/private/zeus'}],
+    ['hestia','dispatch_action',{id:'sessions_send',args:{sessionKey:'agent:zeus:main'}}],
+    ['hestia','exec',{command:'fixture'}],['zeus','read',{path:'/private/workspace-hestia/notes'}],
+    ['zeus','sessions_history',{sessionKey}],['zeus','dispatch_action',{id:'read',args:{path:'/private/workspace-hestia'}}]]) {
+    await assert.rejects(invoke(name,agent,params),/shared agent boundary/i);
+  }
+  assert.equal(calls.length,0);
+  await invoke('sessions_send','zeus',{sessionKey:'agent:main:main',message:'fixture'});
+  assert.deepEqual(calls,['sessions_send']);
+});
+
+test('deferred calls use actual plugin identity and preserve the private hand-off',async t=>{
+  const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz');
+  const {c:metadata}=await load('tool-metadata-CJE5oUB-');
+  const {h:prepare}=await load('internal-hooks-CiEqVvOa');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
+  setConfig(shared);
+  t.after(clear);
+  const calls=[];
+  const deferred=async(name,agentId,args,pluginId)=>{
+    const raw={name,description:'fixture',parameters:{type:'object'},execute:async()=>{
+      calls.push(name);return {content:[{type:'text',text:'fixture'}]};}};
+    if(pluginId)metadata(raw,{pluginId});
+    const tool=wrap(raw,{agentId,sessionKey:agentId==='hestia'?sessionKey:`agent:${agentId}:main`,config:shared});
+    const execution=await prepare(tool)({toolCallId:crypto.randomUUID(),args});
+    try {return await execution.execute();} finally {execution.dispose();}
+  };
+  await assert.rejects(deferred('hestia','hestia',{},'other'),/shared agent boundary/i);
+  await assert.rejects(deferred('hestia','zeus',{},'pantheon-hestia'),/shared agent boundary/i);
+  await assert.rejects(deferred('message','main',{channel:'telegram',action:'send',target:String(chat.id),message:'hi'}),/shared agent boundary/i);
+  await assert.rejects(deferred('dispatch_action','zeus',{id:'sessions_send',args:{sessionKey}}),/shared agent boundary/i);
+  await deferred('hestia','hestia',{},'pantheon-hestia');
+  await deferred('dispatch_action','zeus',{id:'sessions_send',args:{sessionKey:'agent:main:main',message:'fixture'}});
+  assert.deepEqual(calls,['hestia','dispatch_action']);
+});
+
+test('preserve private workspaces and Telegram routes, refuse path aliases and ambient caller substitution',async t=>{
+  const {assertSharedTool:check}=await load('pantheon-hestia-runtime');
+  const workspace=mkdtempSync(join(tmpdir(),'zeus-'));
+  const other=mkdtempSync(join(tmpdir(),'hestia-'));
+  t.after(()=>{for(const root of [workspace,other])rmSync(root,{recursive:true,force:true});});
+  writeFileSync(join(workspace,'MEMORY.md'),'private');
+  writeFileSync(join(other,'MEMORY.md'),'shared');
+  symlinkSync(join(other,'MEMORY.md'),join(workspace,'alias'));
+  linkSync(join(other,'MEMORY.md'),join(workspace,'linked'));
+  const config={agents:{entries:{zeus:{workspace},hestia:{workspace:other}}},bindings:[binding,
+    ...['123','-99'].map(id=>({agentId:'zeus',match:{channel:'telegram',peer:{id}}}))]};
+  const ctx={config,sessionKey:'agent:zeus:main',agentId:'zeus'};
+  check(ctx,null,'read',null,{path:'MEMORY.md'});
+  for(const path of ['alias','linked',join(other,'MEMORY.md')])
+    assert.throws(()=>check(ctx,null,'read',null,{path}),/shared agent boundary/i);
+  for (const target of ['123','-99']) check(ctx,null,'message',null,{action:'send',channel:'telegram',target,message:'ok'});
+  const old={...ctx,sessionKey:'agent:zeus:telegram:group:-99'};
+  check(old,null,'web_fetch',null,{url:'https://example.org/'});
+  check(old,null,'message',null,{action:'poll',channel:'telegram',target:'-99',pollQuestion:'Когда?',pollOption:['утром','вечером']});
+  check(old,null,'message',null,{action:'send',channel:'telegram',target:'-99',location:{latitude:56,longitude:85}});
+  assert.throws(()=>check(old,null,'web_fetch',null,{url:`file://${other}/MEMORY.md`}),/shared agent boundary/i);
+  for (const name of ['memory_search','image','pdf','sessions_list','write','web_fetch','code_mode'])
+    assert.throws(()=>check(ctx,null,name,null,{path:other}),/shared agent boundary/i);
+  assert.throws(()=>check(ctx,{sessionKey},'web_search',null,{}),/shared agent boundary/i);
+  assert.throws(()=>check(ctx,null,'message',null,{action:'send',channel:'telegram',target:'123',message:`MEDIA:${other}/MEMORY.md`}),/shared agent boundary/i);
+  assert.throws(()=>check({...ctx,agentId:'hestia',sessionKey:sessionKey+'garbage'},null,'hestia','pantheon-hestia',{}),/shared agent boundary/i);
+});
+
 test('native final and queued sending hooks can cancel independently', async t => {
   const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
   setConfig(shared);
@@ -201,6 +292,39 @@ test('native final and queued batches suppress missing, failed and throwing chec
     const hookName=phase==='final'?'reply_payload_sending':'message_sending';
     const hooks=runner({...registry,typedHooks:[{pluginId:'fixture',hookName,handler:denied}]});
     assert.deepEqual(await batch(sessionKey,target,phase,hooks),['suppressed']);
+  }
+});
+
+test('real final and background hook inputs are consumed once through the same receipt',async t=>{
+  const {nativeOutbound}=await import('../plugins/pantheon-hestia/outbound.ts');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
+  const {n:final,t:queued}=await load('deliver-hooks-C_IGrVxf');
+  const key=Symbol.for('pantheon.telegram.outbound');
+  setConfig(shared);
+  t.after(()=>{clear();delete globalThis[key];});
+  const scope={account:accountId,forum:String(chat.id)};
+  const origin={...scope,topic:'34',epoch:7,actor:'123',message:'101',update:'47'};
+  const grant={...scope,epoch:7,verified:true,ownerPaused:false,membershipPaused:true,pair:['123','456'],bot:'789'};
+  const calls=[];
+  let receipt;
+  globalThis[key]=nativeOutbound(async()=>({origin,sessionKey}),{
+    grant:async()=>grant,resolve:async()=>({...scope,topic:'34',epoch:7,open:true,current:true}),
+    claim:async()=>receipt??'claimed',submit:async()=>true,settle:async(_,i,r)=>{receipt=r;},
+    send:async(target,part)=>{calls.push({target,part});return 'sent';}
+  });
+  const payload={text:'Привет'};
+  const context={channelId:'telegram',accountId,sessionKey,conversationId:scope.forum};
+  const reply=()=>final({payload,hook:{kind:'final',channel:'telegram',sessionKey,context}});
+  const background=()=>queued({enabled:false,payload,payloadSummary:payload,channel:'telegram',accountId,sessionKey,to:scope.forum,threadId:34});
+  for (const op of [reply,background]) assert.equal((await op()).cancelled,true);
+  assert.equal(calls.length,0);
+  grant.membershipPaused=false;
+  for (const op of [reply,background]) {
+    receipt=undefined;
+    calls.length=0;
+    assert.equal((await op()).cancelled,true);
+    assert.equal((await background()).cancelled,true);
+    assert.deepEqual(calls,[{target:{...scope,topic:'34',message:'101'},part:{kind:'text',text:'Привет'}}]);
   }
 });
 

@@ -29,6 +29,7 @@ deploy/**
 !deploy/agent-profiles.mjs
 !deploy/photo-context.mjs
 !deploy/telegram-boundary.mjs
+!deploy/hestia-runtime.mjs
 !deploy/releases.json
 !deploy/container/
 deploy/container/**

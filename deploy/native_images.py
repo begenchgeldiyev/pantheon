@@ -11,6 +11,7 @@ HELPERS = {
     'pantheon-agent-profiles.mjs': 'agent-profiles.mjs',
     'pantheon-photo-context.mjs': 'photo-context.mjs',
     'pantheon-telegram-boundary.mjs': 'telegram-boundary.mjs',
+    'pantheon-hestia-runtime.mjs': 'hestia-runtime.mjs',
 }
 VERSION = '2026.12.20'
 ARCHIVE_SHA256 = '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a'
@@ -41,6 +42,24 @@ def _checkpoint(prefix):
 
 
 PATCHES = {
+    'tool-metadata-CJE5oUB-.mjs': ('6951b831f4c020def014a21998728f361841e94e94e493f9910b3abaadd4c145',),
+    'internal-hooks-CiEqVvOa.mjs': ('08ad50dbd2b9ab13c5ab0a9a97cf54d0c531f9c4baaaa1a9316a6d486e16e15c',),
+    'session-visibility-internal-DBJbqVoc.mjs': (
+        '97c308f63bc4672bb50809fc99dc11f37b6809d930c875b4eb921f188ec6fc81',
+        _before('function createRowCheck(e){', 'import {crossesSharedSession} from "./pantheon-hestia-runtime.mjs";'),
+        _before('const i=n.key;const a=resolveIncognitoSessionAccessDecision(i);', '''
+          if(crossesSharedSession(e,t,n))return denied('invocation_agent_scope_restricted',
+            ['sessions.visibility'],['requesterSessionKey','targetSessionKey']);'''),
+    ),
+    'agent-tools.before-tool-call.wrapper-DYnQlrMz.mjs': (
+        '37b38c8d06ee8b65806942d8b51ec8dba5a09fe32aed769ef4d5995c20862f67',
+        _before('function wrapToolWithBeforeToolCallHook(e,t,n={},r=getBeforeToolCallMetadataScope(e)){',
+                'import {assertSharedTool} from "./pantheon-hestia-runtime.mjs";'),
+        # Check final, policy-adjusted arguments inside the actual execution
+        # closure, including callers using the internal deferred preparer.
+        _before('E?.start();return i(...r)',
+                'assertSharedTool(_,getGatewayToolCallerIdentity(),e.name,getPluginToolMeta(e)?.pluginId,O);'),
+    ),
     # Even read-only dependencies of the port must still expose the reviewed aliases.
     'image-ops-CFikATxW.mjs': ('e2dda6bcf937b03ca5bbcaafd7df346ec63d5c29252d5accfbef2532deb7ee02',),
     'host-private-capabilities-Dw0-B9iW.mjs': ('4ce5e8de9fb769861cf44df6e0b4d30253310294920c49e91da5fa25829ff85e',),

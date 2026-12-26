@@ -312,6 +312,10 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const cfg={commands:{ownerAllowFrom:['telegram:123']},agents:{entries:{zeus:{default:true},main:{},seneca:{}}},
     bindings:[{agentId:'zeus',match:{channel:'telegram',accountId:'default'}}],
     session:{},channels:{telegram:{allowFrom:['123'],dmPolicy:'allowlist'}}};
+  if(december && process.env.PANTHEON_FIXTURE_SHARED==='1') {
+    cfg.agents.entries.hestia={workspace:join(dir,'workspace-hestia'),tools:{allow:['hestia']}};
+    cfg.bindings.push({agentId:'hestia',match:{channel:'telegram',accountId:'default',peer:{kind:'group',id:'-100111'}}});
+  }
   const registry=empty();
   if(december) {
     const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');

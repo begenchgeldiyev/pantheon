@@ -64,6 +64,7 @@ fi
 "${docker_run[@]}" \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 --workdir /tmp \
   --mount "type=bind,source=$repo/tests/native-image-input.mjs,target=/native-image-input.mjs,readonly" \
+  --mount "type=bind,source=$repo/tests/runtime-chunks.mjs,target=/runtime-chunks.mjs,readonly" \
   --mount "type=bind,source=$repo/deploy/releases.json,target=/releases.json,readonly" \
   "${test_mounts[@]}" \
   --entrypoint /usr/bin/env \

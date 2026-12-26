@@ -662,15 +662,28 @@ def _read_pristine_file(path: Path) -> bytes:
 
 
 def patch_openclaw(package: Path) -> None:
+    _patch_package(package, VERSION, PATCHES, HELPERS)
+
+
+def _patch_package(package: Path, version: str, patches: dict, helpers: dict,
+                   helper_edits: dict | None = None) -> None:
     dist = package / "dist"
     for directory in (package, dist):
         if not S_ISDIR(directory.lstat().st_mode):
             raise ValueError(f"Native image patch requires a real directory: {directory}")
-    version = json.loads(_read_pristine_file(package / "package.json")).get("version")
-    if version != VERSION:
-        raise ValueError(f"Native image patch requires OpenClaw {VERSION}; found {version!r}")
+    manifest = json.loads(_read_pristine_file(package / "package.json"))
+    if manifest.get('version') != version:
+        raise ValueError(f"Native image patch requires OpenClaw {version}; found {manifest.get('version')!r}")
+    if manifest.get('name') != 'openclaw':
+        raise ValueError('Unexpected OpenClaw package identity')
     staged = {}
-    for name, (digest, *replacements) in PATCHES.items():
+    for name, (digest, *replacements) in patches.items():
+        relative = Path(name)
+        if relative.is_absolute() or '..' in relative.parts:
+            raise ValueError(f'Invalid patch path: {name}')
+        for parent in relative.parents:
+            if not S_ISDIR((dist / parent).lstat().st_mode):
+                raise ValueError(f'Native image patch requires a real directory: {parent}')
         path = dist / name
         data = _read_pristine_file(path)
         if sha256(data).hexdigest() != digest:
@@ -686,11 +699,18 @@ def patch_openclaw(package: Path) -> None:
                 raise ValueError(f"Native image anchor is not unique in {name}: {anchor!r}")
             text = text.replace(anchor, replacement, 1)
         staged[path] = text.encode("utf-8")
-    helpers = {dist / name: Path(__file__).with_name(source).read_bytes() for name, source in HELPERS.items()}
-    for path in helpers:
+    additions = {}
+    for name, source in helpers.items():
+        path = dist / name
         if path.exists() or path.is_symlink():
             raise FileExistsError(path)
-    for path, data in helpers.items():
+        data = Path(__file__).with_name(source).read_bytes()
+        for before, after in (helper_edits or {}).get(name, ()):
+            if data.count(before.encode()) != 1:
+                raise ValueError(f'Native image helper anchor drifted in {source}')
+            data = data.replace(before.encode(), after.encode(), 1)
+        additions[path] = data
+    for path, data in additions.items():
         with path.open('xb') as stream:
             stream.write(data)
     for path, data in staged.items():

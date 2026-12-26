@@ -1,0 +1,300 @@
+// Only run in a disconnected namespace with a disposable package and HOME.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { registerHooks } from 'node:module';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+const root = process.env.PANTHEON_FIXTURE_PACKAGE;
+const dist = join(root, 'dist');
+const load = name => import(join(dist, `${name}.mjs`));
+const accountId = 'fixture';
+const chat = {type:'supergroup', is_forum:true, id:-1001234567};
+const sessionKey = `agent:hestia:telegram:group:${chat.id}:topic:34`;
+const message = {message_id:21, chat, from:{id:123, is_bot:false}, text:'Еда'};
+
+// Expose the native callback factory without substituting its authorization path.
+registerHooks({load(url, context, next) {
+  const result = next(url, context);
+  if (url.endsWith('/session-restart-resume-DiaH0kcx.mjs')) {
+    // Replace the gateway's login and event sink, retaining native store
+    // discovery, target resolution, marker ownership and failure settlement.
+    const source = String(result.source)
+      .replace('await prepareSessionSystemTurnAuthority({context:e,...c,', 'await globalThis.fixtureLogin({context:e,...c,')
+      .replace('enqueueSessionEventForHost(buildGatewayRestartResumeText(', 'globalThis.fixtureEnqueue(buildGatewayRestartResumeText(');
+    assert.ok(source.includes('globalThis.fixtureLogin(') && source.includes('globalThis.fixtureEnqueue('));
+    return {...result,source};
+  }
+  const expose = {
+    'transport-status-BFEwY-mj.mjs':'createTelegramCallbackRouter',
+    'agent-turn-service-BScNfuRP.mjs':'prepareAgentContentPhase',
+  }[url.split('/').at(-1)];
+  return expose ? {...result, source:`${result.source}\nexport {${expose}};`} : result;
+}});
+
+test('target contract: package, Node and the exact pristine archive', () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json')));
+  assert.equal(pkg.name, 'openclaw');
+  assert.equal(pkg.version, '2026.12.20');
+  assert.equal(process.versions.node, '24.21.0');
+  const archive = readFileSync(process.env.PANTHEON_FIXTURE_ARCHIVE);
+  assert.equal(createHash('sha256').update(archive).digest('hex'),
+    '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a');
+});
+
+test('membership: request updates about other users as well as the bot', async () => {
+  const {t: allowedUpdates} = await load('allowed-updates-BRxbzDiY');
+  const updates = allowedUpdates();
+  for (const kind of ['message', 'my_chat_member', 'chat_member', 'callback_query']) {
+    assert.ok(updates.includes(kind), kind);
+  }
+});
+
+test('pre-buffer admission: neither polling nor webhook stores denied media; a post-turn hook is too late', async t => {
+  const {r: setRuntime} = await load('runtime-f0I8QO6W');
+  const {n: monitor} = await load('transport-status-BFEwY-mj');
+  const stored = [], observed = [], errors = [];
+  const queue = {
+    prune() {}, recoverStaleClaims: () => 0, listPending: () => [], listClaims: () => [],
+    enqueue(id, payload) { stored.push(payload.update.update_id); return {isNew:true}; },
+    enqueueBatch(events) { return events.map(({id, payload}) => this.enqueue(id, payload)); },
+  };
+  setRuntime({state:{openChannelIngressQueue: () => queue}});
+  const gate = Symbol.for('pantheon.telegram.admission');
+  const denied = {update_id:41, message:{...message, photo:[{file_id:'fixture'}]}};
+  const change = {update_id:42, chat_member:{chat, new_chat_member:{user:{id:789}, status:'member'}}};
+  const unrelated = {update_id:43, message:{...message, chat:{type:'private', id:123}}};
+  globalThis[gate] = async (account, update) => {
+    observed.push([account, update]);
+    return update.message?.chat.type === 'private';
+  };
+  t.after(() => { delete globalThis[gate]; });
+  const ingress = monitor({accountId, stateDir:process.env.OPENCLAW_STATE_DIR,
+    botInfo:{id:456, username:'fixture_bot', is_bot:true}, bot:{}, onError:error => errors.push(error)});
+  ingress.start();
+  try {
+    await ingress.admitBatch([denied, change, unrelated]);
+    await ingress.admit({...denied, update_id:44});
+    await ingress.admit({...denied, update_id:45}, {facts:{eventId:'45', laneKey:'fake'}});
+    delete globalThis[gate];
+    await assert.rejects(ingress.admit({...denied, update_id:46}), /admission unavailable/);
+    await ingress.waitForIdle();
+  } finally { await ingress.stop(); }
+  assert.deepEqual(errors, []);
+  assert.deepEqual(stored, [43]);
+  assert.deepEqual(observed, [denied, change, unrelated, {...denied, update_id:44},
+    {...denied, update_id:45}].map(u => [accountId, u]));
+});
+
+test('only an original owner DM button reaches the profile callback', async t => {
+  const {createTelegramCallbackRouter} = await load('transport-status-BFEwY-mj');
+  const {O: setConfig, t: clear} = await load('runtime-snapshot-CHOx-IX-');
+  const cfg = {commands:{ownerAllowFrom:['telegram:123']}, agents:{entries:{zeus:{default:true},main:{}}},
+    bindings:[{agentId:'zeus',match:{channel:'telegram',accountId:'default'}}],
+    channels:{telegram:{allowFrom:['123'],dmPolicy:'allowlist'}}};
+  setConfig(cfg);
+  const key = Symbol.for('pantheon.telegram.callback');
+  const clicks = [];
+  globalThis[key] = async (...args) => { clicks.push(args); };
+  t.after(() => { delete globalThis[key]; clear(); });
+  const bot = {api:{getChat:async () => ({}), answerCallbackQuery:async () => true}};
+  const router = createTelegramCallbackRouter({params:{bot,accountId:'default',shouldSkipUpdate:() => false,
+    runtime:{error:assert.fail}},message:{},authorization:{
+      resolveTelegramEventAuthorizationContext:async ({threadSpec}) => ({threadSpec,cfg,storeAllowFrom:[]}),
+      authorizeTelegramEventSender:async () => true, isTelegramModelCallbackAuthorized:async () => false}});
+  const click = (id, overrides={}) => router.route({me:{id:999},callbackQuery:{id:`fixture-${id}`,data:'ph:fixture',
+    from:{id,is_bot:false},message:{message_id:55,chat:{type:'private',id:123},from:{id:999},...overrides}}});
+  await click(321);
+  await click(123,{forward_origin:{type:'user'}});
+  await click(123,{chat});
+  await click(123);
+  assert.deepEqual(clicks, [['default','agent:zeus:main','123','123','ph:fixture','55']]);
+});
+
+test('General and a future topic are distinct from an ordinary group', async () => {
+  const {v: thread} = await load('helpers-CuzSXHEV');
+  assert.deepEqual(thread(message), {scope:'forum', id:1});
+  assert.deepEqual(thread({...message, is_topic_message:true, message_thread_id:34}), {scope:'forum', id:34});
+  assert.deepEqual(thread({...message, chat:{type:'group', id:-45}}), {scope:'none'});
+});
+
+test('native final and queued sending hooks can cancel independently', async () => {
+  const {n: final, t: queued} = await load('deliver-hooks-C_IGrVxf');
+  const seen = [];
+  const payload = {text:'fixture'};
+  const context = {channelId:'telegram', accountId, sessionKey};
+  const hooks = {
+    hasHooks: name => name === 'reply_payload_sending',
+    runReplyPayloadSending(event, ctx) { seen.push([event.kind, ctx.sessionKey]); return {cancel:true}; },
+    runMessageSending(event, ctx) { seen.push([event.to, event.threadId, ctx.accountId]); return {cancel:true}; },
+  };
+  const reply = await final({payload, hook:{kind:'final', channel:'telegram', sessionKey, context}}, hooks);
+  assert.equal(reply.cancelled, true);
+  const send = await queued({enabled:true, hookRunner:hooks, payload, payloadSummary:payload, channel:'telegram',
+    accountId, sessionKey, to:String(chat.id), threadId:34});
+  assert.equal(send.cancelled, true);
+  assert.deepEqual(seen, [['final', sessionKey], [String(chat.id), 34, accountId]]);
+});
+
+test('tool caller retains channel, account, topic and session across await only inside the turn', async () => {
+  const {m: withCaller, a: read} = await load('gateway-caller-context-DyUZPT5B');
+  const caller = {agentId:'hestia', sessionKey, turnSourceChannel:'telegram', turnSourceAccountId:accountId,
+    turnSourceTo:String(chat.id), turnSourceThreadId:34};
+  await withCaller(caller, async () => {
+    await Promise.resolve();
+    for (const [key, value] of Object.entries(caller)) assert.equal(read()[key], value, key);
+  });
+  assert.equal(read(), undefined);
+});
+
+test('media: queue pressure cannot turn a photo instruction into an unbound summary', async t => {
+  const {n:enqueue} = await load('enqueue-Cx4mwO4j');
+  const {b:clear} = await load('session-controller.mailbox-BpbsDHd2');
+  const key='agent:zeus:main';
+  const run={agentId:'zeus',sessionId:crypto.randomUUID(),sessionKey:key,config:{}};
+  const photo={run,prompt:'photo instruction',pantheonPhotoTurn:{factIndexes:[0]},disableCollectBatching:true};
+  const queue={mode:'followup',cap:1,dropPolicy:'summarize',debounceMs:0};
+  const submit=turn=>enqueue(key,turn,queue,'none',undefined,false);
+  assert.equal(submit(photo),true);
+  const mailbox=photo.controllerInput.mailbox;
+  t.after(()=>clear(mailbox,()=>{},'fixture'));
+  const refused=[];
+  assert.equal(submit({run,prompt:'new instruction',onQueueDisposition:reason=>refused.push(reason)}),false);
+  assert.deepEqual(refused,['queue-cap']);
+  assert.equal(mailbox.summarySources.length,0);
+  assert.equal(mailbox.items.length,1);
+  assert.equal(mailbox.items[0],photo);
+});
+
+test('media: a path in a caption is not an attachment', async () => {
+  const {n: images} = await load('images-BkC7d_Px');
+  const result = await images({model:{input:['text','image']}, workspaceDir:process.env.HOME,
+    prompt:'File: ~/.openclaw/media/inbound/synthetic.png'});
+  assert.deepEqual(result.detectedRefs, []);
+  assert.equal(result.skippedCount, 0);
+});
+
+const photoSource = {kind:'inter_session', sourceChannel:'telegram', sourceSessionKey:'agent:zeus:main',
+  sourceTool:'sessions_send', sourcePromptPrefix:'[Telegram photo caption]', telegramInstructionId:'734'};
+
+test('receiver rejects a photo instruction whose attachments were lost before admission', async () => {
+  const {prepareAgentContentPhase} = await load('agent-turn-service-BScNfuRP');
+  const {l: context} = await load('input-provenance-BIqYY_sR');
+  const request = {agentId:'main',message:`${context(photoSource).text}\n[Telegram photo caption]\nfixture\n[/Telegram photo caption]`};
+  const errors = [];
+  const result = await prepareAgentContentPhase({cfg:{},agentId:'main',request,normalizedAttachments:[],
+    inputProvenance:photoSource,respond:(ok,_,error) => errors.push([ok,error.code])});
+  assert.equal(result, undefined);
+  assert.deepEqual(errors, [[false,'INVALID_REQUEST']]);
+});
+
+test('restart: check the real transcript of the interrupted session before admitting another run', async t => {
+  const {D: upsert} = await load('session-store-runtime-5yNAVEq8');
+  const {r: append} = await load('session-transcript-runtime-DzkBua3b');
+  const {g: summary} = await load('session-transcript-readers-BM75CrT8');
+  const {O: setConfig, t: clear} = await load('runtime-snapshot-CHOx-IX-');
+  const dir = mkdtempSync(join(tmpdir(), 'target-restart-'));
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const target = {sessionId:crypto.randomUUID(),sessionKey:'agent:main:main',agentId:'main',storePath:join(dir,'sessions.json')};
+  const config = {agents:{entries:{main:{}}},session:{store:target.storePath}};
+  setConfig(config);
+  t.after(clear);
+  const entry = {sessionId:target.sessionId,updatedAt:Date.now()};
+  await upsert({...target,entry});
+  for (const [id,provenance] of [['photo:user',photoSource],['text',{kind:'external_user',sourceChannel:'telegram'}]]) {
+    const saved = await append({...target,config,
+      message:{role:'user',timestamp:Date.now(),content:'fixture',provenance,idempotencyKey:id}});
+    assert.equal(saved.kind,'result');
+  }
+  for (const [sourceRunId,expected] of [['photo',true],['text',false]]) {
+    const result = await summary({...target,sessionEntry:entry},{kind:'recovery-checkpoint',sourceRunId});
+    assert.equal(result.kind,'recovery-checkpoint');
+    assert.equal(result.checkpoint?.photoRequired,expected);
+  }
+});
+
+test('restart: lost photo fails durably before enqueue, ordinary text resumes once', async t => {
+  const {D:upsert} = await load('session-store-runtime-5yNAVEq8');
+  const {r:replace} = await load('session-accessor.sqlite-replacement-projection-wLGIvSms');
+  const {i:readEntry} = await load('session-entry-read-runtime-BMzvAZcB');
+  const {r:append,d:readEvents} = await load('session-transcript-runtime-DzkBua3b');
+  const {O:setConfig,t:clear} = await load('runtime-snapshot-CHOx-IX-');
+  const {resumeMarkedSessions} = await load('session-restart-resume-DiaH0kcx');
+  const dir = mkdtempSync(join(tmpdir(),'restart-store-'));
+  const config = {agents:{entries:{main:{default:true},zeus:{}}},session:{store:join(dir,'{agentId}','sessions.json')}};
+  setConfig(config);
+  const seen=[], queued=[], warnings=[];
+  t.after(()=>{
+    delete globalThis.fixtureLogin;
+    delete globalThis.fixtureEnqueue;
+    clear();
+    rmSync(dir,{recursive:true,force:true});
+  });
+  globalThis.fixtureLogin=({sessionKey,assertCurrent})=>{assertCurrent();seen.push(sessionKey);};
+  globalThis.fixtureEnqueue=(_,opts)=>{
+    queued.push(opts.sessionKey);
+    return {accepted:Promise.resolve({ok:true}),settled:Promise.resolve({status:'done'})};
+  };
+  const targets=[];
+  for (const agentId of ['main','zeus']) {
+    const target={agentId,sessionId:crypto.randomUUID(),sessionKey:`agent:${agentId}:main`,storePath:join(dir,agentId,'sessions.json')};
+    const sourceRunId=crypto.randomUUID();
+    await upsert({...target,entry:{sessionId:target.sessionId,updatedAt:Date.now()}});
+    await append({...target,config,message:{role:'user',timestamp:Date.now(),content:'fixture',idempotencyKey:`${sourceRunId}:user`,
+      provenance:agentId==='main'?photoSource:{kind:'external_user',sourceChannel:'telegram'}}});
+    // The public SDK projects away private lifecycle markers.
+    await replace({...target,sessionKeys:[target.sessionKey],requireWriteSuccess:true,update:async ([row])=>({
+      replacements:[{...row,entry:{...row.entry,resumeAfterRestart:{sourceRunId}}}]
+    })});
+    assert.equal((await readEntry(target)).resumeAfterRestart?.sourceRunId,sourceRunId);
+    targets.push({...target,sourceRunId});
+  }
+  const resume=()=>resumeMarkedSessions({context:{getRuntimeConfig:()=>config,resolveGatewayContext:()=>({})},
+    signal:AbortSignal.timeout(20000),log:{warn:text=>warnings.push(text),info(){},debug(){}}});
+  await resume();
+  assert.deepEqual(seen.sort(),['agent:main:main','agent:zeus:main'],JSON.stringify(warnings));
+  assert.deepEqual(queued,['agent:zeus:main'],JSON.stringify(warnings));
+  assert.match(warnings.join('\n'),/Original Telegram photo unavailable/);
+  const failure=(await readEvents({...targets[0],config})).at(-1);
+  assert.equal(failure.customType,'run-failed-before-reply',JSON.stringify(failure));
+  assert.equal(failure.details.runId,`restart-resume:${targets[0].sourceRunId}`);
+  assert.match(failure.details.error,/Original Telegram photo unavailable/);
+  for (const target of targets) assert.equal((await readEntry(target)).resumeAfterRestart,undefined);
+  await resume();
+  assert.equal(seen.length,2);
+  assert.equal(queued.length,1);
+});
+
+test('media: the original Telegram instruction survives normalization for a photo hand-off', async () => {
+  const {S: normalize} = await load('input-provenance-BIqYY_sR');
+  const {i: schema} = await load('primitives-CG4xXJyd');
+  const source = {kind:'inter_session', sourceChannel:'telegram', sourceSessionKey:'agent:zeus:main',
+    sourceTool:'sessions_send', telegramInstructionId:'734'};
+  assert.deepEqual(normalize(source), source);
+  const pattern = new RegExp(schema.properties.telegramInstructionId.pattern);
+  assert.ok(pattern.test('734'));
+  for (const bad of ['0','-1','1.2','2e4',' 123']) assert.ok(!pattern.test(bad));
+});
+
+test('profile: stale session route is replaced and a missing snapshot prevents a model attempt', async t => {
+  const {i: resolve} = await load('agent-scope-config-CnbR1gon');
+  const {t: fallback} = await load('model-fallback-runner-B5UxepzI');
+  const dir = mkdtempSync(join(tmpdir(), 'target-profiles-'));
+  t.after(() => { delete process.env.PANTHEON_PROFILE_FILE; rmSync(dir, {recursive:true}); });
+  const profile = {connectionId:'test', generation:'one', provider:'fixture', route:'pantheon-astra',
+    model:'gpt-6.3-astra', effort:'high'};
+  const file = process.env.PANTHEON_PROFILE_FILE = join(dir,'profiles.json');
+  writeFileSync(file, JSON.stringify({version:1, revision:1, profiles:{main:profile, seneca:profile, zeus:profile}}), {mode:0o600});
+  writeFileSync(join(dir,'connections.json'), JSON.stringify([{id:'test', generation:'one',
+    models:[{...profile, images:true, tools:true, efforts:['high']}]}]), {mode:0o600});
+  const cfg = {agents:{entries:{zeus:{model:'old'}}}, models:{providers:{fixture:{api:'openai-responses',
+    models:[{id:'pantheon-astra', reasoning:true, input:['text','image']}]}}}};
+  assert.deepEqual(resolve(cfg,'zeus').model, {primary:'fixture/pantheon-astra', fallbacks:[]});
+  rmSync(file);
+  let attempts = 0;
+  await assert.rejects(fallback({cfg, agentId:'zeus', provider:'fixture', model:'old',
+    run:async () => { attempts++; }}), /Профиль модели недоступен/);
+  assert.equal(attempts, 0);
+});

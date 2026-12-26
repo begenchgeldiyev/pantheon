@@ -4,17 +4,20 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {join} from 'node:path';
-import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 
 const dist=join(process.env.PANTHEON_FIXTURE_PACKAGE,'dist');
-const {n:complete}=await import(join(dist,'stream-HAqhplJr.mjs'));
+const december=JSON.parse(readFileSync(join(dist,'../package.json'))).version==='2026.12.20';
+const {n:complete}=await import(join(dist,december?'stream-0WvGwhev.mjs':'stream-HAqhplJr.mjs'));
 const {profileOptions,pinRun}=await import(join(dist,'pantheon-agent-profiles.mjs'));
 const {collectTelegramPhotos,createNativePhotoHandoff}=await import(join(dist,'pantheon-native-images.mjs'));
-const {isConfiguredCommandOwner}=await import(join(dist,'command-auth-SAX2LvcA.mjs'));
-const {r:agentConfig}=await import(join(dist,'agent-scope-config-fjA2T9Gz.mjs'));
-const {C:activate}=await import(join(dist,'runtime-DbAbpcIy.mjs'));
-const {t:empty}=await import(join(dist,'registry-empty-mS6HujHb.mjs'));
+const isConfiguredCommandOwner=december?(await import(join(dist,'command-owner-facts-DzCb1DiL.mjs'))).n:
+  (await import(join(dist,'command-auth-SAX2LvcA.mjs'))).isConfiguredCommandOwner;
+const agentConfig=december?(await import(join(dist,'agent-scope-config-CnbR1gon.mjs'))).i:
+  (await import(join(dist,'agent-scope-config-fjA2T9Gz.mjs'))).r;
+const {C:activate}=await import(join(dist,december?'runtime-Dn2DfHFr.mjs':'runtime-DbAbpcIy.mjs'));
+const {t:empty}=await import(join(dist,december?'registry-empty-zFwjoaX9.mjs':'registry-empty-mS6HujHb.mjs'));
 
 test('pinned Responses transport sends only current pixels on all three high-effort profiles',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'household-'));

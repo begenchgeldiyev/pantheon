@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
+import { createRequire, registerHooks } from 'node:module';
+import { fixtureChunks } from './runtime-chunks.mjs';
 
 const [, , mode, option] = process.argv;
 assert.ok(['regression', 'safety'].includes(mode), 'Run via tests/check-native-image-input');
@@ -13,7 +15,13 @@ const runtime = '/opt/pantheon/runtime/node/lib/node_modules/openclaw';
 const readJson = async (path) => JSON.parse(await readFile(path, 'utf8'));
 const pins = await readJson('/releases.json');
 const { version } = await readJson(join(runtime, 'package.json'));
-assert.equal(version, pins.openclaw.version, 'OpenClaw release pin');
+const {december, load:importOpenClaw} = fixtureChunks(runtime);
+if (december) {
+  const archive = await readFile(process.env.PANTHEON_FIXTURE_ARCHIVE);
+  assert.equal(createHash('sha256').update(archive).digest('hex'),
+    '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a');
+  assert.equal(version, '2026.12.20');
+} else assert.equal(version, pins.openclaw.version, 'OpenClaw release pin');
 assert.equal(process.versions.node, pins.node.version, 'Node release pin');
 
 const root = await mkdtemp('/tmp/pantheon-native-images-');
@@ -27,7 +35,6 @@ Object.assign(process.env, {
 });
 await mkdir(process.env.TMPDIR, { recursive: true });
 
-const importOpenClaw = (chunk) => import(join(runtime, 'dist', chunk));
 const { n: loadPromptImages } = await importOpenClaw('images-BCeXIEbB.mjs');
 const { n: getMediaRoots } = await importOpenClaw('local-roots-DAf_qitH.mjs');
 const { t: projectMedia } = await importOpenClaw('media-note-YyltUgNU.mjs');
@@ -39,7 +46,8 @@ const agents = [
   { id: 'seneca', name: 'Seneca', workspaceOnly: true },
 ].map((agent) => ({ ...agent, workspace: join(state, `workspace-${agent.id}`) }));
 const [zeus, ...receivers] = agents;
-const config = { agents: { list: agents.map(({ id, workspace }) => ({ id, workspace })) } };
+const config = { agents: december ? {entries:Object.fromEntries(agents.map(({id, workspace}) => [id, {workspace}]))}
+  : { list: agents.map(({ id, workspace }) => ({ id, workspace })) } };
 
 const redJpeg = {
   id: 'red.jpg', mimeType: 'image/jpeg',
@@ -113,9 +121,16 @@ function imageIdentity({ data, mimeType }) {
 
 let checkConverters;
 if (mode === 'regression' || patched) {
-  const aiDist = join(runtime, 'node_modules', '@openclaw', 'ai', 'dist');
-  const { I: convertResponsesMessages } = await import(join(aiDist, 'openai-responses-shared-CNfHudFg.mjs'));
-  const { l: buildAnthropicRequest } = await import(join(aiDist, 'anthropic-stream-reducer-C__ByTq1.mjs'));
+  const aiDist = dirname(createRequire(join(runtime,'package.json')).resolve('@openclaw/ai'));
+  if (december) registerHooks({load(url, context, next) {
+    const result = next(url, context);
+    return url.endsWith('/anthropic-stream-lifecycle-kvrLb-0V.mjs')
+      ? {...result, source:`${result.source}\nexport {buildAnthropicRequest};`} : result;
+  }});
+  const convertResponsesMessages = december ? (await import(join(aiDist,'openai-responses-request-fetch-OXSWRRRg.mjs'))).$
+    : (await import(join(aiDist,'openai-responses-shared-CNfHudFg.mjs'))).I;
+  const buildAnthropicRequest = december ? (await import(join(aiDist,'anthropic-stream-lifecycle-kvrLb-0V.mjs'))).buildAnthropicRequest
+    : (await import(join(aiDist,'anthropic-stream-reducer-C__ByTq1.mjs'))).l;
 
   checkConverters = async (turn, images, expected, input) => {
     const text = turn.prompt ? [{ type: 'text', text: turn.prompt }] : [];

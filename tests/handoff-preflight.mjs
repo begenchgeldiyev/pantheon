@@ -7,6 +7,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { fixtureChunks } from './runtime-chunks.mjs';
 
 const home = await mkdtemp(join(tmpdir(), 'handoff-home-'));
 after(() => rm(home, { recursive: true, force: true }));
@@ -18,8 +19,7 @@ Object.assign(process.env, {
   OPENCLAW_CONFIG_PATH: join(state, 'openclaw.json'),
 });
 
-const dist = join(process.env.PANTHEON_FIXTURE_PACKAGE, 'dist');
-const importPinned = (chunk) => import(join(dist, chunk));
+const {december,load:importPinned} = fixtureChunks(process.env.PANTHEON_FIXTURE_PACKAGE);
 registerHooks({
   load(url, context, next) {
     const result = next(url, context);
@@ -30,8 +30,10 @@ registerHooks({
   },
 });
 
-const { runCommandPreflightMaintenance: preflight } = await importPinned('agent-command-BxfPyneb.mjs');
-const { f: withCaller, o: getCaller, t: captureCaller } = await importPinned('gateway-caller-context-4PMKhr4G.mjs');
+const preflight = december ? foreground : (await importPinned('agent-command-BxfPyneb.mjs')).runCommandPreflightMaintenance;
+const { f: withCaller, o: getCaller, t: captureLegacy } = await importPinned('gateway-caller-context-4PMKhr4G.mjs');
+const { o: prepareCaller } = december ? await importPinned('gateway-caller-context-DyUZPT5B.mjs') : {};
+const captureCaller = december ? () => getCaller().receiptAuthority : captureLegacy;
 const { c: runInstance, o: operatorAuthority } = await importPinned('admitted-run-context-CSEnDWW9.mjs');
 const { f: lifecycleGeneration } = await importPinned('agent-run-registry-Dvv4_0by.mjs');
 const { O: setRuntimeConfig } = await importPinned('runtime-snapshot-vj1MIh8M.mjs');
@@ -40,11 +42,39 @@ const { r: appendMessage } = await importPinned('session-transcript-runtime-C-wt
 
 const senderKey = 'agent:zeus:main';
 const provenance = { kind: 'inter_session', sourceTool: 'sessions_send', sourceChannel: 'telegram', sourceSessionKey: senderKey };
-const expiredCaller = /agent tool caller authority is no longer active/;
+const expiredCaller = /agent tool caller (?:authority|admission) is no longer active/;
 const revokedSource = 'recipient source revoked';
 const cancelledRecipient = new Error('recipient run cancelled');
 const usage = { input: 1, output: 1, totalTokens: 2, cacheRead: 0, cacheWrite: 0,
   cost: { input: 0, output: 0, total: 0, cacheRead: 0, cacheWrite: 0 } };
+
+// December moves preemptive compaction into the recipient's embedded request.
+// Drive both foreground admission and the real request boundary under pressure.
+async function foreground(params) {
+  const {n:prepare} = await importPinned('maintenance-BdsVd0Iv.mjs');
+  const {t:run} = await importPinned('embedded-agent-BgECZgbU.mjs');
+  const {i:readEntry} = await importPinned('session-entry-read-runtime-BMzvAZcB.mjs');
+  const {opts,modelSelection:{provider,model}}=params;
+  const {t:attachFacts,n:readFacts}=await importPinned('agent-command-admission-facts-BDFRVMqT.mjs');
+  const ingress={kind:'system',boundary:'fixture',state:'present'};
+  const facts={ingress};
+  attachFacts(opts,facts);
+  const runId=opts.operationalRunInstance.runId;
+  const {prepared,admission}=prepare({...params,prepared:{...params.prepared,runId},
+    ingress});
+  const {sessionAgentId:agentId,sessionId,sessionKey,storePath,workspaceDir,cfg,timeoutMs,body}=prepared;
+  const target={agentId,sessionId,sessionKey,storePath};
+  try {
+    assert.equal(readFacts(opts.operationalRunInstance),facts,'preserve native admission facts');
+    opts.abortSignal.throwIfAborted();
+    admission.assertSourceCurrent();
+    const result=await run({...target,runId,workspaceDir,config:cfg,provider,model,timeoutMs,
+      sessionTarget:target,sessionFile:sessionKey,preparedRunAdmission:admission,prompt:body,
+      messageChannel:'internal',inputProvenance:opts.inputProvenance,abortSignal:opts.abortSignal});
+    assert.ok(!result.meta.error,JSON.stringify(result.meta.error));
+    return await readEntry(target);
+  } finally { await admission.finish(); }
+}
 
 async function startSummaryEndpoint(t) {
   const requests = [];
@@ -56,7 +86,12 @@ async function startSummaryEndpoint(t) {
       res.writeHead(404).end();
       return;
     }
-    const text = 'Synthetic summary of previous requests.';
+    const text = december && requests.length === 1 ? [
+      '## Goal', 'Synthetic summary of previous requests.', '## Pending asks', 'None',
+      '## In progress', 'None', '## Next', 'None', '## Done', 'Answered four questions.',
+      '## Decisions', 'None', '## Constraints', 'None', '## Exact identifiers', 'None',
+      '## Unverified', 'None',
+    ].join('\n') : 'Synthetic summary of previous requests.';
     const part = { type: 'output_text', text, annotations: [] };
     const item = { type: 'message', id: 'msg_fixture', role: 'assistant', status: 'completed', content: [part] };
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -77,7 +112,7 @@ async function startSummaryEndpoint(t) {
 }
 
 async function runPreflight(t, { agentId = 'main', callerAgent = 'zeus', callerChannel = 'telegram', inputProvenance = provenance,
-  revokeOnRetain = false, cancelOnRetain = false } = {}) {
+  revokeOnRetain = false, cancelOnRetain = false, expireOnRetain = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'handoff-preflight-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const { requests, baseUrl } = await startSummaryEndpoint(t);
@@ -105,7 +140,7 @@ async function runPreflight(t, { agentId = 'main', callerAgent = 'zeus', callerC
   await upsertSession({ agentId, sessionKey, storePath, entry: sessionEntry });
   for (let i = 0; i < 4; i++) {
     for (const message of [
-      { role: 'user', content: `History turn ${i}. `.repeat(300), timestamp: Date.now() },
+      { role: 'user', content: `History turn ${i}. `.repeat(december ? 830 : 300), timestamp: Date.now() },
       { role: 'assistant', content: [{ type: 'text', text: `Answer ${i}` }], provider, model, api,
         usage, stopReason: 'stop', timestamp: Date.now() },
     ]) {
@@ -117,16 +152,21 @@ async function runPreflight(t, { agentId = 'main', callerAgent = 'zeus', callerC
   const recipientAbort = new AbortController();
   let recipientActive = true;
   let senderActive = true;
+  const receipt = december ? await prepareCaller() : undefined;
   return withCaller({
     agentId: callerAgent,
     sessionKey: callerKey,
     turnSourceChannel: callerChannel,
     operationalRunInstance: runInstance(randomUUID()),
-    receiptAuthority: () => senderActive,
+    receiptAuthority: receipt?.assertCurrent ?? (() => senderActive),
   }, async () => {
     captureCaller()();
-    senderActive = false;
-    assert.throws(() => captureCaller()(), expiredCaller);
+    function expire() {
+      receipt?.release();
+      senderActive = false;
+      assert.throws(() => captureCaller()(), expiredCaller);
+    }
+    if (!expireOnRetain) expire();
     try {
       const entry = await preflight({
         prepared: { cfg, sessionAgentId: agentId, sessionKey, sessionId, workspaceDir: dir, timeoutMs: 30000,
@@ -135,8 +175,9 @@ async function runPreflight(t, { agentId = 'main', callerAgent = 'zeus', callerC
           inputProvenance, operationalRunInstance: runInstance(randomUUID()), abortSignal: recipientAbort.signal,
           assertSourceCurrent() { if (!recipientActive) throw new Error(revokedSource); },
           operatorAuthority: operatorAuthority({
-            scopes: ['operator.write'], assertCurrent() {},
+            scopes: ['operator.write'], grant:{owner:false}, assertCurrent() {},
             retain() {
+              if (expireOnRetain) expire();
               if (revokeOnRetain) recipientActive = false;
               if (cancelOnRetain) recipientAbort.abort(cancelledRecipient);
             },
@@ -148,8 +189,12 @@ async function runPreflight(t, { agentId = 'main', callerAgent = 'zeus', callerC
         lifecycleGeneration: lifecycleGeneration(),
         onCommittedSessionId: assert.fail,
       });
-      assert.deepEqual(requests.map(({ path }) => path), ['/v1/responses']);
+      assert.deepEqual(requests.map(({ path }) => path), december ? ['/v1/responses','/v1/responses'] : ['/v1/responses']);
       assert.match(requests[0].body, /History turn 0/);
+      if (december) {
+        assert.match(requests[1].body, /Synthetic summary of previous requests/);
+        assert.match(requests[1].body, /Accepted hand-off/);
+      }
       assert.equal(entry.sessionId, sessionId);
       assert.equal(entry.compactionCount, 1);
       return entry;
@@ -181,6 +226,10 @@ test('recipient cancellation during compaction authority retention blocks prefli
 
 test('unrelated caller still fails the native receipt check', async (t) => {
   await assert.rejects(runPreflight(t, { callerAgent: 'seneca' }), expiredCaller);
+});
+
+if (december) test('a receipt revoked during admission blocks an unrelated caller without losing native facts', async t => {
+  await assert.rejects(runPreflight(t, {callerAgent:'seneca',expireOnRetain:true}),expiredCaller);
 });
 
 test('Telegram provenance does not override an unrelated ambient channel', async (t) => {

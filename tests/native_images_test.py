@@ -29,7 +29,7 @@ class NativeImagePatchTest(unittest.TestCase):
         self.enterContext(patch.object(native_images, "PATCHES", self.patches))
 
     def write_version(self, version):
-        (self.package / "package.json").write_text(json.dumps({"version": version}))
+        (self.package / "package.json").write_text(json.dumps({"name": "openclaw", "version": version}))
 
     def assert_not_patched(self, second=None):
         self.assertEqual(self.first.read_bytes(), self.original)
@@ -54,6 +54,25 @@ class NativeImagePatchTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires OpenClaw"):
             native_images.patch_openclaw(self.package)
         self.assert_not_patched()
+
+    def test_candidate_cannot_be_applied_by_the_release_installer(self):
+        from deploy.hestia_candidate import VERSION
+        self.write_version(VERSION)
+        with self.assertRaisesRegex(ValueError, 'requires OpenClaw'):
+            native_images.patch_openclaw(self.package)
+        self.assert_not_patched()
+
+    def test_candidate_rejects_wrong_package_and_drift_before_writes(self):
+        from deploy.hestia_candidate import VERSION, patch_fixture
+        (self.package / 'package.json').write_text(json.dumps({'name':'other', 'version':VERSION}))
+        with self.assertRaisesRegex(ValueError, 'package identity'):
+            patch_fixture(self.package)
+        (self.package / 'package.json').write_text(json.dumps({'name':'openclaw', 'version':VERSION}))
+        self.second.write_bytes(b'drift')
+        with patch('deploy.hestia_candidate.PATCHES', self.patches):
+            with self.assertRaisesRegex(ValueError, 'non-pristine.*second'):
+                patch_fixture(self.package)
+        self.assert_not_patched(second=b'drift')
 
     def test_refuses_existing_profile_helper_before_creating_other_files(self):
         (self.dist / 'pantheon-agent-profiles.mjs').write_text('existing')
@@ -84,6 +103,18 @@ class NativeImagePatchTest(unittest.TestCase):
             native_images.patch_openclaw(self.package)
         self.assertTrue(self.dist.is_symlink())
         self.assertEqual(set(outside.iterdir()), {outside / self.first.name, outside / self.second.name})
+        self.assert_not_patched()
+
+    def test_worker_directory_cannot_redirect_a_patch_outside_dist(self):
+        outside = self.root / 'workers'
+        outside.mkdir()
+        worker = outside / 'reader.mjs'
+        worker.write_bytes(self.original)
+        (self.dist / 'infra').symlink_to(outside, target_is_directory=True)
+        self.patches['infra/reader.mjs'] = self.patches[self.first.name]
+        with self.assertRaises(ValueError):
+            native_images.patch_openclaw(self.package)
+        self.assertEqual(worker.read_bytes(), self.original)
         self.assert_not_patched()
 
     def assert_rejects_linked_chunk(self, link):

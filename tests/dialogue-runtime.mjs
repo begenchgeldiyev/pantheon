@@ -2,10 +2,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const load = name => import(pathToFileURL(resolve(process.env.PANTHEON_FIXTURE_PACKAGE, 'dist', name)));
-const { f: silent, u: continuation } = await load('sdk-B0aTjN8h.mjs');
+const december = JSON.parse(readFileSync(resolve(process.env.PANTHEON_FIXTURE_PACKAGE, 'package.json'))).version === '2026.12.20';
+const sdk = await load(december ? 'tool-terminal-outcome-BpCb9r9w.mjs' : 'sdk-B0aTjN8h.mjs');
+const silent = december ? sdk.D : sdk.f;
+const continuation = december ? sdk.C : sdk.u;
+function expectRecovery(params) {
+  const result = continuation(params);
+  if (december) {
+    assert.match(result.instruction, /Do not repeat completed tool calls/);
+    assert.equal(result.disableTools, true);
+  } else assert.match(result, /completed its tool calls/);
+}
 
 function turn(name, wrapped, target = 'main') {
   const handoff = name === 'sessions_send';
@@ -26,7 +37,7 @@ function turn(name, wrapped, target = 'main') {
     itemLifecycle: { startedCount: 1, completedCount: 1, activeCount: 0 }, replayMetadata: { hadPotentialSideEffects: true },
   };
   return { params: { attempt, payloadCount: 0, executionContract: 'strict-agentic', allowEmptyStopContinuation: true,
-    terminalReplyExpectation: 'required' }, final, result, batch, call };
+    ...(december && {replyDeliveryState:'missing'}), terminalReplyExpectation: 'required' }, final, result, batch, call };
 }
 
 for (const [name, wrapped, target] of [['sessions_send', true, 'main'], ['sessions_send', false, 'seneca'], ['message', false], ['message', true]]) {
@@ -58,7 +69,7 @@ test('ordinary failures, missing evidence and unrelated calls keep upstream reco
     const fixture = turn('sessions_send', false);
     change(fixture);
     assert.equal(silent(fixture.params), false);
-    assert.match(continuation(fixture.params), /completed its tool calls/);
+    expectRecovery(fixture.params);
   }
   const wrong = turn('message', false);
   wrong.result.toolCallId = 'other';
@@ -68,11 +79,11 @@ test('ordinary failures, missing evidence and unrelated calls keep upstream reco
   const stale = turn('sessions_send', true);
   stale.params.attempt.messagesSnapshot.splice(2, 0, { role: 'user', content: 'new request' });
   assert.equal(silent(stale.params), false);
-  assert.match(continuation(stale.params), /completed its tool calls/);
+  expectRecovery(stale.params);
   const later = turn('read', false);
   later.params.attempt.messagesSnapshot.splice(1, 0, ...turn('message', false).params.attempt.messagesSnapshot.slice(1));
   assert.equal(silent(later.params), false);
-  assert.match(continuation(later.params), /completed its tool calls/);
+  expectRecovery(later.params);
 });
 
 test('preserve visible answers and do not infer success from contradictory receipts or interrupted turns', () => {

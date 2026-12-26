@@ -266,7 +266,30 @@ test('one message has distinct stable slots for purchases and reminders, indepen
   }
   assert.equal((await b.invoke(turn,'budget.totals',{})).data.kopecks,15000);
   assert.equal((await b.invoke(turn,'budget.add',{...purchases[0],payer:'22'})).status,'conflict');
+  assert.equal((await b.invoke(turn,'budget.add',{...purchases[0],amount:'101',purpose:'чай зелёный'})).status,'conflict');
+  assert.equal((await b.invoke(turn,'reminder.create',{...reminders[1],text:'Не забыть хлеб'})).status,'conflict');
+  assert.equal((await b.invoke(turn,'reminder.create',{...reminders[1],text:'Неопределённый предмет'})).status,'clarify');
   assert.equal((await b.invoke(turn,'reminder.list',{})).data.items.length,2);
+});
+
+test('a paraphrase or recomputed deadline cannot create another action for one request',async t=>{
+  const {bridge:b}=await fixture(t);
+  const turn=await b.admit('test',update(602,'Напомни купить чай через час'));
+  const at=now()+3600;
+  const create=(text,deadline=at)=>b.invoke(turn,'reminder.create',{at:deadline,text});
+  const first=await create('Купить чай');
+  assert.equal(first.status,'ok');
+  assert.equal((await create('Не забыть купить чай')).status,'conflict');
+  assert.equal((await create('Сходить за заваркой',at+1)).status,'conflict');
+  assert.deepEqual(await create('Купить чай'),first);
+  assert.deepEqual((await b.invoke(turn,'reminder.list',{})).data.items.map(r=>r.ref),[first.data.ref]);
+  const pair=await b.admit('test',update(603,'Напомни купить хлеб и купить молоко'));
+  for(const subject of ['хлеб','молоко']){
+    assert.equal((await b.invoke(pair,'reminder.create',{at,text:'Купить '+subject})).status,'ok');
+    assert.equal((await b.invoke(pair,'reminder.create',{at,text:'Не забыть '+subject})).status,'conflict');
+  }
+  assert.equal((await b.invoke(pair,'reminder.create',{at,text:'Купить'})).status,'clarify');
+  assert.equal((await b.invoke(pair,'reminder.list',{})).data.items.length,3);
 });
 
 test('confirmation and independent final each have one receipt, neither blocks the other',async t=>{

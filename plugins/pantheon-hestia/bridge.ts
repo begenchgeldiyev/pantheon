@@ -1,5 +1,5 @@
 import {execFile} from 'node:child_process';
-import {createHash,randomBytes} from 'node:crypto';
+import {randomBytes} from 'node:crypto';
 import {join} from 'node:path';
 import {active,admit,membershipChange} from './admission.ts';
 import {command,result,type Access,type Data,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
@@ -25,25 +25,36 @@ const writes=['calendar.create','calendar.move','calendar.cancel'] as const;
 const reserved=['actor','account','forum','topic','source','update','epoch','message','grant','policy','scope',
   'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote'];
 
-// Select the business item independently of invocation order. Other fields
-// (e.g. payer, category or watch threshold) remain part of the fingerprint:
-// changing them on a retry conflicts instead of silently creating another row.
-function logicalItem(op:string,args:Data){
-  if(typeof args.ref==='string')return args.ref;
-  let key:unknown[];
+// Number the original clauses, never the calls. Only an unambiguous match can
+// select a clause in a list; model wording and times stay in the fingerprint.
+function words(text:string):string[]{
+  return text.toLowerCase().replaceAll('ё','е').match(/[\p{L}\p{N}]+/gu)??[];
+}
+
+function logicalItem(msg:Message,op:string,args:Data,terms:Settings['terms']){
+  let description:unknown;
   switch(op){
-    case 'budget.add': key=[args.date,args.currency,args.amount,args.purpose,args.distinct];break;
-    case 'reminder.create': key=[args.at,args.text];break;
-    case 'memory.add': key=[args.subject,args.kind,args.value];break;
-    case 'watch.start': {
-      const criteria=args.criteria as PublicCriteria;
-      key=[criteria.kind,criteria.subjects,criteria.month];break;
-    }
-    case 'calendar.create': key=[args.start,args.title];break;
-    case 'calendar.busy': key=[args.start,args.end];break;
-    default:return 'first';
+    case 'budget.add': description=args.purpose;break;
+    case 'reminder.create': description=args.text;break;
+    case 'memory.add': description=args.value;break;
+    case 'calendar.create': description=args.title;break;
+    case 'watch.start': description=(args.criteria as PublicCriteria).subjects.map(id=>terms[id]).join(' ');break;
+    case 'calendar.busy': return `range:${args.start}:${args.end}`;
+    default:return typeof args.ref==='string'?args.ref:'first';
   }
-  return 'new:'+createHash('sha256').update(JSON.stringify(key)).digest('hex');
+  const clauses=(msg.text??msg.caption??'').split(/(?:[;\n]+|,\s+|\s+и\s+)/iu)
+    .map(words).filter(tokens=>tokens.length);
+  if(clauses.length<=1)return 'first';
+  const anchors=new Map<string,number|null>();
+  clauses.forEach((clause,i)=>{
+    for(const word of new Set(clause))anchors.set(word,anchors.has(word)?null:i);
+  });
+  const matches=new Set<number>();
+  for(const word of words(typeof description==='string'?description:'')){
+    const index=anchors.get(word);
+    if(index!=null)matches.add(index);
+  }
+  return matches.size===1?`clause:${[...matches][0]}`:null;
 }
 
 export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
@@ -134,7 +145,8 @@ export class Bridge {
     if(!this.turns.has(turn)||!input || Object.getPrototypeOf(input)!==Object.prototype ||
        Object.keys(input).some(k=>reserved.includes(k)))return denied;
     const {revision=0,...args}=structuredClone(input);
-    const item=logicalItem(op,args);
+    const item=logicalItem(this.turns.get(turn)!,op,args,this.settings.terms);
+    if(item===null)return {status:'clarify',data:{}};
     const cmd=command({v:1,source:turn.origin,op,item,revision,args});
     if(!await this.current(turn))return denied;
     const quote=(op==='budget.add'||op==='budget.correct')&&!args.rate?

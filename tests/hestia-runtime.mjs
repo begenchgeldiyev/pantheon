@@ -48,7 +48,7 @@ test('target contract: package, Node and the exact pristine archive', () => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json')));
   assert.equal(pkg.name, 'openclaw');
   assert.equal(pkg.version, '2026.12.20');
-  assert.equal(process.versions.node, '24.21.0');
+  assert.equal(process.versions.node, '24.24.0');
   const archive = readFileSync(process.env.PANTHEON_FIXTURE_ARCHIVE);
   assert.equal(createHash('sha256').update(archive).digest('hex'),
     '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a');

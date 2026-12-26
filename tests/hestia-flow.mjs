@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync,spawnSync} from 'node:child_process';
@@ -21,6 +21,7 @@ async function fixture(t) {
     mkdirSync(join(home,path),{recursive:true,mode:0o700});
   const key=randomBytes(32).toString('hex');
   writeFileSync(join(home,'.config/pantheon/hestia.key'),key,{mode:0o600});
+  writeFileSync(join(home,'.config/pantheon/hermes-calendar.id'),'fixture',{mode:0o600});
   for(const mode of ['hestia','hermes-calendar','hestia-plugin'])
     execFileSync('bash',['bin/install-pantheon-helpers',mode,join(home,mode)]);
   const binary=join(home,'hestia/pantheon-hestia');
@@ -33,6 +34,12 @@ async function fixture(t) {
   await observe();
   return {bridge,home,binary,rpc,load,observe};
 }
+
+test('startup prepares empty Hermes storage and rejects a replaced calendar before the first booking',async t=>{
+  const {home,bridge}=await fixture(t);
+  writeFileSync(join(home,'.config/pantheon/hermes-calendar.id'),'another');
+  await assert.rejects(bridge.setup(settings));
+});
 
 test('all operations wired: installed helper, authenticated turns, replay, scoped effects and job receipts',async t=>{
   const {bridge:b,home,binary,load,observe}=await fixture(t);
@@ -78,7 +85,6 @@ test('all operations wired: installed helper, authenticated turns, replay, scope
 function calendarFixture(home){
   // Keep the installed Hermes authority, mapping and conditional operations;
   // only the Google transport is replaced, in the disposable provider process.
-  writeFileSync(join(home,'.config/pantheon/hermes-calendar.id'),'fixture',{mode:0o600});
   writeFileSync(join(home,'hermes-calendar/pantheon-hermes-calendar'),`#!/usr/bin/python3
 import sys,json
 sys.dont_write_bytecode=True
@@ -93,11 +99,69 @@ def fake(method,path,headers,data):
     row.update(data or {'status':'cancelled'})
     row['etag']=row.get('etag','')+'v'
     store.write_text(json.dumps(row))
+    if method=='PATCH':raise TimeoutError()
     return row
 adapter._google=fake
 adapter.main()
 `);
 }
+
+test('restart between move and reminder: read back once without a second provider write',async t=>{
+  const {bridge:b,home,load,rpc}=await fixture(t);
+  calendarFixture(home);
+  const start=now()+9000,zone='Asia/Tomsk';
+  const io=b.delivery(assert.fail);
+  const first=await b.admit('test',update(401,'Добавь кино завтра в 18:00'));
+  const event=await b.plan(first,'calendar.create',{title:'кино',kind:'cinema',start,end:start+3000,zone},io);
+  assert.equal(event.status,'ok');
+  const next=await b.admit('test',update(402,'Перенеси кино на час позже',22));
+  const move={...event.data,start:start+3600,end:start+6600,zone};
+  assert.equal((await b.plan(next,'calendar.move',move,io)).status,'unknown');
+  assert.deepEqual((await b.invoke(next,'reminder.list',{})).data.items,[]);
+  const {Bridge}=await load('bridge');
+  const restarted=new Bridge(rpc);
+  await restarted.setup(settings);
+  assert.equal(await restarted.reconcile(),1);
+  assert.equal(await restarted.reconcile(),0);
+  const current=await restarted.admit('test',update(403,'А когда напомнишь?'));
+  const reminders=(await restarted.invoke(current,'reminder.list',{})).data.items;
+  assert.deepEqual(reminders.map(r=>[r.at,r.revision]),[[start,2]]);
+  assert.equal(JSON.parse(readFileSync(join(home,'events'))).etag,'vv');
+});
+
+test('full forum lifecycle: pause before queued send, restore the pair, one digest and no admin access',async t=>{
+  const {bridge:b,observe,load}=await fixture(t);
+  const a=await b.admit('test',update(501,'Привет',11,1));
+  const food=await b.admit('test',update(502,'Что на ужин?',22));
+  const trip=await b.admit('test',update(503,'Собираемся!',11,78));
+  assert.equal(new Set([a,food,trip].map(t=>t.sessionKey)).size,3);
+  assert.equal((await b.invoke(food,'controls',{paused:false})).status,'denied');
+  for(const [turn,subject] of [[food,'food'],[trip,'trip']]){
+    assert.equal(await b.suggest(turn.origin.epoch,{topic:turn.origin.topic,subject,occasion:'weekend',
+      reason:'shared-interest',text:subject,expires:now()+1200}),true);
+  }
+  const jobs=await b.due();assert.equal(jobs.length,2);
+  const {deliver}=await load('outbound');
+  const sent=[];
+  const io=b.delivery(async(target,part)=>{sent.push({target,part});return 'sent'});
+  const send=job=>deliver(job.source,[{kind:'text',text:job.text}],io);
+  await b.check(async()=>({count:3,members:['11','44','33']}));
+  assert.equal((await send(jobs[0])).status,'denied');
+  assert.equal(await b.admit('test',update(504,'пауза')),null);
+  assert.equal((await b.check(async()=>{throw Error('offline')})).membershipPaused,true);
+  await b.controls({paused:true,calendarEnabled:false});await observe();
+  assert.deepEqual(await b.due(),[]);
+  await b.controls({paused:false,calendarEnabled:false});
+  assert.equal((await send(jobs[1])).status,'denied');
+  assert.equal(sent.length,0);
+  const current=await b.admit('test',update(505,'Свободны?',22,78));
+  assert.equal((await b.invoke(current,'calendar.list',{})).status,'denied');
+  const digest=await b.due();assert.equal(digest.length,1);
+  assert.equal((await send(digest[0])).status,'ok');
+  assert.equal(sent.length,1);assert.equal(sent[0].target.topic,'general');
+  for(const subject of ['food','trip'])assert.ok(sent[0].part.text.includes(subject));
+  assert.deepEqual(await b.due(),[]);
+});
 
 test('booking and cancellation require a fresh exact proposal and an original confirmation',async t=>{
   const {bridge:b,home}=await fixture(t);

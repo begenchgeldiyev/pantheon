@@ -10,11 +10,122 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 
 
 SCHEDULER = "state/openclaw.sqlite"
 AGENT_DB = re.compile(r"agents/[^/]+/agent/openclaw-agent\.sqlite\Z")
+SHARED = 'pantheon/hestia/hestia.sqlite'
+HERMES = 'pantheon/hermes-calendar/hestia.sqlite'
+SHARED_TABLES = 'receipts forum_access roster_checks topics facts derived forgotten shared_events calendar_requests reminder_plans reminders reminder_batches watches initiatives purchases'.split()
+HERMES_TABLES = 'receipts fixed_calendar owned_events writes'.split()
+
+
+def check_pending_calendar(db, expected):
+    # Use the same command validation and receipt keys as the private helpers.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
+    try:
+        from pantheon_ops import hestia_calendar, hestia_state
+    finally:
+        sys.path.pop(0)
+    writes = {identity:(provider,etag,start,end) for identity,provider,etag,start,end in db.execute(
+        'SELECT identity,provider_id,etag,starts,ends FROM hermes.writes')}
+    submitted = {r[0] for r in db.execute("SELECT identity FROM hermes.receipts WHERE phase='submitted'")}
+    if submitted != writes.keys():
+        raise ValueError('incomplete calendar write evidence')
+    for identity, ref, raw, phase, fingerprint, remote, remote_fingerprint, outcome in db.execute('''
+            SELECT c.identity,c.ref,c.pending,s.phase,s.fingerprint,h.phase,h.fingerprint,h.outcome
+            FROM calendar_requests c JOIN main.receipts s USING(identity)
+            LEFT JOIN hermes.receipts h USING(identity)'''):
+        cmd = json.loads(raw)
+        op = hestia_calendar.validate(cmd)
+        src, args = cmd['source'], cmd['args']
+        key = (src['account'],src['forum'],ref)
+        if (phase != 'submitted' or hestia_state._keys(cmd) != (identity,fingerprint) or
+                (remote is not None and remote_fingerprint != fingerprint)):
+            raise ValueError('inconsistent pending calendar request')
+        if op == 'busy':
+            continue
+        if cmd['revision'] != expected.get(key,(0,False))[0]:
+            raise ValueError('unexpected shared calendar revision')
+        if op != 'create':
+            fence = db.execute('SELECT fence FROM shared_events WHERE account=? AND forum=? AND ref=?',key).fetchone()
+            if args['ref'] != ref or fence != (identity,):
+                raise ValueError('missing calendar fence')
+        if remote == 'submitted':
+            provider, etag, start, end = writes.pop(identity)
+            if (start,end) != (args.get('start'),args.get('end')) or not provider:
+                raise ValueError('inconsistent calendar write interval')
+            if op != 'create' and db.execute('''SELECT provider_id,etag FROM hermes.owned_events
+                    WHERE account=? AND forum=? AND ref=?''',key).fetchone() != (provider,etag):
+                raise ValueError('inconsistent pending calendar mapping')
+        elif remote == 'settled':
+            revision = cmd['revision'] + 1
+            if json.loads(outcome) == dict(status='ok',data=dict(ref=ref,revision=revision)):
+                expected[key] = (revision,op=='cancel')
+    if writes:
+        raise ValueError('orphaned calendar write')
+
+
+def shared_tables(root: Path, files: dict) -> dict:
+    # Compare copies from the same sealed point. SQLite may recover a rollback
+    # journal or rebuild a WAL index; never do that in the original capture.
+    counts = {}
+    with tempfile.TemporaryDirectory(prefix='pantheon-shared-') as tmp:
+        for name in (SHARED, HERMES):
+            if name not in files or stat.S_IMODE((root/name).parent.stat().st_mode) != 0o700:
+                raise ValueError('missing or unsafe shared recovery store')
+            for suffix in ('', '-wal', '-journal'):
+                item = name + suffix
+                if item in files:
+                    if files[item]['mode'] != 0o600 or (root/item).stat().st_nlink != 1:
+                        raise ValueError('unsafe shared recovery file')
+                    shutil.copyfile(root/item, Path(tmp)/((root/name).parent.name + suffix))
+        try:
+            with closing(sqlite3.connect(Path(tmp)/'hestia')) as db:
+                db.execute('PRAGMA trusted_schema=OFF')
+                db.execute('ATTACH DATABASE ? AS hermes', (str(Path(tmp)/'hermes-calendar'),))
+                for schema, name, required in [('main',SHARED,SHARED_TABLES),('hermes',HERMES,HERMES_TABLES)]:
+                    if (db.execute(f'PRAGMA {schema}.integrity_check').fetchall() != [('ok',)] or
+                            db.execute(f'PRAGMA {schema}.foreign_key_check').fetchone() or
+                            db.execute(f'PRAGMA {schema}.user_version').fetchone() != (1,)):
+                        raise ValueError('invalid shared recovery database')
+                    tables = {r[0] for r in db.execute(f"SELECT name FROM {schema}.sqlite_schema WHERE type='table'")}
+                    if not set(required) <= tables:
+                        raise ValueError('incomplete shared recovery schema')
+                    counts[name] = {table:db.execute(f'SELECT count(*) FROM {schema}.{table}').fetchone()[0]
+                                    for table in required}
+                if counts[SHARED]['forum_access'] != 1 or counts[HERMES]['fixed_calendar'] != 1:
+                    raise ValueError('missing shared authority')
+                # Hermes may have committed the *next* revision before the shared
+                # side saw the reply. Accept that gap only with the exact pending
+                # request and a matching successful Hermes receipt.
+                published = {(a,f,r):dict(json.loads(detail),account=a,forum=f,ref=r,revision=v)
+                             for a,f,r,v,detail in db.execute('SELECT account,forum,ref,revision,detail FROM shared_events')}
+                plans = {(a,f,r):json.loads(detail) for a,f,r,detail in db.execute(
+                    'SELECT account,forum,ref,detail FROM reminder_plans')}
+                if plans != published:
+                    raise ValueError('inconsistent shared reminder plans')
+                confirmed = set()
+                for outcome, in db.execute('''SELECT h.outcome FROM hermes.receipts h JOIN main.receipts s
+                        USING(identity,fingerprint) WHERE s.phase='settled' AND h.phase='settled' AND s.outcome=h.outcome'''):
+                    receipt = json.loads(outcome)
+                    if receipt['status']=='ok':
+                        confirmed.add((receipt['data']['ref'],receipt['data']['revision']))
+                expected = {}
+                for key, event in published.items():
+                    if (key[2],1) not in confirmed or (key[2],event['revision']) not in confirmed:
+                        raise ValueError('missing shared ownership receipt')
+                    expected[key] = (event['revision'],event['cancelled'])
+                owned = {(a,f,r):(v,c) for a,f,r,v,c in db.execute(
+                    'SELECT account,forum,ref,revision,cancelled FROM hermes.owned_events')}
+                check_pending_calendar(db, expected)
+                if expected != owned:
+                    raise ValueError('inconsistent shared calendar snapshot')
+        except (sqlite3.Error, KeyError, TypeError, ValueError) as error:
+            raise ValueError('unreadable shared recovery snapshot') from error
+    return counts
 
 
 def database_tables(path: Path, *, scheduler: bool) -> dict[str, int]:
@@ -84,6 +195,10 @@ def inventory(root: Path) -> dict:
         raise ValueError("snapshot is missing workspace directories")
     tables = {name: database_tables(root / name, scheduler=name == SCHEDULER)
               for name in [SCHEDULER, *agents]}
+    if any(d in directories for d in ('agents/hestia','workspace-hestia','pantheon/hestia','pantheon/hermes-calendar')):
+        if 'agents/hestia/agent/openclaw-agent.sqlite' not in agents or 'workspace-hestia' not in directories:
+            raise ValueError('missing shared session or workspace')
+        tables.update(shared_tables(root, files))
     return {"format": 1, "directories": sorted(directories), "files": files, "tables": tables}
 
 

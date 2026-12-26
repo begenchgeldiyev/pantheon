@@ -133,7 +133,7 @@ def dispatch(db, scope, request):
     if action == 'setup':
         media.inventory()
         from PIL import Image  # Verify the decoder is installed before admission.
-        if not os.access(Path.home()/'hermes-calendar/pantheon-hermes-calendar', os.X_OK):
+        if hermes({'action':'prepare'}) != calendar.result('ok'):
             raise ValueError('missing calendar adapter')
         grant = access.configure(db, scope, pair=request['pair'], bot=request['bot'])
         with state.write(db):

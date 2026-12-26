@@ -142,17 +142,27 @@ def _intervals(provider, args, exclude=None):
     return merged
 
 
-def _begin(db, request, op):
-    cmd,ref = request['command'],request['ref']
-    src=cmd['source']
-    key,fingerprint=state._keys(cmd)
+def prepare(db, provider):
+    """Initialize an empty, recoverable calendar store without provider I/O."""
     with state.write(db):
+        if isinstance(provider,GoogleCalendar):
+            db.execute('CREATE TABLE IF NOT EXISTS fixed_calendar(id INTEGER PRIMARY KEY CHECK(id=1),path TEXT NOT NULL)')
+            db.execute('INSERT OR IGNORE INTO fixed_calendar VALUES(1,?)',(provider.path,))
+            if db.execute('SELECT path FROM fixed_calendar').fetchone()[0]!=provider.path:
+                raise ValueError('calendar binding changed')
         db.execute('''CREATE TABLE IF NOT EXISTS owned_events(
             account TEXT,forum TEXT,ref TEXT,revision INTEGER NOT NULL,provider_id TEXT NOT NULL UNIQUE,
             etag TEXT NOT NULL, cancelled INTEGER NOT NULL,PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
         db.execute('''CREATE TABLE IF NOT EXISTS writes(
             identity TEXT PRIMARY KEY,provider_id TEXT NOT NULL,etag TEXT,marker TEXT NOT NULL,
             starts INTEGER,ends INTEGER) WITHOUT ROWID''')
+
+
+def _begin(db, request, op):
+    cmd,ref = request['command'],request['ref']
+    src=cmd['source']
+    key,fingerprint=state._keys(cmd)
+    with state.write(db):
         saved = state.receipt(db,cmd)
         if saved:
             if saved['status']!='unknown':
@@ -205,12 +215,7 @@ def execute(db, request: dict, provider: CalendarProvider, *, authority) -> dict
         op=shared.validate(cmd)
         if type(request['reconcile']) is not bool or not _authorized(authority,request):
             return result('denied')
-        if isinstance(provider,GoogleCalendar):
-            with state.write(db):
-                db.execute('CREATE TABLE IF NOT EXISTS fixed_calendar(id INTEGER PRIMARY KEY CHECK(id=1),path TEXT NOT NULL)')
-                db.execute('INSERT OR IGNORE INTO fixed_calendar VALUES(1,?)',(provider.path,))
-                if db.execute('SELECT path FROM fixed_calendar').fetchone()[0]!=provider.path:
-                    return result('denied')
+        prepare(db,provider)
     except Exception:
         return result('denied')
     args=cmd['args']
@@ -261,12 +266,17 @@ def main():
         if len(raw)>16384:
             raise ValueError('oversize request')
         request=json.loads(raw)
-        state._fields(request,'command ref capability reconcile epoch')
         home=Path.home()
         root=home/'.local/state/pantheon'
         provider=GoogleCalendar(_private(home/'.config/pantheon/hermes-calendar.id'),_google)
-        with closing(state.open_store(root/'hestia')) as authority, closing(state.open_store(root/'hermes-calendar')) as db:
-            outcome=execute(db,request,provider,authority=authority)
+        if request=={'action':'prepare'}:
+            with closing(state.open_store(root/'hermes-calendar')) as db:
+                prepare(db,provider)
+                outcome=result('ok')
+        else:
+            state._fields(request,'command ref capability reconcile epoch')
+            with closing(state.open_store(root/'hestia')) as authority, closing(state.open_store(root/'hermes-calendar')) as db:
+                outcome=execute(db,request,provider,authority=authority)
     except Exception:
         outcome=result('unknown')
     print(json.dumps(outcome))

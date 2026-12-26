@@ -32,6 +32,9 @@ Git pushes never deploy.
 
 The optional [portfolio monitor and Zeus reports](docs/portfolio.md) have separate passive packages and activation checks.
 
+[Hestia](docs/hestia.md) is a staged shared agent for one Telegram forum. See the
+disconnected rehearsal, private prerequisites and single release gate before use.
+
 See [Owner dialogue](docs/dialogue.md) for staged reply recovery, calendar follow-ups,
 `Лимиты`, opt-in note collection, photo fallback and rollback.
 

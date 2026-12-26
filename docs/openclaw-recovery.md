@@ -26,6 +26,11 @@ Install no host cron entries, helper timers, restart timers or plugins for the i
 
 ## 2. Prepare a consistent recovery capture
 
+For a staged or active shared agent follow the [Hestia capture layout](hestia.md#capture-and-rollback).
+Include both private databases and the matching permissions, not just the native
+session tree. If activation has never occurred, keep the pre-release baseline
+as a distinct snapshot; it cannot roll back later effects or revocations.
+
 Create the capture on a trusted off-server machine with enough space and restricted storage. Do not stage a full copy on the source host. Do not tar or rsync a live state tree and call it consistent: committed transactions can still be in WAL, and workspace files can change separately from the database. Use a verified point-in-time snapshot covering **all** state paths, or get approval for a maintenance window, stop every writer for the full copy (including external timers and scripts), and confirm they stay stopped. No online, cross-file snapshot method has been verified for the current source filesystem. Do not stop any services just to test this procedure.
 
 Preserve all configured and unconfigured agent directories, all workspaces, memory, sessions, job definitions and saved enabled states, and other state required by those records (including any referenced paths outside the default tree). A private credential-free config inventory must preserve the configured roster, bindings, enabled flags and integration dependencies; keep it in the capture. Copy SQLite databases and their `-wal`/`-journal` sidecars from the same point in time. SQLite `-shm` indexes are transient and omitted. Never substitute old backups, caches, installed binaries, dependencies, environment files, Telegram token files, gateway keys, proxy auth stores or secret-store exports for required state. Review symlinks and external dependencies explicitly; the verifier rejects symlinks and special files rather than dereferencing them. Private config and session text may still contain secrets even after direct credential sources are excluded.

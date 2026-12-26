@@ -31,9 +31,9 @@ configs disable cron and its triggers directly. Validate each with the staged CL
 and a fresh synthetic gateway token before starting any rehearsal.
 
 The December CLI reports that Node 24.21.0 lacks the December 9 security
-fixes and recommends 24.24.0 or later on Node 24. The baseline comparisons
-use the repository pin. Verify a patched Node release with the full replay
-before connecting a staged build to production services.
+fixes and recommends 24.24.0 or later on Node 24. The original comparisons
+above used 24.21.0. The release rehearsal pins 24.24.0; repeat the full replay
+on the exact staged bundle before connecting it to production services.
 
 ## Behavior checked
 

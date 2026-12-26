@@ -83,7 +83,7 @@ class RuntimeTest(unittest.TestCase):
             self.stage(self.root, Path("relative-bundle"))
 
     def test_corrupt_bundle_is_not_published(self):
-        (self.root / "node-v24.21.0-linux-x64.tar.xz").write_bytes(b"wrong")
+        (self.root / "node-v24.24.0-linux-x64.tar.xz").write_bytes(b"wrong")
         dest = self.root / "bundle"
         with self.assertRaisesRegex(ValueError, "checksum"):
             self.stage(self.root, dest)

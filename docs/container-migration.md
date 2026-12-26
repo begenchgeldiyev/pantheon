@@ -11,7 +11,7 @@ packaging, recovery and activation.
 
 Use a clean checkout, Docker with BuildKit and Compose, and a Linux `amd64` target.
 [`deploy/releases.json`](../deploy/releases.json) is the source of truth: the
-gateway-only build needs Node **24.21.0** and OpenClaw **2026.12.20**. CLIProxyAPI
+gateway-only build needs Node **24.24.0** and OpenClaw **2026.12.20**. CLIProxyAPI
 **8.1.23** is pinned separately; upgrading the independent proxy is not a gateway
 cutover step. From the checkout root, fetch and verify just the two gateway archives:
 

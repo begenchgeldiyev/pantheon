@@ -1,0 +1,15 @@
+{
+  "turn": {
+    "v": 1,
+    "source": {"account":"fixture", "forum":"-1001234567", "topic":"34", "actor":"123", "message":"41", "update":"700", "epoch":2},
+    "op":"calendar.create", "item":"event-1", "revision":0,
+    "args":{"title":"Ужин", "start":1800000000, "end":1800003600}
+  },
+  "scheduled": {
+    "v": 1,
+    "source": {"scope":{"account":"fixture", "forum":"-1001234567"}, "job":"reminder-1", "revision":3, "occurrence":1799992800, "epoch":2},
+    "op":"send.text", "item":"part-1", "revision":3, "args":{"text":"До ужина два часа"}
+  },
+  "created": {"status":"ok", "data":{"event":"shared-1", "revision":1}},
+  "uncertain": {"status":"unknown", "data":{}}
+}

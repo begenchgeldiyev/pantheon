@@ -110,6 +110,12 @@ reuses the command validator and receipt keys to check incomplete operations.
 For example, a pending move must retain the original event fence and the
 matching provider mapping until the private write is reconciled. A newer
 Hermes revision requires the corresponding pending request and success receipt.
+An unresolved fence requires the matching request and submitted receipt; an
+external conflict remains fenced with matching final receipts on both sides.
+For each event the verifier derives the required reminder times from its last
+scheduling time and rules. Only a recorded expiry cleanup retires a due row;
+verification long after capture cannot excuse missing work. The verifier also
+checks batch submission evidence. Use the same tzdata as the scheduler.
 
 1. Before rollback, pause through Zeus and independently fence forum ingress,
    outgoing transports and scheduler. Drain writers and capture current state.
@@ -145,17 +151,18 @@ git diff --check
 ```
 
 The flow uses the installed helpers, synthetic forum updates and a local Google
-transport substitute. The native case loads the registered tool and exercises
-preflight, policy wrapper and end hook. It substitutes agent dispatch and does
-not establish live model behavior. Recovery includes a local encrypted restic
-round trip; a skipped restic case is not a pass. Rehearse rollback privately
-against the exact retained bundle and off-host snapshot before switching.
+transport substitute. The native case exercises OpenClaw subagent dispatch,
+loss of gateway binding, preflight, the registered tool, policy wrapper and end
+hook. It substitutes the turn facade and model execution. Recovery includes a
+local encrypted restic round trip; a skipped restic case is not a pass.
+Rehearse rollback privately against the exact retained bundle and off-host
+snapshot before switching.
 
 Recorded disconnected run (Node 24.24.0, OpenClaw 2026.12.20, CLIProxyAPI
 8.1.23): both rehearsal configurations validated, 70 staged tests passed
 including 15 forum flows, the isolated proxy authority check passed, and the
 patched image suites passed 62 regression and 12 safety cases. All 12 fixture
-lanes passed, including nine recovery tests with the encrypted restore enabled.
+lanes passed, including 15 recovery tests with the encrypted restore enabled.
 The recorded run used synthetic identities, temporary homes and no external
 network. Repeat it against the release candidate after any relevant change.
 

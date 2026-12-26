@@ -253,7 +253,8 @@ test('one gateway binds the run before tools, routes media and voice and rejects
     transcribe:async()=>'',synthesize:async()=>Buffer.from('voice'),send:async(target,part,voice)=>{
       sent.push({target,part,voice});return 'sent';
     }};
-  const agent={run:async request=>{requests.push(request);return {runId:request.idempotencyKey,sessionKey:request.sessionKey}}};
+  let agent={run:async request=>{requests.push(request);return {runId:request.idempotencyKey,sessionKey:request.sessionKey}}};
+  let bound=true,tracking;
   const root=process.env.PANTHEON_FIXTURE_PACKAGE;
   const native=name=>import(join(root,'dist',name+'.mjs'));
   const config={agents:{entries:{main:{default:true},hestia:{workspace:join(tmpdir(),'hestia'),tools:{allow:['hestia']}}}},
@@ -268,6 +269,21 @@ test('one gateway binds the run before tools, routes media and voice and rejects
     assert.ok(registry.services.some(s=>s.pluginId==='pantheon-hestia'),JSON.stringify(registry.diagnostics));
     assert.ok(registry.typedHooks.some(h=>h.hookName==='agent_end'),JSON.stringify(registry.diagnostics));
     (await native('hook-runner-global-YRRt-fIR')).o(registry);
+    // Keep the gateway's actual subagent dispatch, synthetic client and
+    // admission guards. Stop at the turn facade instead of running a model.
+    const {f:createRuntime}=await native('server-plugins-BNsn8ZxL');
+    const {t:preflight}=await native('agent-request-preflight-OoV30CtG');
+    const context={getRuntimeConfig:()=>config,createAgentTurnFacade:({client})=>({
+      async dispatch(request,guards){
+        guards.assertAdmissionCurrent();
+        const admitted=await preflight({request,client,context,io:{emitAcceptance:assert.fail}});
+        guards.assertAdmissionCurrent();
+        tracking=client.internal.agentRunTracking;
+        requests.push(request);
+        return {runId:admitted.runId};
+      },
+    })};
+    agent=createRuntime(()=>bound?context:undefined);
   }
   gateway=await start(agent,provider,bridge);
   t.after(()=>gateway.stop());
@@ -288,9 +304,7 @@ test('one gateway binds the run before tools, routes media and voice and rejects
   assert.equal(gateway.tool({...ctx,runId:'wrong'}),undefined);
   let tool=gateway.tool(ctx);
   if(root){
-    const {t:preflight}=await native('agent-request-preflight-OoV30CtG');
-    const admitted=await preflight({request:requests[0],context:{getRuntimeConfig:()=>config},io:{emitAcceptance:assert.fail}});
-    assert.equal(admitted.runId,runId);
+    assert.equal(tracking,'plugin_subagent');
     const {n:resolveTools}=await native('openclaw-plugin-tools-Bn4p-oTI');
     const tools=await resolveTools({options:{config,runId,agentSessionKey:sessionKey,pluginToolAllowlist:['hestia']},resolvedConfig:config});
     const real=tools.find(t=>t.name==='hestia');
@@ -310,6 +324,13 @@ test('one gateway binds the run before tools, routes media and voice and rejects
   assert.equal((await call({op:'context',args:{}})).status,'denied');
   await gateway.end(event,ctx);
   assert.equal(sent.length,1);
+  if(root){
+    bound=false;
+    assert.equal(await incoming('test',update(202,'Ещё вопрос')),false);
+    await gateway.idle();
+    assert.equal(requests.length,1,'an unbound gateway cannot accept another turn');
+    assert.equal(sent.length,1);
+  }
   gateway.stop();
   assert.equal(globalThis[Symbol.for('pantheon.telegram.admission')],undefined);
 });

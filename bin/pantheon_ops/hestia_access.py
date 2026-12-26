@@ -31,7 +31,8 @@ def configure(db, scope, *, pair, bot):
             account TEXT NOT NULL, forum TEXT NOT NULL, owner TEXT NOT NULL, other TEXT NOT NULL, bot TEXT NOT NULL,
             verified INTEGER NOT NULL DEFAULT 0, fenced INTEGER NOT NULL DEFAULT 1,
             paused INTEGER NOT NULL DEFAULT 0, calendar INTEGER NOT NULL DEFAULT 1, epoch INTEGER NOT NULL DEFAULT 0,
-            issued INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0, last_update INTEGER NOT NULL DEFAULT 0,
+            issued INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0,
+            last_date INTEGER NOT NULL DEFAULT 0, last_update INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(account,forum)) WITHOUT ROWID''')
         db.execute('''CREATE TABLE IF NOT EXISTS roster_checks (
             account TEXT NOT NULL, forum TEXT NOT NULL, ticket INTEGER NOT NULL,
@@ -84,11 +85,17 @@ def observe(db, scope: dict, evidence: dict) -> dict:
         kind = evidence.get('kind')
         if kind == 'change' and _id(evidence.get('update')):
             update = int(evidence['update'])
-            changed = db.execute('''UPDATE forum_access SET last_update=?, consumed=issued,
-                          epoch=epoch+(fenced=0), fenced=1 WHERE ''' + KEY + ' AND last_update<?',
-                       (update, *key, update))
-            if changed.rowcount:
-                db.execute('DELETE FROM roster_checks WHERE ' + KEY, key)
+            # Telegram may restart update numbering after a quiet week. The
+            # service event's own timestamp orders sequences; IDs break ties.
+            date = evidence.get('date')
+            if type(date) is int and 0 < date < 2**53:
+                changed = db.execute('UPDATE forum_access SET last_date=?,last_update=? WHERE ' + KEY +
+                                     ' AND (last_date,last_update)<(?,?)', (date,update,*key,date,update))
+                if not changed.rowcount:
+                    return saved
+            # Missing ordering evidence cannot prove that a change is stale.
+            db.execute('UPDATE forum_access SET consumed=issued,epoch=epoch+(fenced=0),fenced=1 WHERE ' + KEY,key)
+            db.execute('DELETE FROM roster_checks WHERE ' + KEY, key)
         elif kind in ('snapshot', 'unavailable'):
             ticket = evidence.get('ticket')
             issued, consumed = db.execute('SELECT issued,consumed FROM forum_access WHERE ' + KEY, key).fetchone()

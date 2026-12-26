@@ -61,7 +61,7 @@ class AccessTest(unittest.TestCase):
     def test_out_of_order_checks_and_events(self):
         self.check()
         old = access.begin_check(self.db,self.scope)
-        paused = access.observe(self.db,self.scope,dict(kind='change',update='100'))
+        paused = access.observe(self.db,self.scope,dict(kind='change',update='100',date=1000))
         self.assertTrue(paused['membershipPaused'])
         self.assertEqual(access.observe(self.db,self.scope,dict(self.good,ticket=old)),paused)
         stale = access.begin_check(self.db,self.scope)
@@ -69,7 +69,7 @@ class AccessTest(unittest.TestCase):
         self.assertEqual(access.observe(self.db,self.scope,dict(self.good,ticket=stale)),next_check)
         active = self.check()
         for update in ('99','100'):
-            self.assertEqual(access.observe(self.db,self.scope,dict(kind='change',update=update)),active)
+            self.assertEqual(access.observe(self.db,self.scope,dict(kind='change',update=update,date=1000)),active)
         with self.assertRaises(ValueError):
             access.current(self.db,dict(self.scope,account='foreign'))
 
@@ -88,3 +88,18 @@ class AccessTest(unittest.TestCase):
         fenced = access.observe(self.db,self.scope,dict(self.good,count=4,ticket=older))
         self.assertTrue(fenced['membershipPaused'])
         self.assertEqual(access.observe(self.db,self.scope,dict(self.good,ticket=newer)),fenced)
+
+    def test_new_join_after_telegram_update_id_reset(self):
+        old = dict(kind='change',update='100',date=1000)
+        access.observe(self.db,self.scope,old)
+        active = self.check()
+        before_join = access.begin_check(self.db,self.scope)
+        join = dict(kind='change',update='50',date=1000+8*86400)
+        fenced = access.observe(self.db,self.scope,join)
+        self.assertTrue(fenced['membershipPaused'])
+        self.assertGreater(fenced['epoch'],active['epoch'])
+        self.assertEqual(access.observe(self.db,self.scope,dict(self.good,ticket=before_join)),fenced)
+        active = self.check()
+        for delayed in (join,dict(old,update='101')):
+            self.assertEqual(access.observe(self.db,self.scope,delayed),active)
+        self.assertTrue(access.observe(self.db,self.scope,dict(join,update='51'))['membershipPaused'])

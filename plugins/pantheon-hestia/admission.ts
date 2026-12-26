@@ -19,7 +19,7 @@ export function membershipChange(input:TrustedUpdate, scope:Scope) {
   const item = event(input,scope);
   if (item && (item.name === 'chat_member' || item.name === 'my_chat_member' ||
     (item.name === 'message' && membershipFields.some(key => key in item.body)))) {
-    return {kind:'change' as const, update:item.update};
+    return {kind:'change' as const, update:item.update, date:positive(item.body.date) ? item.body.date : null};
   }
   return null;
 }

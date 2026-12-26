@@ -6,7 +6,7 @@ const access:Access = {account:'fixture',forum:'-1001234567',pair:['123','456'],
   verified:true,membershipPaused:false,ownerPaused:false,calendarEnabled:false};
 const chat = {type:'supergroup',id:-1001234567,is_forum:true};
 const from = {id:456,is_bot:false};
-const message = {message_id:12,chat,from,text:'ужин?'};
+const message = {message_id:12,chat,from,text:'ужин?',date:1000};
 const turn = (override={}) => ({account:'fixture',update:{update_id:41,message:{...message,...override}}});
 
 test('pause survives outage and restart: require affirmative current access at ingress', () => {
@@ -36,10 +36,10 @@ test('unknown topic, anonymous author, forward, edit and foreign metadata cannot
 });
 
 test('membership changes are fences, never turns or affirmative roster evidence', () => {
-  for (const event of [{chat_member:{chat}},{my_chat_member:{chat}}, {message:{...message,left_chat_member:from}},
+  for (const event of [{chat_member:{chat,date:1000}},{my_chat_member:{chat,date:1000}}, {message:{...message,left_chat_member:from}},
     {message:{...message,new_chat_members:[from]}},{message:{...message,migrate_to_chat_id:-122}}]) {
     const update = {account:'fixture', update:{update_id:42,...event}};
-    expect(membershipChange(update,access)).toEqual({kind:'change',update:'42'});
+    expect(membershipChange(update,access)).toEqual({kind:'change',update:'42',date:1000});
     expect(admit(update,access)).toBeNull();
     expect(membershipChange({...update,account:'foreign'},access)).toBeNull();
   }

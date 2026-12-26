@@ -1,0 +1,113 @@
+"""Persist trusted roster checks separately from the owner's permissions."""
+import re
+
+if __package__:
+    from .hestia_state import write
+else:
+    from hestia_state import write
+
+
+KEY = 'account=? AND forum=?'
+
+
+def _id(value):
+    return isinstance(value, str) and re.fullmatch('[1-9][0-9]{0,15}', value) and int(value) < 2**53
+
+
+def _scope(scope):
+    account, forum = scope.get('account'), scope.get('forum')
+    if not (isinstance(account, str) and re.fullmatch('[a-z0-9][a-z0-9_-]{0,63}', account) and
+            isinstance(forum, str) and forum.startswith('-100') and _id(forum[1:])):
+        raise ValueError('invalid forum scope')
+    return account, forum
+
+
+def configure(db, scope, *, pair, bot):
+    """Initialize from private inventory, never from an observed membership list."""
+    if not (isinstance(pair, list) and len(pair) == 2 and all(map(_id, [*pair, bot])) and len(set([*pair,bot])) == 3):
+        raise ValueError('invalid forum roster')
+    with write(db):
+        db.execute('''CREATE TABLE IF NOT EXISTS forum_access (
+            account TEXT NOT NULL, forum TEXT NOT NULL, owner TEXT NOT NULL, other TEXT NOT NULL, bot TEXT NOT NULL,
+            verified INTEGER NOT NULL DEFAULT 0, fenced INTEGER NOT NULL DEFAULT 1,
+            paused INTEGER NOT NULL DEFAULT 0, calendar INTEGER NOT NULL DEFAULT 1, epoch INTEGER NOT NULL DEFAULT 0,
+            issued INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0, last_update INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(account,forum)) WITHOUT ROWID''')
+        db.execute('''CREATE TABLE IF NOT EXISTS roster_checks (
+            account TEXT NOT NULL, forum TEXT NOT NULL, ticket INTEGER NOT NULL,
+            PRIMARY KEY(account,forum,ticket), FOREIGN KEY(account,forum) REFERENCES forum_access)
+            WITHOUT ROWID''')
+        db.execute('''INSERT INTO forum_access(account,forum,owner,other,bot) VALUES(?,?,?,?,?)
+                      ON CONFLICT(account,forum) DO NOTHING''', (*_scope(scope), *pair, bot))
+        saved = current(db,scope)
+        if saved['pair'] != pair or saved['bot'] != bot:
+            raise ValueError('forum roster mismatch')
+        return saved
+
+
+def current(db, scope: dict) -> dict:
+    account, forum = _scope(scope)
+    row = db.execute('SELECT owner,other,bot,verified,fenced,paused,calendar,epoch FROM forum_access WHERE ' + KEY,
+                     (account, forum)).fetchone()
+    if not row:
+        raise ValueError('unconfigured forum')
+    owner, other, bot, verified, fenced, paused, calendar, epoch = row
+    return dict(account=account, forum=forum, pair=[owner, other], bot=bot, epoch=epoch, verified=bool(verified),
+                membershipPaused=bool(fenced), ownerPaused=bool(paused), calendarEnabled=bool(calendar))
+
+
+def controls(db, scope, *, owner_paused, calendar_enabled):
+    if type(owner_paused) is not bool or type(calendar_enabled) is not bool:
+        raise ValueError('invalid owner settings')
+    with write(db):
+        db.execute('UPDATE forum_access SET paused=?,calendar=?,epoch=epoch+1 WHERE ' + KEY +
+                   ' AND (paused!=? OR calendar!=?)',
+                   (owner_paused,calendar_enabled,*_scope(scope),owner_paused,calendar_enabled))
+        return current(db,scope)
+
+
+def begin_check(db, scope):
+    """Reserve ordering before network I/O; service updates invalidate outstanding checks."""
+    with write(db):
+        row = db.execute('UPDATE forum_access SET issued=issued+1 WHERE ' + KEY + ' RETURNING issued',
+                         _scope(scope)).fetchone()
+        if not row:
+            raise ValueError('unconfigured forum')
+        db.execute('INSERT INTO roster_checks VALUES(?,?,?)', (*_scope(scope),row[0]))
+        return row[0]
+
+
+def observe(db, scope: dict, evidence: dict) -> dict:
+    key = _scope(scope)
+    with write(db):
+        saved = current(db,scope)
+        kind = evidence.get('kind')
+        if kind == 'change' and _id(evidence.get('update')):
+            update = int(evidence['update'])
+            changed = db.execute('''UPDATE forum_access SET last_update=?, consumed=issued,
+                          epoch=epoch+(fenced=0), fenced=1 WHERE ''' + KEY + ' AND last_update<?',
+                       (update, *key, update))
+            if changed.rowcount:
+                db.execute('DELETE FROM roster_checks WHERE ' + KEY, key)
+        elif kind in ('snapshot', 'unavailable'):
+            ticket = evidence.get('ticket')
+            issued, consumed = db.execute('SELECT issued,consumed FROM forum_access WHERE ' + KEY, key).fetchone()
+            if type(ticket) is not int or not 0 < ticket <= issued:
+                raise ValueError('unissued membership observation')
+            if ticket <= consumed or not db.execute('DELETE FROM roster_checks WHERE ' + KEY + ' AND ticket=?',
+                                                     (*key, ticket)).rowcount:
+                return saved
+            # A timeout consumes its own ticket, but carries no facts that
+            # could supersede a concurrently observed roster change.
+            if kind == 'snapshot':
+                db.execute('DELETE FROM roster_checks WHERE ' + KEY + ' AND ticket<?', (*key,ticket))
+                db.execute('UPDATE forum_access SET consumed=? WHERE ' + KEY, (ticket, *key))
+                members = evidence.get('members')
+                exact = (type(evidence.get('count')) is int and evidence['count'] == 3 and
+                         isinstance(members,list) and len(members) == 3 and all(map(_id,members)) and
+                         set(members) == {*saved['pair'],saved['bot']})
+                db.execute('''UPDATE forum_access SET verified=max(verified,?),
+                              epoch=epoch+(fenced!=?), fenced=? WHERE ''' + KEY, (exact, not exact, not exact, *key))
+        else:
+            raise ValueError('invalid membership observation')
+        return current(db,scope)

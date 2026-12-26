@@ -8,7 +8,7 @@ type Analysis={itinerary?:Record<string,string>;purchase?:Record<string,string>}
 export type MediaIO={now:number;retention:number;read:(item:TrustedMedia)=>Promise<Decoded>;
   authorized:(origin:Origin,expires:number)=>Promise<boolean>;
   transcribe:(audio:string)=>Promise<string>;analyze:(item:Decoded,transcript:string)=>Promise<Analysis>};
-type Item={message:string;images:Frame[];text:string;transcript:string;sampled:boolean;
+type Item={origin:Origin;album?:string;expires:number;message:string;images:Frame[];text:string;transcript:string;sampled:boolean;
   candidates:{itinerary?:Record<string,string|boolean>;purchase?:Record<string,string>}};
 export type MediaContext={clarify:boolean;items:Item[]};
 
@@ -42,8 +42,12 @@ export async function prepareMedia(origin:Origin,media:TrustedMedia[],io:MediaIO
       const candidates:Item['candidates']={};
       if (itinerary) candidates.itinerary={...pick(itinerary,['flight','from','to','departure','arrival','fromZone','toZone']),tentative:true};
       if (purchase) candidates.purchase=pick(purchase,['amount','currency','date','category']);
-      items.push({message:origin.message,images:decoded.images,text:decoded.text??'',transcript,sampled:decoded.sampled===true,candidates});
+      items.push({origin:{...origin},album,expires:created+io.retention,message:origin.message,
+        images:decoded.images,text:decoded.text??'',transcript,sampled:decoded.sampled===true,candidates});
     }
+    // The album is one context: even the last async check must respect its earliest expiry.
+    const deadline=Math.min(...items.map(item=>item.expires));
+    for (const item of items) if (await io.authorized(item.origin,deadline)!==true) return unavailable;
     return {clarify:false,items};
   } catch { return unavailable; }
 }

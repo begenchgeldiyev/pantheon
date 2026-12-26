@@ -29,10 +29,22 @@ test('same receipt two topics, mismatched albums and expired uploads stay separa
   expect(context.items[0].sampled).toBe(true);
 });
 
+test('the first photo expires while the second is analyzed',async()=>{
+  const {io}=fixture();
+  const next={...source,origin:{...origin,message:'13',update:'22'},created:110,ref:'other'};
+  let count=0;
+  io.authorized=async(_,expires)=>io.now<expires;
+  io.analyze=async()=>{if (++count===2) io.now=165;return {};};
+  expect(await prepareMedia(origin,[source,next],io)).toEqual({clarify:true,items:[]});
+  expect(count).toBe(2);
+});
+
 test('ticket waits for confirmation and never carries booking or card secrets into candidate facts',async()=>{
   const {io}=fixture();
   const item={...source,caption:'запиши',quoted:'да',ownerPhotoIndex:3};
   const context=await prepareMedia(origin,[item],io);
+  expect(context.items[0].origin).toEqual(origin);
+  expect(context.items[0].expires).toBe(160);
   const facts=context.items[0].candidates;
   expect(facts.itinerary).toEqual({flight:'AB123',tentative:true});
   expect(facts.purchase).toEqual({amount:'100',currency:'RUB'});

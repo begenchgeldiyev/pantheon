@@ -77,6 +77,15 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(self.totals()['pending'],{'LKR':1500000})
         self.assertEqual(self.totals()['kopecks'],3)
 
+    def test_repeating_rate_preserves_half_kopeck_and_line_ties(self):
+        quote=dict(currency='LKR',date=self.item['date'],nominal=48,amount='1',source='fixture')
+        item=dict(self.item,currency='LKR',amount='0.24')
+        self.assertEqual(self.call(12,quote=quote,**item)['status'],'ok')
+        self.assertEqual(self.totals()['kopecks'],1)
+        lines=[dict(amount='0.12',category='a'),dict(amount='0.60',category='b')]
+        self.call(13,quote=quote,**dict(item,amount='0.72',lines=lines))
+        self.assertEqual(self.totals()['categories'],{'еда':1,'a':1,'b':1})
+
     def test_ambiguous_payer_and_bad_minor_units(self):
         for i,changes in enumerate([dict(amount='1.001'),dict(currency='JPY',amount='1.1'),dict(currency='XXX'),
                 dict(amount=None),dict(payer='789'),dict(amount='-50'),dict(rate='NaN'),

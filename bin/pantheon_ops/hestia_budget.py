@@ -53,22 +53,22 @@ def _rate(args,quote):
     if args['currency']=='RUB':
         if 'rate' in args:
             raise ValueError('RUB is already the base currency')
-        return Decimal(1),'RUB'
+        return Decimal(1),1,'RUB'
     if 'rate' in args:
-        return _decimal(args['rate'],12),'manual'
+        return _decimal(args['rate'],12),1,'manual'
     if (type(quote) is dict and quote.get('currency')==args['currency'] and quote.get('date')==args['date'] and
             type(quote.get('nominal')) is int and 1<=quote['nominal']<=1000000 and
             isinstance(quote.get('source'),str) and re.fullmatch('[a-zA-Z0-9_-]{1,64}',quote['source'])):
         try:
-            return _decimal(quote.get('amount'),12)/quote['nominal'],quote['source']
+            return _decimal(quote.get('amount'),12),quote['nominal'],quote['source']
         except ValueError:
             pass
-    return None,None
+    return None,1,None
 
 
-def _allocate(lines,multiplier,total):
+def _allocate(lines,numerator,denominator,total):
     # Rank original fractional kopecks, before rounding the purchase.
-    shares=[divmod(line['minor']*multiplier,1) for line in lines]
+    shares=[divmod(line['minor']*numerator,denominator) for line in lines]
     shares=[(int(q),r) for q,r in shares]
     remainder=total-sum(q for q,r in shares)
     winners=set(sorted(range(len(lines)),key=lambda i:-shares[i][1])[:remainder])
@@ -97,12 +97,16 @@ def _details(args,quote,pair):
         raise ValueError('receipt mismatch')
     with localcontext() as ctx:
         ctx.prec=60
-        rate,source=_rate(args,quote)
-        total=None
-        if rate is not None:
-            total=int((minor*rate*100/10**scale).to_integral_value(rounding=ROUND_HALF_UP))
+        amount,nominal,source=_rate(args,quote)
+        total=rate=None
+        if amount is not None:
+            # A normalized repeating decimal is for display only. Keep the
+            # original ratio through multiplication and remainder comparison.
+            rate=amount/nominal
+            numerator,denominator=amount*100,nominal*10**scale
+            total=int((minor*numerator/denominator).to_integral_value(rounding=ROUND_HALF_UP))
             state._integer(total)
-            _allocate(lines,rate*100/10**scale,total)
+            _allocate(lines,numerator,denominator,total)
     return dict(date=day,currency=currency,minor=minor,payer=payer or 'unknown',purpose=_text(args['purpose']),
                 category=category,trip=None if trip is None else _text(trip),lines=lines,kopecks=total,
                 rate=str(rate) if rate else None,rateSource=source)

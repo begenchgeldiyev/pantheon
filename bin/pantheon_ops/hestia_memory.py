@@ -52,6 +52,11 @@ def topic(db, scope, topic_id, sequence, *, name=None, opened=None):
     with state.write(db):
         _init(db)
         if not _active(db,key):
+            # Retire an existing destination without learning a new name or
+            # opening a topic. Reopening requires fresh, active evidence.
+            if opened is False:
+                db.execute('UPDATE topics SET opened=0,sequence=? WHERE '+KEY+' AND topic=? AND sequence<?',
+                           (sequence,*key,topic_id,sequence))
             return
         previous = lookup(db,scope,topic_id)
         if previous is None and (name is None or opened is None):

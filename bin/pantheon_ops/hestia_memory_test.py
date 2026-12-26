@@ -77,6 +77,21 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(memory.remember(self.db,self.cmd)['status'],'ok')
         self.assertEqual(len(memory.facts(self.db,self.scope)),1)
 
+    def test_closure_during_pause_survives_resume_without_ingesting_content(self):
+        access.controls(self.db,self.scope,owner_paused=True,calendar_enabled=True)
+        memory.topic(self.db,self.scope,'34',30,opened=False,name='private rename')
+        memory.topic(self.db,self.scope,'34',31,opened=True)
+        memory.topic(self.db,self.scope,'90',32,opened=True,name='private topic')
+        active = access.controls(self.db,self.scope,owner_paused=False,calendar_enabled=True)
+        memory.topic(self.db,self.scope,'34',29,opened=True)
+        self.assertFalse(memory.lookup(self.db,self.scope,'34')['open'])
+        self.assertIsNone(memory.lookup(self.db,self.scope,'90'))
+        self.assertNotIn('private','\n'.join(self.db.iterdump()))
+        latest = dict(self.cmd,source=dict(self.origin,epoch=active['epoch']))
+        self.assertEqual(memory.remember(self.db,latest)['status'],'denied')
+        memory.topic(self.db,self.scope,'34',33,opened=True,name='Обед')
+        self.assertEqual(memory.remember(self.db,latest)['status'],'ok')
+
     def test_private_or_paused_sources_are_not_memory(self):
         for change in [dict(actor='789'),dict(epoch=0),dict(account='owner')]:
             self.assertEqual(memory.remember(self.db,dict(self.cmd,source=dict(self.origin,**change)))['status'],'denied')

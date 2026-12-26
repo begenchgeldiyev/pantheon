@@ -20,8 +20,9 @@ if (december) {
   const archive = await readFile(process.env.PANTHEON_FIXTURE_ARCHIVE);
   assert.equal(createHash('sha256').update(archive).digest('hex'),
     '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a');
-  assert.equal(version, '2026.12.20');
-} else assert.equal(version, pins.openclaw.version, 'OpenClaw release pin');
+  assert.equal(createHash('sha256').update(archive).digest('hex'), pins.openclaw.sha256);
+}
+assert.equal(version, pins.openclaw.version, 'OpenClaw release pin');
 assert.equal(process.versions.node, pins.node.version, 'Node release pin');
 
 const root = await mkdtemp('/tmp/pantheon-native-images-');

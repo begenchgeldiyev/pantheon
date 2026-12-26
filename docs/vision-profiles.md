@@ -40,6 +40,8 @@ Use «Подписки», «Модели», «Лимиты», «Какие мо�
 
 ## Offline evidence vs activation
 
+For the December target, follow the [runtime replay instructions](hestia-runtime.md#reproduce-offline), including the verified `PANTHEON_FIXTURE_ARCHIVE` input for the image checks.
+
 Run `bin/check-fixtures`, `node --test tests/{agent-profiles,image-context}.mjs` and both `tests/check-native-image-input` modes using `--patched --image` with a pristine local image. Run `tests/household-flow.mjs` and `tests/dialogue-runtime.mjs` with `PANTHEON_FIXTURE_PACKAGE` pointing at a disposable patched package in a disconnected namespace. `tests/proxy-route.mjs` and `python3 tests/proxy-authority.py` require `PANTHEON_FIXTURE_PROXY` pointing at the pinned binary there. Use only a disposable home and synthetic credentials.
 
 For `node --experimental-transform-types --test tests/telegram-dispatch.mjs` use the bundle's Node, Python 3.12, an empty temporary `OPENCLAW_STATE_DIR`, a disposable `HOME` and a read-only mount of `bin/` at `$HOME/bin/pantheon-dialogue`. This exercises Telegram admission, the callback router, the dispatcher and embedded runs with a loopback Responses server. Transport checks do not prove live Telegram delivery, optical recognition or a calendar write. Follow the [activation gates](superpowers/plans/2026-12-20-team-vision.md#operator-gate-for-each-stage) before any production change.

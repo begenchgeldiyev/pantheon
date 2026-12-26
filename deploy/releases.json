@@ -6,10 +6,10 @@
     "sha256": "fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6"
   },
   "openclaw": {
-    "version": "2026.10.10",
-    "file": "openclaw-2026.10.10.tgz",
-    "url": "https://registry.npmjs.org/openclaw/-/openclaw-2026.10.10.tgz",
-    "sha256": "e811c18281812a409e29a681ada7faf7100560020e144fbdf18889fab2c7cf06"
+    "version": "2026.12.20",
+    "file": "openclaw-2026.12.20.tgz",
+    "url": "https://registry.npmjs.org/openclaw/-/openclaw-2026.12.20.tgz",
+    "sha256": "7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a"
   },
   "proxy": {
     "version": "8.1.23",

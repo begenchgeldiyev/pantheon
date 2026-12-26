@@ -55,24 +55,17 @@ class NativeImagePatchTest(unittest.TestCase):
             native_images.patch_openclaw(self.package)
         self.assert_not_patched()
 
-    def test_candidate_cannot_be_applied_by_the_release_installer(self):
-        from deploy.hestia_candidate import VERSION
-        self.write_version(VERSION)
+    def test_rejects_the_previous_release_before_writes(self):
+        self.write_version('2026.10.10')
         with self.assertRaisesRegex(ValueError, 'requires OpenClaw'):
             native_images.patch_openclaw(self.package)
         self.assert_not_patched()
 
-    def test_candidate_rejects_wrong_package_and_drift_before_writes(self):
-        from deploy.hestia_candidate import VERSION, patch_fixture
-        (self.package / 'package.json').write_text(json.dumps({'name':'other', 'version':VERSION}))
+    def test_rejects_wrong_package_before_writes(self):
+        (self.package / 'package.json').write_text(json.dumps({'name':'other', 'version':native_images.VERSION}))
         with self.assertRaisesRegex(ValueError, 'package identity'):
-            patch_fixture(self.package)
-        (self.package / 'package.json').write_text(json.dumps({'name':'openclaw', 'version':VERSION}))
-        self.second.write_bytes(b'drift')
-        with patch('deploy.hestia_candidate.PATCHES', self.patches):
-            with self.assertRaisesRegex(ValueError, 'non-pristine.*second'):
-                patch_fixture(self.package)
-        self.assert_not_patched(second=b'drift')
+            native_images.patch_openclaw(self.package)
+        self.assert_not_patched()
 
     def test_refuses_existing_profile_helper_before_creating_other_files(self):
         (self.dist / 'pantheon-agent-profiles.mjs').write_text('existing')

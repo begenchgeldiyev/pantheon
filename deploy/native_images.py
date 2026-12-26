@@ -1,655 +1,593 @@
+"""Stage the reviewed OpenClaw patches into an unpublished package tree."""
+
 from hashlib import sha256
 import json
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 
+HELPER = 'pantheon-native-images.mjs'
+HELPERS = {
+    HELPER: 'native-images.mjs',
+    'pantheon-agent-profiles.mjs': 'agent-profiles.mjs',
+    'pantheon-photo-context.mjs': 'photo-context.mjs',
+    'pantheon-telegram-boundary.mjs': 'telegram-boundary.mjs',
+}
+VERSION = '2026.12.20'
+ARCHIVE_SHA256 = '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a'
 
-VERSION = "2026.10.10"
-HELPER = "pantheon-native-images.mjs"
-HELPERS = {HELPER: 'native-images.mjs', 'pantheon-agent-profiles.mjs': 'agent-profiles.mjs',
-           'pantheon-photo-context.mjs': 'photo-context.mjs'}
+
+def _before(anchor, code):
+    return anchor, code + '\n' + anchor
 
 
-def _import(names: str) -> tuple[str, str]:
-    return "import ", f'import {{ {names} }} from "./{HELPER}";\nimport '
+def _checkpoint(prefix):
+    # The session actor and the SQLite history worker bundle separate readers.
+    return _before('if(e.kind===`mcp-app`){', '''
+      if(e.kind==='recovery-checkpoint') {
+        const {isPhotoRequiredProvenance}=await import('PREFIX/pantheon-native-images.mjs');
+        return visit => {
+          let source, latest=false;
+          visit(message => {
+            if(message.role!=='user' || message.provenance?.kind==='internal_system') return;
+            const id=message.idempotencyKey;
+            const photo=isPhotoRequiredProvenance(message.provenance);
+            if(e.sourceRunId && (id===e.sourceRunId || id===`${e.sourceRunId}:user`))
+              source=source || photo;
+            if(!id?.endsWith(':late-media')) latest=photo;
+          });
+          return {kind:e.kind, checkpoint:{photoRequired:source??latest}};
+        };
+      }'''.replace('PREFIX', prefix))
 
 
 PATCHES = {
-    'agent-command-BxfPyneb.mjs': (
-        '02ffe6b13dc426099956d5f643ccf57dab232feac549ed16b4ce379fb372278c',
-        ('import ', 'import { m as withoutGatewayToolCallerIdentity, o as getGatewayToolCallerIdentity } from "./gateway-caller-context-4PMKhr4G.mjs";\nimport '),
-        (
-            'async function runCommandPreflightMaintenance(params) {',
-            '''function isZeusTelegramRecipientPreflight({ prepared, opts }) {
-	const caller = getGatewayToolCallerIdentity();
-	const provenance = opts.inputProvenance;
-	const recipient = prepared.sessionAgentId;
-	return Boolean(opts.operationalRunInstance && caller?.operationalRunInstance && opts.operationalRunInstance !== caller.operationalRunInstance &&
-		caller.agentId === "zeus" && caller.sessionKey === "agent:zeus:main" && caller.turnSourceChannel === "telegram" &&
-		provenance?.kind === "inter_session" && provenance.sourceTool === "sessions_send" && provenance.sourceChannel === caller.turnSourceChannel &&
-		provenance.sourceSessionKey === caller.sessionKey && provenance.sourceRole !== "subagent" &&
-		(recipient === "main" || recipient === "seneca") && prepared.sessionKey === `agent:${recipient}:main`);
-}
-async function runCommandPreflightMaintenance(params) {''',
-        ),
-        (
-            '\t\tpendingUserEntryId: preflightAdmission?.entryId,\n\t\tsessionEntry,',
-            '\t\tpendingUserEntryId: preflightAdmission?.entryId,\n'
-            '\t\trunCompactionInScope: isZeusTelegramRecipientPreflight(params) ? withoutGatewayToolCallerIdentity : void 0,\n'
-            '\t\tsessionEntry,',
-        ),
+    # Even read-only dependencies of the port must still expose the reviewed aliases.
+    'image-ops-CFikATxW.mjs': ('e2dda6bcf937b03ca5bbcaafd7df346ec63d5c29252d5accfbef2532deb7ee02',),
+    'host-private-capabilities-Dw0-B9iW.mjs': ('4ce5e8de9fb769861cf44df6e0b4d30253310294920c49e91da5fa25829ff85e',),
+    'reply-payload-ZGNrJSsP.mjs': ('2c2804c4f5ca21571a7d0301d7a4f71874a30b7ff2b04ff3d40fc46887622d10',),
+    'helpers-CuzSXHEV.mjs': ('c971d7e50ee57a54251e922b69ebd9498c4e50a0686960ac20029fc921242621',),
+    'gateway-caller-context-DyUZPT5B.mjs': ('781703e5806c163abea0e011875ca7c84c7e3201759dc32a8205d3bccef9c448',),
+    'session-source-authority-CmRIFlfv.mjs': ('ade5304d4436aa7a094bf6cdfe7fb318a51c7f09430788300470b3d67288e4e1',),
+    # December creates a fresh caller for each embedded run before compaction.
+    # Retain the ambient receipt in foreground admission except for the two
+    # independently admitted recipients of a private Zeus hand-off.
+    'maintenance-BdsVd0Iv.mjs': (
+        'd74b27b131a3992eee006620fb7b9577a37544975601084566bfee8d2c41eb4f',
+        _before('function prepareCommandForegroundRun(e){', '''
+          import {a as getCaller} from './gateway-caller-context-DyUZPT5B.mjs';
+          import {c as composeSource} from './session-source-authority-CmRIFlfv.mjs';
+          function foregroundSource({prepared,opts}) {
+            const caller=getCaller();
+            if(!caller?.receiptAuthority) return opts.assertSourceCurrent;
+            const source=opts.inputProvenance;
+            const recipient=prepared.sessionAgentId;
+            if(opts.operationalRunInstance && caller.operationalRunInstance &&
+               opts.operationalRunInstance!==caller.operationalRunInstance &&
+               caller.agentId==='zeus' && caller.sessionKey==='agent:zeus:main' &&
+               caller.turnSourceChannel==='telegram' && source?.kind==='inter_session' &&
+               source.sourceTool==='sessions_send' && source.sourceChannel===caller.turnSourceChannel &&
+               source.sourceSessionKey===caller.sessionKey && source.sourceRole!=='subagent' &&
+               (recipient==='main'||recipient==='seneca') && prepared.sessionKey===`agent:${recipient}:main`)
+              return opts.assertSourceCurrent;
+            caller.receiptAuthority();
+            return composeSource([opts.assertSourceCurrent,caller.receiptAuthority]);
+          }'''),
+        ('prepareAgentCommandExecutionIdentity({opts:e.opts,prepared:n,',
+         'prepareAgentCommandExecutionIdentity({foregroundSource:foregroundSource(e),opts:e.opts,prepared:n,'),
     ),
-    'agent-runner-memory-DmqaArN3.mjs': (
-        '4ea92ca72dffc15c45c81ead444cb585c936e501216dd267a32f9cbae66dedc1',
-        (
-            '\t\tconst result = await (await embeddedAgentRuntimeLoader.load()).compactEmbeddedAgentSession({',
-            '\t\tconst { compactEmbeddedAgentSession } = await embeddedAgentRuntimeLoader.load();\n'
-            '\t\tconst compact = () => compactEmbeddedAgentSession({',
-        ),
-        (
-            '\t\t});\n\t\tif (!result?.ok || !result.compacted) {',
-            '\t\t});\n'
-            '\t\tconst result = await (params.runCompactionInScope ? params.runCompactionInScope(compact) : compact());\n'
-            '\t\tif (!result?.ok || !result.compacted) {',
-        ),
+    # Keep opts itself: native admission facts are keyed by identity in a WeakMap.
+    'agent-command-execution-identity-CrDVeEtM.mjs': (
+        '8803a544109efd7176b7122fc4cbaa38dbb2b340adc2398de3b10472f8e4f970',
+        ('assertSourceCurrent:t.assertSourceCurrent,operatorAuthority:t.operatorAuthority,',
+         'assertSourceCurrent:e.foregroundSource??t.assertSourceCurrent,operatorAuthority:t.operatorAuthority,'),
     ),
-    'primitives-Ped9kAI8.mjs': (
-        '868d0db9fa3fbebfeabc319d644043bee7170148c0b684bf59a710417da8674a',
-        ('\tsourcePromptPrefix: Type.Optional(Type.String()),',
-         '\tsourcePromptPrefix: Type.Optional(Type.String()),\n'
-         '\ttelegramInstructionId: Type.Optional(Type.String({ pattern: "^[1-9][0-9]{0,18}$" })),'),
+    'runtime-snapshot-CHOx-IX-.mjs': ('bf65e873166f4329490e2f6752ee3bb6e0dca27d49ec845b37d2001c94bca87c',),
+    'targets-CsXx-Ab0.mjs': ('4d9602af4faefd3d5f823fb1b344d0573c37fcb88274468fb86387407601f6bf',),
+    'deliver-prepare-DzGX9sJ5.mjs': ('a588dfb300df3783eb0a3b4a681fb1c906701e47ca015492dab7b9008ac25b0b',),
+    'hooks-D0igLe1v.mjs': (
+        'f44fdf9afd293bc2f29d267cb7a3f4ea1ac0ac2f7702cc55910b2dc1403232ba',
+        _before('function createHookRunner(e,t={}){',
+                'import {protectedTurn} from "./pantheon-telegram-boundary.mjs";'),
+        ('catch(e){const n=!(e instanceof HookIsolationError)&&shouldCatchHookErrors(t);a.onHandlerError?.(l,n);', '''
+          catch(e){
+            if((t==='message_sending'||t==='reply_payload_sending') && protectedTurn(c?.sessionKey??r.sessionKey))
+              return {cancel:true};
+            const n=!(e instanceof HookIsolationError)&&shouldCatchHookErrors(t);a.onHandlerError?.(l,n);'''),
     ),
-    'input-provenance-D1LHo5Qj.mjs': (
-        '0a6b18ed0e20d493ee954fd2923efe728838481797a1d98021a8870447d2cf77',
-        ('\t\t"sourcePromptPrefix",', '\t\t"sourcePromptPrefix",\n\t\t"telegramInstructionId",'),
+    'deliver-hooks-C_IGrVxf.mjs': (
+        'e11c4b09126d82ea5ef6a808e43f50bacc8c4348754783fccc643230ccee7051',
+        _before('async function runReplyPayloadSendingHook(e,t=getGlobalHookRunner()){',
+                'import {allowTelegram,protectedTurn} from "./pantheon-telegram-boundary.mjs";'),
+        _before('if(!t?.hasHooks(`reply_payload_sending`))return e.payload;',
+                'if(!await allowTelegram("reply",e))return null;'),
+        ('const r=await t.runReplyPayloadSending({payload:e.payload,',
+         'let r;try{r=await t.runReplyPayloadSending({payload:e.payload,'),
+        ('usageState:e.usageState},e.context);if(r?.cancel)return null;',
+         'usageState:e.usageState},e.context)}catch(error){if(protectedTurn(e.sessionKey))return null;throw error}'
+         'if(r?.cancel)return null;'),
+        _before('if(!e.enabled)return unchanged();',
+                'if(!await allowTelegram("message",e))return {...unchanged(),cancelled:true};'),
+        ('catch{return unchanged()}}async function applyReplyPayloadSendingHook',
+         'catch{return protectedTurn(e.sessionKey)?{...unchanged(),cancelled:true}:unchanged()}}'
+         'async function applyReplyPayloadSendingHook'),
     ),
-    "agent-scope-config-fjA2T9Gz.mjs": (
-        "c812cfc73f703de6f904a6de06216cbd5cca8c4596b69b002ff2ce37054d0e64",
-        ('import ', 'import { admissionProfile } from "./pantheon-agent-profiles.mjs";\nimport '),
-        ('\tconst entry = resolveAgentEntry(cfg, id) ?? (!hasAgentRosterProperty(cfg)',
-         '\tlet entry = resolveAgentEntry(cfg, id) ?? (!hasAgentRosterProperty(cfg)'),
-        ('\tif (!entry) return;\n\tconst agentDefaults = cfg.agents?.defaults;',
-         '\tif (!entry) return;\n\tconst profile = admissionProfile(id, cfg);\n'
-         '\tif (profile) entry = { ...entry, model: { primary: `${profile.provider}/${profile.route}`, fallbacks: [] }, thinkingDefault: profile.effort };\n'
-         '\tconst agentDefaults = cfg.agents?.defaults;'),
-    ),
-    "model-fallback-runner-XMcrtYQK.mjs": (
-        "8db474eb0837bd42d11060b54974c68936486af228000692e50a0f602e7cd047",
-        ('import ', 'import { pinRun } from "./pantheon-agent-profiles.mjs";\nimport '),
-        ('\tconst plannedCandidates = resolveModelCandidateChain({',
-         '\tparams = pinRun(params, params.cfg);\n\tconst plannedCandidates = resolveModelCandidateChain({'),
-        ('\tconst operatorModelPolicy = operatorAuthority?.modelPolicy;',
-         '\tif (params.pantheonProfile && (plannedCandidates.length !== 1 || plannedCandidates[0].provider !== params.provider || plannedCandidates[0].model !== params.model)) throw new Error("Unavailable household route");\n'
-         '\tconst operatorModelPolicy = operatorAuthority?.modelPolicy;'),
-    ),
-    "sdk-B0aTjN8h.mjs": (
-        "3b066c6319ff2113985e13836b99e26f1f8efe5f3972ba9b44338f7b730ca125",
-        _import("intentionalSilence"),
-        (
-            '\treturn completion.outcome === "silent" && !shouldSkipNonVisibleTurnRetry({',
-            '\treturn (completion.outcome === "silent" || params.payloadCount === 0 && assistant.silent && intentionalSilence(params.attempt)) && !shouldSkipNonVisibleTurnRetry({',
-        ),
-        (
-            '\treturn allToolsProvenSettled && failedToolNames.size > 0 ?',
-            '\tif (assistantState.silent && assistantState.nonVisibleEligibleForSilentReply && intentionalSilence(attempt)) return null;\n'
-            '\treturn allToolsProvenSettled && failedToolNames.size > 0 ?',
-        ),
-    ),
-    "images-BCeXIEbB.mjs": (
-        "a11ded4f540bacbc2dcbbffc553aa8e7c84558e150c914512477193253ef3eed",
-        (
-            "\tconst attachmentRefs = slots.flatMap((slot) => slot.kind === \"offloaded\" && slot.factIndex !== void 0 ? refsByFact.get(slot.factIndex) ?? [] : []);\n"
-            "\tconst attachmentKeys = new Set(attachmentRefs.map((ref) => refDedupeKey(ref, ref.workspaceDir ?? params.workspaceDir)));\n"
-            "\tconst attachmentRawKeys = new Set(attachmentRefs.flatMap((ref) => ref.aliases.flatMap((alias) => rawAliasDedupeKey(alias) ?? [])));\n"
-            "\tconst promptRefs = detectImageReferences(params.prompt).filter((ref) => !attachmentRawKeys.has(rawAliasDedupeKey(ref.raw) ?? \"\") && !attachmentKeys.has(refDedupeKey(ref, params.workspaceDir)));\n",
-            "",
-        ),
-        (
-            "\t}] : []), ...promptRefs];",
-            "\t}] : [])];",
-        ),
-        (
-            "\tfor (const ref of promptRefs) {\n"
-            "\t\tconst image = await loadRef(ref);\n"
-            "\t\tif (image) promptImages.push({\n"
-            "\t\t\timage,\n"
-            "\t\t\tfactIndex: null\n"
-            "\t\t});\n"
-            "\t}\n",
-            "",
-        ),
-    ),
-    "transport-status-DiKPKDxR.mjs": (
-        "faa78657b1e89faac919c08562675c096f0f76e2a838402a43200dbce506d79a",
-        ('\t\t\tconst callbackConversationId = buildTelegramConversationId({',
-         '''\t\t\tif (data.startsWith("ph:")) {
-                const click = globalThis[Symbol.for("pantheon.telegram.callback")];
-                if (!click || callbackMessage.chat.type !== "private" || callbackMessage.forward_origin || callbackMessage.message_thread_id ||
-                    callbackMessage.from?.id !== ctx.me.id || callback.from.is_bot || String(chatId) !== String(callback.from.id) ||
-                    !authorizationCfg.commands?.ownerAllowFrom?.includes(`telegram:${callback.from.id}`)) return;
-                const {route} = await resolveTelegramConversationRoute({cfg: authorizationCfg, accountId, chatId, isGroup, threadSpec});
-                if (route.agentId !== "zeus" || route.accountId !== accountId) return;
-                const text = await click(accountId, route.sessionKey, String(callback.from.id), String(chatId), data, String(callbackMessage.message_id));
-                if (text) {
-                    await clearRoutedCallbackButtons();
-                    await actions.replyToCallbackChat(text);
-                }
-                return;
+    'outbound-adapter-AogTtxr2.mjs': ('8563f1c4ad2a0af8819bfaf3f369dedcc87ce11081394583620a5c0185d7e812',),
+    'polling-session-BdBWkWLx.mjs': ('783c7a07ba5ad85201d6a44d1478cd8e510707a7a9dc6f88051293fd7530b73c',),
+    'webhook-tgKPL2cp.mjs': ('d28549b2b9fff6ec53e625a96439068bd16b29626a5cea334469d16e03ce14d6',),
+    'agent-runner-run-CNAUVUvb.mjs': (
+        '5e34e82b84081364c0bfaaddb02c63b6b256f73fe5b54fa3bcdd105ac885fe7e',
+        ('if(!r||e.steeringIntent?.kind===`new-execution`',
+         'if(t.pantheonPhotoTurn||!r||e.steeringIntent?.kind===`new-execution`'),
+        _before('async function handleReplyAgentRunError(e,t){', '''
+          import {allowMissingOwnerReply,isOwnerPrivateTelegramZeus,markSyntheticOwnerFailure,ownerFailurePresentation}
+            from './pantheon-native-images.mjs';
+          function isPrivateTurn(turn,cfg) {
+            return !!turn && !!cfg && !turn.run.scheduledAutomation && !turn.run.internalEventExecution &&
+              isOwnerPrivateTelegramZeus(turn,cfg);
+          }
+          function replyPayloads(payloads,owner) {
+            return (owner?payloads.map(ownerFailurePresentation):payloads).filter(p=>p &&
+              !(p.text?.trim()==='NO_REPLY' && Object.keys(p).length===1));
+          }
+          function requiresInteractiveNotice(turn) {
+            return turn.inputProvenance?.kind==='inter_session' && turn.terminalReplyExpectation==='required' &&
+              turn.trigger==='user' && !turn.scheduledAutomation && turn.currentInboundEventKind!=='room_event';
+          }
+          function isProviderTimeout(error,cfg) {
+            const facts=resolveReplyFailoverFacts(error,formatErrorMessage$1(error),cfg);
+            return facts.reason==='timeout' && facts.code!=='incomplete_tool_call' && !findCliTimeoutError(error);
+          }'''),
+        ('if(c){i.fail(`run_failed`,e);return o(c)}const l=await n();', '''
+          const owner=t.userTurnAccepted && !i.abortSignal.aborted && isPrivateTurn(t.followupRun,t.cfg);
+          if(c && !(owner && isProviderTimeout(e,t.config))){i.fail(`run_failed`,e);return o(c)}
+          const l=await n();'''),
+        _before('return o(buildTerminalAgentRunFailureReplyPayload({replyExpectation:r,visibleReplyDelivered:l}))', '''
+          if(owner){
+            const state=resolveReplyOperationRunState(t.opts);
+            if(state) state.suppressTerminalFailureFallback=true;
+            t.opts?.onAgentRunTerminalOutcome?.('failed');
+            return o(undefined);
+          }'''),
+        ('payload:u?{}:markAgentRunFailureReplyPayload(s),postCompactionModelFailure:i',
+         'payload:u?{}:markAgentRunFailureReplyPayload(a||isProviderTimeout(n,e.runtimeConfig)?'
+         'markSyntheticOwnerFailure(s):s),postCompactionModelFailure:i'),
+        _before('const w=await withBeforeAgentReplyObserver({beforeDispatch:', '''
+          const ownerDispatchState=resolveReplyOperationRunState(c);
+          if(ownerDispatchState && !e.isHeartbeat && isPrivateTurn(o,e.cfg))
+            ownerDispatchState.acceptedOwnerPrivateTelegramZeus=true;'''),
+        _before('return d(w.outcome.kind===`rejected`?markPostCompactionModelFailurePayload', '''
+          if(w.outcome.kind==='rejected' && ownerDispatchState?.acceptedOwnerPrivateTelegramZeus &&
+             !ownerFailurePresentation(w.outcome.payload)) {
+            ownerDispatchState.suppressTerminalFailureFallback=true;
+            return d(undefined);
+          }'''),
+        ('userTurnAccepted:t.userTurnTranscriptRecorder?.hasPersisted()===true,',
+         'cfg:de,followupRun:t,opts:F,userTurnAccepted:P?.acceptedOwnerPrivateTelegramZeus===true||'
+         't.userTurnTranscriptRecorder?.hasPersisted()===true,'),
+        # Preserve positive delivery evidence. Silence is decided only after
+        # sanitizing payloads so a real explanation still reaches the owner.
+        ('const ne=shouldDeliverMissingReplyNotice(H);',
+         'const ne=shouldDeliverMissingReplyNotice(H)||requiresInteractiveNotice(H);'),
+        ('const m=shouldDeliverMissingReplyNotice({...t.queued.run,replyOperation:t.operation,',
+         'const m=requiresInteractiveNotice({...t.queued.run,terminalReplyExpectation:o,'
+         'trigger:t.queued.run.internalEventExecution?`event`:`user`,currentInboundEventKind:t.queued.currentInboundEventKind})||'
+         'shouldDeliverMissingReplyNotice({...t.queued.run,replyOperation:t.operation,'),
+        _before('const fe=Q.outcome===`silent`;if(W)W.replyCompletion=Q;', '''
+          const owner=!t.isHeartbeat && isPrivateTurn(s,o);
+          if(owner && z && W) W.suppressTerminalFailureFallback=true;
+          if(Q.outcome==='missing' && owner && (z || s.strandedReplyRetry) ||
+             ['missing','silent'].includes(Q.outcome) && !z && I.meta?.pantheonIntentionalSilence)
+            Q=resolveReplyCompletion('optional','silent');'''),
+        ('const ge=t.execution.status===`failed`?void 0:buildWaitingStatusPayload(',
+         'const ge=t.execution.status===`failed`||owner&&!J?void 0:buildWaitingStatusPayload('),
+        ('const _e=Q.outcome===`delivered`||', 'const _e=owner||Q.outcome===`delivered`||'),
+        ('const ye=Q.outcome===`missing`&&ne', 'const ye=!owner&&Q.outcome===`missing`&&ne'),
+        ('const buildStrandedRetryMissingDeliveryDiagnostic=()=>{if(!ne',
+         'const buildStrandedRetryMissingDeliveryDiagnostic=()=>{if(owner||!ne'),
+        ('const Ie=selectAutomationReplyPayloads(A,ae,Fe);',
+         'const Ie=selectAutomationReplyPayloads(replyPayloads(A,owner),ae,Fe);'),
+        _before('if(Fe&&Ie.length===0||!q&&Q.outcome!==`delivered`', '''
+          const allowEmpty=()=>{
+            if(owner && Q.outcome==='missing') {
+              Q=resolveReplyCompletion('optional','silent');
+              if(W) W.replyCompletion=Q;
             }
-\t\t\tconst callbackConversationId = buildTelegramConversationId({'''),
-        (
-            "\t\t\t\tallMedia: nativeMedia ? [media ? {\n",
-            "\t\t\t\tallMedia: nativeMedia ? [media ? {\n"
-            "\t\t\t\t\tsourceMessageId: String(msg.message_id),\n",
-        ),
-        (
-            "\t\t\t\t\tkind: nativeMedia.kind,\n\t\t\t\t\tunavailable\n",
-            "\t\t\t\t\tsourceMessageId: String(msg.message_id),\n"
-            "\t\t\t\t\tkind: nativeMedia.kind,\n\t\t\t\t\tunavailable\n",
-        ),
-        (
-            "\t\t\t\t\t...finalIngressMessageId != null ? { messageIdOverride: String(finalIngressMessageId) } : {},",
-            "\t\t\t\t\tpantheonAlbumMessages: entry.messages.map(({ msg }) => msg),\n"
-            "\t\t\t\t\t...finalIngressMessageId != null ? { messageIdOverride: String(finalIngressMessageId) } : {},",
-        ),
+          };
+          if(!Ie.length && !Ne.length) allowEmpty();'''),
+        ('if(!Be&&!ge&&!q)recordMissingReply();','if(!Be&&!ge&&!q){allowEmpty();recordMissingReply();}'),
+        ('const o=resolveFollowupReplyExpectation(t);',
+         'const owner=isPrivateTurn(t.queued,t.config);const o=resolveFollowupReplyExpectation(t);'),
+        ('if(n.outcome.kind===`rejected`){if(!s)return',
+         'if(n.outcome.kind===`rejected`){if(!s||owner&&!ownerFailurePresentation(n.outcome.payload))return'),
+        _before('const C=(S.outcome===`silent`||y)', '''
+          if(['missing','silent'].includes(S.outcome) && !r.terminalFailurePayload && f.meta?.pantheonIntentionalSilence)
+            S=resolveReplyCompletion('optional','silent');'''),
+        ('const w=selectAutomationReplyPayloads(r.payloadArray,y,_);',
+         'const w=selectAutomationReplyPayloads(replyPayloads(r.payloadArray,owner),y,_);'),
+        ('if(k.kind===`diagnostic`){const[e]=resolveFollowupDeliveryPayloads(',
+         'if(k.kind===`diagnostic`&&!owner){const[e]=resolveFollowupDeliveryPayloads('),
+        ('if(a.kind===`diagnostic`)O=[...O,a.payload];',
+         'if(a.kind===`diagnostic`&&!isPrivateTurn(c,s))O=[...O,a.payload];'),
+        ('{position:`front`,storePath:b}))O=[...O,createMissingReplyNotice()]',
+         '{position:`front`,storePath:b})&&!isPrivateTurn(c,s))O=[...O,createMissingReplyNotice()]'),
+        ('a=[createMissingReplyNotice()]}else a=t.payloads;',
+         'a=isPrivateTurn(n.queued,n.config)?[]:[createMissingReplyNotice()]}else a=t.payloads;'),
+        ('if(!j&&S.outcome===`missing`&&!t.operation.result)', 'if(!owner&&!j&&S.outcome===`missing`&&!t.operation.result)'),
+        ('const N=p?void 0:buildWaitingStatusPayload(M);',
+         'const N=p||owner&&!(M.continuationPending&&hasCompletionMessageSessionSpawn(f.acceptedSessionSpawns))?'
+         'void 0:buildWaitingStatusPayload(M);'),
+        ('const P=p?r.terminalFailurePayload&&s', 'const P=p?!owner&&r.terminalFailurePayload&&s'),
+        ('N??(m&&S.outcome===`missing`?', 'N??(!owner&&m&&S.outcome===`missing`?'),
+        _before('...t.resumedCollector,contextWindow:t.getActiveSessionEntry()?.contextWindow,', '''
+          [allowMissingOwnerReply]:!t.isHeartbeat && !t.followupRun.strandedReplyRetry && isPrivateTurn(t.followupRun,e.runtimeConfig),
+          pantheonPhotoTurn:t.followupRun.pantheonPhotoTurn,'''),
+        ('e.steeredInputUnanswered?STEERED_INPUT_WAITING_STATUS_TEXT:void 0);',
+         'e.steeredInputUnanswered?STEERED_INPUT_WAITING_STATUS_TEXT:e.yielded?'
+         '`I’m continuing this work and will send the result when it is ready.`:void 0);'),
     ),
-    "bot-message-B569oFnK.mjs": (
-        "6ee0f386b91d8845f95e10416fc94b4255441a25f5c9208154e6fca8166c1e7e",
-        ('import ', 'import { acceptsProfiles } from "./pantheon-agent-profiles.mjs";\n'
-         'import { telegramImages, telegramPhotoInput, originalTelegramMessage } from "./pantheon-native-images.mjs";\nimport '),
-        ('\t\t...audioTranscribedMediaIndex !== void 0 ? { audioTranscribedMediaIndex } : {},',
-         '\t\t...audioTranscribedMediaIndex !== void 0 ? { audioTranscribedMediaIndex, preflightTranscript } : {},'),
-        ('\tconst ackReaction = resolveAckReaction(cfg, route.agentId, {',
-         '''\tconst original = primaryCtx.update?.message;
-    if (process.env.PANTHEON_PROFILE_FILE && original && route.agentId === "zeus" && !isGroup &&
-        !options?.bufferedMessages?.length && !options?.pantheonAlbumMessages && originalTelegramMessage(original, msg) &&
-        original.message_id === msg.message_id && cfg.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {
-        ctxPayload[Symbol.for("pantheon.telegram.origin")] = {
-            account:route.accountId, session:route.sessionKey, message:original, transcript:bodyResult.preflightTranscript,
-            effective: state => acceptsProfiles(state, cfg),
-            send: async (text, buttons) => String((await bot.api.sendMessage(original.chat.id, text, {
+    # Keep a photo and its instruction together. A full protected mailbox
+    # refuses the incoming turn rather than synthesizing an unbound summary.
+    'enqueue-Cx4mwO4j.mjs': (
+        '3cb63067ba9735ea1c8684eba20183e9cfaf7a0c21a94a892a2558e8ef917ade',
+        ('const s=t.operatorAuthority?.participationCeiling?{...n,mode:`followup`}:n;'
+         'if(t.operatorAuthority?.participationCeiling){t.disableCollectBatching=true;',
+         'const separate=t.pantheonPhotoTurn||t.operatorAuthority?.participationCeiling;'
+         'const s=separate?{...n,mode:`followup`}:n;if(separate){t.disableCollectBatching=true;'),
+    ),
+    'embedded-agent-Cz541iAf.mjs': (
+        '2cd5e07b776693fcb99a15bef6c4944adf5582dd4c8913b6cc456d93dc5f18ac',
+        _before('async function completeEmbeddedRun(e){',
+                'import {allowMissingOwnerReply,intentionalSilence,markSyntheticOwnerFailure} from "./pantheon-native-images.mjs";'
+                'import {pinRun} from "./pantheon-agent-profiles.mjs";'),
+        _before('const n=resolveEmbeddedRunConfig(e);', 'e=pinRun(e,e.config);'),
+        _before('currentInboundContext:we,explicitSkillSelections:',
+                'pantheonProfile:c.pantheonProfile,pantheonPhotoTurn:c.pantheonPhotoTurn,'),
+        ('const c=resolveReplyExpectation(t);const l=`runId=${t.runId}',
+         'const c=t[allowMissingOwnerReply]&&e.attemptAssistant?.stopReason===`stop`&&!e.readTerminalToolPresentation()?'
+         '`optional`:resolveReplyExpectation(t);const l=`runId=${t.runId}'),
+        _before('terminalReply:j,terminalReplyExpectation:resolveReplyExpectation(e.runParams),', '''
+          ...e.emptyAssistantReplyIsSilent && intentionalSilence(e.attempt)
+            ?{terminalReplyKind:'silent-empty',pantheonIntentionalSilence:true}:{},'''),
+        ('terminalReply:j,terminalReplyExpectation:resolveReplyExpectation(e.runParams),',
+         'terminalReply:j,terminalReplyExpectation:e.runParams[allowMissingOwnerReply] && c?.stopReason===`stop` && '
+         '!e.terminalToolPresentation ? `optional` : resolveReplyExpectation(e.runParams),'),
+        ('e.terminalPrepared.payloadsWithToolMedia||[],{text:u,isError:true}]',
+         'e.terminalPrepared.payloadsWithToolMedia||[],markSyntheticOwnerFailure({text:u,isError:true})]'),
+        ('[withAgentTerminalPayloadSnapshot(C||w?createMissingReplyNotice(D):{text:D,isError:true},O)]',
+         '[markSyntheticOwnerFailure(withAgentTerminalPayloadSnapshot(C||w?createMissingReplyNotice(D):'
+         '{text:D,isError:true},O),e.terminalToolPresentation)]'),
+    ),
+    'bot-message-DuSSSVSt.mjs': (
+        '6cdf27a2163f0e6fe145fc80d297f9435fb84b898dd6282cc7dbdb6c42d5507e',
+        _before('const buildTelegramMessageContext=async(', '''
+          import {acceptsProfiles} from './pantheon-agent-profiles.mjs';
+          import {originalTelegramMessage,telegramImages,telegramPhotoInput} from './pantheon-native-images.mjs';'''),
+        ('{audioTranscribedMediaIndex:ae}', '{audioTranscribedMediaIndex:ae,preflightTranscript:J}'),
+        _before('const ve=resolveAckReaction(f,G.agentId,', '''
+          const original=t.update?.message;
+          if(process.env.PANTHEON_PROFILE_FILE && original && G.agentId==='zeus' && !j &&
+             !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages && originalTelegramMessage(original,k) &&
+             original.message_id===k.message_id && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {
+            $[Symbol.for('pantheon.telegram.origin')]={
+              account:G.accountId,session:G.sessionKey,message:original,transcript:Q.preflightTranscript,
+              effective:state=>acceptsProfiles(state,f),
+              send:async(text,buttons)=>String((await d.api.sendMessage(original.chat.id,text,{
                 reply_markup:{inline_keyboard:buttons.map(button=>[button])}
-            })).message_id)
-        };
-    }
-\tconst ackReaction = resolveAckReaction(cfg, route.agentId, {'''),
-        ('\tconst ctxPayload = await sessionRuntime.buildChannelInboundEventContext({',
-         '\tconst photos = route.agentId === "zeus" && telegramImages({ cfg, route, messageId, message: msg, album: options?.pantheonAlbumMessages, buffered: bufferedMessages, media: currentMediaFacts });\n'
-         '\tconst ctxPayload = await sessionRuntime.buildChannelInboundEventContext({'),
-        ('\t\t\t\tmedia: replyMediaFacts\n',
-         '\t\t\t\tmedia: photos ? replyMediaFacts.filter(fact => fact.kind !== "image" && !fact.contentType?.startsWith("image/")) : replyMediaFacts\n'),
-        (
-            "\t\tkind: media.kind,\n\t\ttranscribed: index !== void 0",
-            "\t\tkind: media.kind,\n"
-            "\t\t...media.sourceMessageId ? { messageId: media.sourceMessageId } : {},\n"
-            "\t\ttranscribed: index !== void 0",
-        ),
-        (
-            "\tconst pinnedMainDmOwner = !isGroup ?",
-            "\tif (photos) ctxPayload[telegramPhotoInput] = { ...photos, messageId, senderId, accountId: route.accountId, mediaCount: currentMediaFacts.length };\n"
-            "\tconst pinnedMainDmOwner = !isGroup ?",
-        ),
-        ('\t\tturn.agentRunFailed = readAgentRunTerminalOutcome(turnResult.dispatchResult) === "failed";',
-         '\t\tturn.agentRunFailed = readAgentRunTerminalOutcome(turnResult.dispatchResult) === "failed";\n'
-         '\t\tturn.suppressTerminalFailureFallback = turnResult.dispatchResult.suppressTerminalFailureFallback === true;'),
-        ('if (!isRoomEvent && !turn.previewLifecycle.finalSuppressed && !turn.sendPolicyDenied && !turn.finalDispatchClaimed && (!suppressFailureFallback || turn.agentRunFailed)',
-         'if (!isRoomEvent && (!turn.suppressTerminalFailureFallback || turn.dispatchError) && !turn.previewLifecycle.finalSuppressed && !turn.sendPolicyDenied && !turn.finalDispatchClaimed && (!suppressFailureFallback || turn.agentRunFailed)'),
+              })).message_id)
+            };
+          }'''),
+        ('kind:e.kind,transcribed:t!==void 0&&V===t',
+         'kind:e.kind,...e.sourceMessageId?{messageId:e.sourceMessageId}:{},transcribed:t!==void 0&&V===t'),
+        _before('const He=await Z.buildChannelInboundEventContext({', '''
+          const photos=v.agentId==='zeus' && telegramImages({cfg:t,route:v,messageId:ze,message:r,
+            album:w?.pantheonAlbumMessages,buffered:G,media:ke});'''),
+        ('media:je}:void 0,forwarded:K?',
+         'media:photos?je.filter(fact=>fact.kind!=="image"&&!fact.contentType?.startsWith("image/")):je}:void 0,forwarded:K?'),
+        _before('const Ue=!l?Z.resolvePinnedMainDmOwnerFromAllowlist(', '''
+          if(photos) He[telegramPhotoInput]={...photos,messageId:ze,senderId:f,accountId:v.accountId,mediaCount:ke.length};'''),
+        _before('e.agentRunFailed=readAgentRunTerminalOutcome(s.dispatchResult)',
+                'e.suppressTerminalFailureFallback=s.dispatchResult.suppressTerminalFailureFallback===true;'),
+        ('if(!p&&!P.previewLifecycle.finalSuppressed&&!P.sendPolicyDenied&&!P.finalDispatchClaimed',
+         'if(!p&&(!P.suppressTerminalFailureFallback||P.dispatchError)&&!P.previewLifecycle.finalSuppressed&&!P.sendPolicyDenied&&!P.finalDispatchClaimed'),
     ),
-    "dispatch-from-config-iu2vUte6.mjs": (
-        "ac547ef92f065fda4a99a09286e8b917261ec2d5674b2e5a2df17d851b9b77f0",
-        ('\t\tfailDispatchReplyOperation(error, "failed");\n\t\tif (!didDeliverVisiblePartialReply)',
-         '\t\tfailDispatchReplyOperation(error, "failed");\n'
-         '\t\tif (state.replyOperationRunState.acceptedOwnerPrivateTelegramZeus) {\n'
-         '\t\t\tstate.replyOperationRunState.suppressTerminalFailureFallback = true;\n'
-         '\t\t\treturn;\n'
-         '\t\t}\n\t\tif (!didDeliverVisiblePartialReply)'),
-        ('\t\t\t\treturn hookRunner.runBeforeDispatch({',
-         '\t\t\t\treturn hookRunner.runBeforeDispatch({\n'
-         '\t\t\t\t\t[Symbol.for("pantheon.telegram.origin")]: ctx[Symbol.for("pantheon.telegram.origin")],'),
+    'get-reply-j5D7YrnK.mjs': (
+        'e6c4d41031819ba85cec8c0e77916158c2cb6ff654fc57f591b1f12c79b85510',
+        _before('async function executePreparedReplyRun(e,t){', '''
+          import {bindTelegramPhotoTurn,telegramPhotoInput,telegramPhotoTranscriptProvenance}
+            from './pantheon-native-images.mjs';
+          import {n as isConfiguredCommandOwner} from './command-owner-facts-DzCb1DiL.mjs';'''),
+        ('const rt=Ke!==void 0||Be.length>0?{text:Ke,', '''
+          const photo=W==='zeus' && !D.isHeartbeat && !c && De==='telegram' && !J?.scheduledAutomation &&
+            !J?.internalEventExecution && (!Oe||Oe.kind==='external_user') ? H[telegramPhotoInput] : undefined;
+          const rt=photo||Ke!==void 0||Be.length>0?{text:Ke,'''),
+        ('provenance:Oe??readDirectChannelInputProvenance(H),',
+         'provenance:photo?telegramPhotoTranscriptProvenance(Oe,photo.messageId):Oe??readDirectChannelInputProvenance(H),'),
+        ('const _t={disableCollectBatching:Boolean(J?.operatorAuthority?.participationCeiling),', '''
+          const pantheonPhotoTurn=photo?bindTelegramPhotoTurn(photo,{
+            media:Re,currentTurnImages:$,recorder:J?.userTurnTranscriptRecorder?undefined:it,
+            sourceMessageId:Fe,messageId:photo.messageId,
+            isOwnerCurrent:()=>Z.chatType==='direct' && pe.senderIsOwner===true && H.SenderIsBot===false &&
+              Boolean(photo.senderId) && photo.senderId===U.SenderId && photo.accountId===Z.accountId &&
+              (ut?.isCurrent()??isConfiguredCommandOwner(readRuntimeConfig(),{
+                channel:'telegram',accountId:photo.accountId,senderId:photo.senderId}))
+          }):undefined;
+          const _t={pantheonPhotoTurn,disableCollectBatching:Boolean(photo||J?.operatorAuthority?.participationCeiling),'''),
+        ('resolvedQueue:J?.operatorAuthority?.participationCeiling?{...d,mode:`followup`}:d,'
+         'shouldSteer:J?.operatorAuthority?.participationCeiling?false:h,shouldFollowup:J?.operatorAuthority?.participationCeiling?true:g,',
+         'resolvedQueue:_t.disableCollectBatching?{...d,mode:`followup`}:d,'
+         'shouldSteer:_t.disableCollectBatching?false:h,shouldFollowup:_t.disableCollectBatching?true:g,'),
     ),
-    "get-reply-C3txuFH6.mjs": (
-        "930d293dd09d7d917599279ed21df7f491a1acc44559eb3f12fe7bde1a54de95",
-        _import("bindTelegramPhotoTurn, telegramPhotoInput, telegramPhotoTranscriptProvenance"),
-        (
-            "\tconst userTurnInput = userTurnTranscriptText !== void 0 || userTurnMediaForPersistence.length > 0 ? {",
-            "\tconst photoInput = agentId === \"zeus\" && !isHeartbeat && !isRoomEvent && messageProvider === \"telegram\" &&\n"
-            "\t\t(!inputProvenance || inputProvenance.kind === \"external_user\") ? ctx[telegramPhotoInput] : void 0;\n"
-            "\tconst userTurnInput = photoInput || userTurnTranscriptText !== void 0 || userTurnMediaForPersistence.length > 0 ? {",
-        ),
-        (
-            "\t\t...inputProvenance && !isHeartbeat ? { provenance: inputProvenance } : {},",
-            "\t\t...photoInput ? { provenance: telegramPhotoTranscriptProvenance(inputProvenance, photoInput.messageId) } : inputProvenance && !isHeartbeat ? { provenance: inputProvenance } : {},",
-        ),
-        (
-            "\tconst followupRun = {\n\t\tprompt: queuedBody,",
-            "\tconst liveOwner = getCommandOwnerAuthority(sessionCtx);\n"
-            "\tconst pantheonPhotoTurn = photoInput ? bindTelegramPhotoTurn(photoInput, {\n"
-            "\t\tmedia: userTurnMediaForPersistence.slice(0, ctxMediaForPersistence.length),\n"
-            "\t\tcurrentTurnImages,\n"
-            "\t\trecorder: opts?.userTurnTranscriptRecorder ? void 0 : userTurnTranscriptRecorder,\n"
-            "\t\tsourceMessageId, messageId: photoInput.messageId,\n"
-            "\t\tisOwnerCurrent: () => !isHeartbeat && !isRoomEvent && messageProvider === \"telegram\" && replyRoute.chatType === \"direct\" &&\n"
-            "\t\t\t(!inputProvenance || inputProvenance.kind === \"external_user\") && command.senderIsOwner === true &&\n"
-            "\t\t\tBoolean(photoInput.senderId) && ctx.SenderIsBot === false && photoInput.senderId === sessionCtx.SenderId && photoInput.accountId === replyRoute.accountId &&\n"
-            "\t\t\t(liveOwner?.isCurrent() ?? isConfiguredCommandOwner(readRuntimeConfig(), { channel: \"telegram\", accountId: photoInput.accountId, senderId: photoInput.senderId }))\n"
-            "\t}) : void 0;\n"
-            "\tconst followupRun = {\n"
-            "\t\t...pantheonPhotoTurn ? { pantheonPhotoTurn, disableCollectBatching: true } : {},\n"
-            "\t\tprompt: queuedBody,",
-        ),
+    'dispatch-from-config-CQj6OT5s.mjs': (
+        '7d9cfe2a5943aef96498ef0859323bc95011638d7c15ee70b9316c69e81ec7dd',
+        _before('if(!R)return r&&isRequiredReplyExpectation(e.replyOperationRunState.replyCompletion?.expectation)', '''
+          if(e.replyOperationRunState.acceptedOwnerPrivateTelegramZeus) {
+            e.replyOperationRunState.suppressTerminalFailureFallback=true;
+            return;
+          }'''),
+        ('return u.runBeforeDispatch({...i,content:r.content,',
+         'return u.runBeforeDispatch({...i,[Symbol.for("pantheon.telegram.origin")]:o[Symbol.for("pantheon.telegram.origin")],content:r.content,'),
     ),
-    "dispatch-from-config.finalize-DA85V8MZ.mjs": (
-        "c0fee2aa64231a3312ed2b14021f83ea222451f23209b6eb7c667bedd66e07e6",
-        ('return resolveReplyCompletion(owned?.expectation ?? "required", beforeAgentRunBlocked',
-         'const completion = resolveReplyCompletion(owned?.expectation ?? "required", beforeAgentRunBlocked'),
-        (' : delivery === "missing" ? "empty" : delivery);',
-         ' : delivery === "missing" ? "empty" : delivery);\n'
-         '\t\treturn completion.outcome === "missing" && state.replyOperationRunState.suppressTerminalFailureFallback ? resolveReplyCompletion("optional", "empty") : completion;'),
-        ('\t\t...getObservedReplyDelivery() ? { observedReplyDelivery: true } : {},',
-         '\t\t...getObservedReplyDelivery() ? { observedReplyDelivery: true } : {},\n'
-         '\t\t...state.replyOperationRunState.suppressTerminalFailureFallback ? { suppressTerminalFailureFallback: true } : {},'),
+    'dispatch-from-config.finalize-CYKquU6l.mjs': (
+        '15efffa6be51bb135b7b8b8d2cb2e64c984b105409f8c0b0bd56089164849f31',
+        ('return resolveReplyCompletion(n?.expectation??`required`,S||A||re',
+         'const completion=resolveReplyCompletion(n?.expectation??`required`,S||A||re'),
+        ('t===`missing`?`empty`:t)};const V=e.replyOperationRunState.admission;', '''t===`missing`?`empty`:t);
+          return completion.outcome==='missing' && e.replyOperationRunState.suppressTerminalFailureFallback
+            ?resolveReplyCompletion('optional','silent'):completion;
+          };const V=e.replyOperationRunState.admission;'''),
+        _before('...c()||h.hasObservedPartialDelivery()?{observedReplyDelivery:true}',
+                '...e.replyOperationRunState.suppressTerminalFailureFallback?{suppressTerminalFailureFallback:true}:{},'),
     ),
-    "agent-runner-failure-reply-CxNfPykt.mjs": (
-        "6110d25e5ca2de9872497fe11ff28f0f6e9bdf4dff1852eb7cc3865833394a99",
-        _import("markSyntheticOwnerFailure"),
-        ('\t\ttext: classifiedFailure,\n\t\tisGenericRunnerFailure: false',
-         '\t\ttext: classifiedFailure,\n\t\tisGenericRunnerFailure: false,\n'
-         '\t\tisProviderTimeout: failoverFacts.reason === "timeout" && failoverFacts.code !== "incomplete_tool_call"'),
-        ('\treturn markAgentRunFailureReplyPayload({\n\t\ttext: externalRunFailureReply.text,\n'
-         '\t\t...externalRunFailureReply.presentation ? { presentation: externalRunFailureReply.presentation } : {}\n\t});',
-         '\tconst payload = {\n\t\ttext: externalRunFailureReply.text,\n'
-         '\t\t...externalRunFailureReply.presentation ? { presentation: externalRunFailureReply.presentation } : {}\n\t};\n'
-         '\treturn markAgentRunFailureReplyPayload(externalRunFailureReply.isProviderTimeout ? markSyntheticOwnerFailure(payload) : payload);'),
+    'session-transcript-readers-BM75CrT8.mjs': ('a99b9e558c28d99bc54e526ff556ba285194d584d64c51c39e43ec0d6cdb11a6',),
+    'session-transcript-summary-CnOuQK0o.mjs': ('5c8b2fcf688bbca69173ca63d553187297490e769bd833d58e5df84ac38152ed',),
+    'session-transcript-summary-8HUvgfRO.mjs': (
+        'adf3934db71783d46060c7dfe5d9c7bca3037a33bac15d3b4d41245b71194cf9',
+        _checkpoint('.'),
     ),
-    "agent-runner-run-3xhrTB12.mjs": (
-        "5344d4c454b85aea9255f33a267df9100a23c4aa8a6a68cdd9e457025972534c",
-        _import("allowMissingOwnerReply, isOwnerPrivateTelegramZeus, markSyntheticOwnerFailure, ownerFailurePresentation"),
-        ('\tif (knownFailurePayload) {',
-         '\tconst suppressKnownFailure = knownFailurePayload && !ownerFailurePresentation(knownFailurePayload) && !isHeartbeat &&\n'
-         '\t\tcontext.userTurnAccepted && !replyOperation.abortSignal.aborted && isOwnerPrivateTelegramZeus(context.followupRun, context.cfg);\n'
-         '\tif (knownFailurePayload && !suppressKnownFailure) {'),
-        ('\t\treturn returnWithQueuedFollowupDrain(buildTerminalAgentRunFailureReplyPayload({\n\t\t\treplyExpectation,',
-         '\t\tif (context.userTurnAccepted && isOwnerPrivateTelegramZeus(context.followupRun, context.cfg)) {\n'
-         '\t\t\tconst state = resolveReplyOperationRunState(context.opts);\n'
-         '\t\t\tif (state) state.suppressTerminalFailureFallback = true;\n'
-         '\t\t\tcontext.opts?.onAgentRunTerminalOutcome?.("failed");\n'
-         '\t\t\treturn returnWithQueuedFollowupDrain(void 0);\n'
-         '\t\t}\n\t\treturn returnWithQueuedFollowupDrain(buildTerminalAgentRunFailureReplyPayload({\n\t\t\treplyExpectation,'),
-        ('const settleFailure = async (payload, isGenericRunnerFailure = false) => {',
-         'const settleFailure = async (payload, isGenericRunnerFailure = false, isProviderTimeout = false) => {'),
-        ('\t\t\tpayload: markAgentRunFailureReplyPayload(payload),',
-         '\t\t\tpayload: markAgentRunFailureReplyPayload(isGenericRunnerFailure || isProviderTimeout ? markSyntheticOwnerFailure(payload) : payload),'),
-        ('}, !failureSummary && !isContextOverflow && (externalRunFailureCandidate?.isGenericRunnerFailure ?? !turn.isHeartbeat));',
-         '}, !failureSummary && !isContextOverflow && (externalRunFailureCandidate?.isGenericRunnerFailure ?? !turn.isHeartbeat), externalRunFailureCandidate?.isProviderTimeout);'),
-        ('payload: buildTerminalAgentRunFailureReplyPayload({\n\t\t\t\t\tisHeartbeat,\n\t\t\t\t\treplyExpectation: terminalReplyExpectation,\n\t\t\t\t\tvisibleReplyDelivered\n\t\t\t\t})',
-         'payload: markSyntheticOwnerFailure(buildTerminalAgentRunFailureReplyPayload({\n\t\t\t\t\tisHeartbeat,\n\t\t\t\t\treplyExpectation: terminalReplyExpectation,\n\t\t\t\t\tvisibleReplyDelivered\n\t\t\t\t}))'),
-        ('\tawait turnAdoptionLifecycle?.onAdopted();',
-         '\tconst ownerDispatchState = resolveReplyOperationRunState(opts);\n'
-         '\tif (ownerDispatchState && !input.isHeartbeat && isOwnerPrivateTelegramZeus(followupRun, input.cfg)) ownerDispatchState.acceptedOwnerPrivateTelegramZeus = true;\n'
-         '\tawait turnAdoptionLifecycle?.onAdopted();'),
-        ('\t\treturn returnWithQueuedFollowupDrain(runOutcome.outcome.kind === "rejected" ? markPostCompactionModelFailurePayload',
-         '\t\tif (runOutcome.outcome.kind === "rejected" && !input.isHeartbeat && isOwnerPrivateTelegramZeus(followupRun, input.cfg) && !ownerFailurePresentation(runOutcome.outcome.payload)) {\n'
-         '\t\t\tif (ownerDispatchState) ownerDispatchState.suppressTerminalFailureFallback = true;\n'
-         '\t\t\treturn returnWithQueuedFollowupDrain(void 0);\n'
-         '\t\t}\n\t\treturn returnWithQueuedFollowupDrain(runOutcome.outcome.kind === "rejected" ? markPostCompactionModelFailurePayload'),
-        ('\t\t\tuserTurnAccepted: followupRun.userTurnTranscriptRecorder?.hasPersisted() === true,',
-         '\t\t\tuserTurnAccepted: replyOperationRunState?.acceptedOwnerPrivateTelegramZeus === true || followupRun.userTurnTranscriptRecorder?.hasPersisted() === true,\n'
-         '\t\t\tcfg,\n\t\t\tfollowupRun,\n\t\t\topts: runOpts,'),
-        # Both reply paths reconstruct completion independently of the SDK.
-        # Only relax a missing reply, never replace delivery or pending work.
-        ('\tif (replyOperationRunState) replyOperationRunState.replyCompletion = completion;\n\tconst onDeliveredTerminalDuplicate',
-         '\tconst ownerReplyPolicy = !isHeartbeat && isOwnerPrivateTelegramZeus(followupRun, cfg);\n'
-         '\tconst suppressTerminalFailure = ownerReplyPolicy && Boolean(terminalFailurePayload);\n'
-         '\tif (suppressTerminalFailure && replyOperationRunState) replyOperationRunState.suppressTerminalFailureFallback = true;\n'
-         '\tif (completion.outcome === "missing" && (suppressTerminalFailure || ownerReplyPolicy && followupRun.strandedReplyRetry === true || !terminalFailurePayload && runResult.meta?.pantheonIntentionalSilence === true)) completion = resolveReplyCompletion("optional", "empty");\n'
-         '\tif (replyOperationRunState) replyOperationRunState.replyCompletion = completion;\n\tconst onDeliveredTerminalDuplicate'),
-        ('Boolean(terminalFailurePayload && completion.outcome',
-         'Boolean(!suppressTerminalFailure && terminalFailurePayload && completion.outcome'),
-        ('\tconst waitingStatusPayload = terminalFailurePayload ? void 0 : buildWaitingStatusPayload({',
-         '\tconst waitingStatusPayload = terminalFailurePayload || ownerReplyPolicy && !continuationOwner ? void 0 : buildWaitingStatusPayload({'),
-        ('\tif (completion.outcome !== "delivered" && payloadArray.length === 0',
-         '\tconst presentablePayloads = ownerReplyPolicy ? payloadArray.map(ownerFailurePresentation).filter(Boolean) : payloadArray;\n'
-         '\tif (completion.outcome !== "delivered" && presentablePayloads.length === 0'),
-        ('[...fallbackNoticePayloads, ...payloadArray] : payloadArray).filter(isPayloadLaneEnabled)',
-         '[...fallbackNoticePayloads, ...presentablePayloads] : presentablePayloads).filter(isPayloadLaneEnabled)'),
-        ('\t\tif (!sessionKey || !storePath || followupRun.strandedReplyRetry !== true) return;',
-         '\t\tif (ownerReplyPolicy || !sessionKey || !storePath || followupRun.strandedReplyRetry !== true) return;'),
-        ('\tconst terminalReplyExpectation = resolveFollowupReplyExpectation(turn.queued, turn.config);\n\tconst isInteractive =',
-         '\tconst ownerReplyPolicy = isOwnerPrivateTelegramZeus(turn.queued, turn.config);\n'
-         '\tconst terminalReplyExpectation = resolveFollowupReplyExpectation(turn.queued, turn.config);\n\tconst isInteractive ='),
-        ('\tif (execution.outcome.kind === "rejected") {\n\t\tif (!isInteractive)',
-         '\tif (execution.outcome.kind === "rejected") {\n'
-         '\t\tif (!isInteractive || ownerReplyPolicy && !ownerFailurePresentation(execution.outcome.payload))'),
-        ('\tconst completedSourceDelivery = hasCompletedSourceReplyDeliveryEvidence(result);',
-         '\tif (completion.outcome === "missing" && !accounting.terminalFailurePayload && result.meta?.pantheonIntentionalSilence === true) completion = resolveReplyCompletion("optional", "empty");\n'
-         '\tconst completedSourceDelivery = hasCompletedSourceReplyDeliveryEvidence(result);'),
-        ('let payloads = preparePayloads(accounting.payloadArray, {',
-         'let payloads = preparePayloads(ownerReplyPolicy ? accounting.payloadArray.map(ownerFailurePresentation).filter(Boolean) : accounting.payloadArray, {'),
-        ('\t} else if (emptyInteractiveReplyPayload && !hasTerminalReply) {',
-         '\t} else if (emptyInteractiveReplyPayload && !hasTerminalReply && ownerReplyPolicy) {\n'
-         '\t\tcompletion = resolveReplyCompletion("optional", "empty");\n'
-         '\t\tif (replyOperationRunState) replyOperationRunState.replyCompletion = completion;\n'
-         '\t} else if (emptyInteractiveReplyPayload && !hasTerminalReply) {'),
-        ('\tif (recovery.kind === "diagnostic") {\n\t\tconst [payload]',
-         '\tif (recovery.kind === "diagnostic" && !ownerReplyPolicy) {\n\t\tconst [payload]'),
-        ('const waitingStatusPayload = accounting.terminalFailurePayload ? void 0 : buildWaitingStatusPayload(waitingStatusParams);',
-         'const waitingStatusPayload = accounting.terminalFailurePayload || ownerReplyPolicy && !(waitingStatusParams.continuationPending && hasCompletionMessageSessionSpawn(result.acceptedSessionSpawns)) ? void 0 : buildWaitingStatusPayload(waitingStatusParams);'),
-        ('const fallbackPayload = accounting.terminalFailurePayload ? isInteractive',
-         'const fallbackPayload = accounting.terminalFailurePayload ? !ownerReplyPolicy && isInteractive'),
-        (' : waitingStatusPayload ?? buildEmptyInteractiveReplyPayload({ completion });',
-         ' : waitingStatusPayload ?? (ownerReplyPolicy ? void 0 : buildEmptyInteractiveReplyPayload({ completion }));'),
-        ('if (recovery.kind === "diagnostic") finalPayloads = [...finalPayloads, recovery.payload];',
-         'if (recovery.kind === "diagnostic" && !isOwnerPrivateTelegramZeus(followupRun, cfg)) finalPayloads = [...finalPayloads, recovery.payload];'),
-        ('if (!enqueueFollowupRun(queueKey, recovery.run, resolvedQueue, "none", runFollowupTurn, false, { position: "front" }))',
-         'if (!enqueueFollowupRun(queueKey, recovery.run, resolvedQueue, "none", runFollowupTurn, false, { position: "front" }) && !isOwnerPrivateTelegramZeus(followupRun, cfg))'),
-        ('payloads: [buildStrandedReplyDeliveryFailurePayload()]',
-         'payloads: isOwnerPrivateTelegramZeus(turn.queued, turn.config) ? [] : [buildStrandedReplyDeliveryFailurePayload()]'),
-        (
-            "\t\t\t\t...buildFallbackCandidateTurnParams(params),\n\t\t\t\tcontextWindow:",
-            "\t\t\t\t...buildFallbackCandidateTurnParams(params),\n"
-            "\t\t\t\t[allowMissingOwnerReply]: !turn.isHeartbeat && !turn.followupRun.strandedReplyRetry && isOwnerPrivateTelegramZeus(turn.followupRun, params.runtimeConfig),\n"
-            "\t\t\t\tpantheonPhotoTurn: turn.followupRun.pantheonPhotoTurn,\n\t\t\t\tcontextWindow:",
-        ),
-        (
-            "\tconst effectiveShouldSteer = !isHeartbeat && !resetTriggered && shouldSteer;\n"
-            "\tconst effectiveShouldFollowup = !resetTriggered && shouldFollowup;",
-            "\tconst effectiveShouldSteer = !followupRun.pantheonPhotoTurn && !isHeartbeat && !resetTriggered && shouldSteer;\n"
-            "\tconst effectiveShouldFollowup = !resetTriggered && (shouldFollowup || Boolean(followupRun.pantheonPhotoTurn));",
-        ),
-        (
-            "if (!sessionKey || opts?.isHeartbeat || params.resetTriggered || opts?.messageInjectionDisposition",
-            "if (followupRun.pantheonPhotoTurn || !sessionKey || opts?.isHeartbeat || params.resetTriggered || opts?.messageInjectionDisposition",
-        ),
+    'infra/shared-worker-host-session-transcript-read-kernel-Dcru6esV.mjs': (
+        '13ca659266b313139b22402b4859d9dfd03cce0a84b3baadf84aba631d8bba66',
+        _checkpoint('..'),
     ),
-    "drain-DDt6hWoF.mjs": (
-        "3f3b0c5f5795e929ddaa31a4f793b2d9324a402625bf453c85561f0225c5104e",
-        _import("unavailablePhotoNotice"),
-        (
-            "\t\toperatorAuthority: source.operatorAuthority,\n\t\tpersonalBootstrapEligible:",
-            "\t\toperatorAuthority: source.operatorAuthority,\n"
-            "\t\t...source.pantheonPhotoTurn ? { pantheonPhotoTurn: source.pantheonPhotoTurn, disableCollectBatching: true } : {},\n"
-            "\t\tpersonalBootstrapEligible:",
-        ),
-        (
-            "async function runSyntheticOverflowSummary(params) {\n",
-            "async function runSyntheticOverflowSummary(params) {\n"
-            "\tconst photos = params.sources.flatMap((source) => source.pantheonPhotoTurn ?? []);\n"
-            "\tif (photos.length) params = {\n"
-            "\t\t...params,\n"
-            "\t\tprompt: `${unavailablePhotoNotice}\\n\\n${params.prompt}`\n"
-            "\t};\n",
-        ),
-        (
-            "\t\tprompt: params.prompt,\n\t\tsourceTurnId: runtimeMetadata.sourceTurnId,",
-            "\t\tprompt: params.prompt,\n"
-            "\t\t...photos.length ? { pantheonPhotoTurn: { captions: photos.flatMap((photo) => photo.captions), factIndexes: [] }, disableTools: true } : {},\n"
-            "\t\tsourceTurnId: runtimeMetadata.sourceTurnId,",
-        ),
-        (
-            "\t\tdisableTools: runtimeMetadata.disableTools,\n\t\tqueuedFollowupReplyDisposition:",
-            "\t\tdisableTools: photos.length ? true : runtimeMetadata.disableTools,\n\t\tqueuedFollowupReplyDisposition:",
-        ),
+    'session-restart-resume-DiaH0kcx.mjs': (
+        '4e981fa533bff39a0cc5cc762205fc403a293cfb083183c8cc32d4c3fae22c7a',
+        # December owns restart settlement. Fail during target preparation to
+        # use its durable failure record, before any work or event is queued.
+        _before('if(h.pendingWorktree||h.pendingProjectGitUrl!==void 0){S=`workspace`;', '''
+          if(['main','zeus','seneca'].includes(l) && r===`agent:${l}:main`) {
+            const {g:readSummary}=await import('./session-transcript-readers-BM75CrT8.mjs');
+            const summary=await readSummary({agentId:l,sessionKey:r,sessionId:h.sessionId,
+              storePath:c.storePath,sessionEntry:h},{kind:'recovery-checkpoint',sourceRunId:g.sourceRunId});
+            t.throwIfAborted();
+            d?.throwIfAborted();
+            if(summary.checkpoint?.photoRequired!==false)
+              throw new Error('Original Telegram photo unavailable; please provide the missing details in text.');
+          }'''),
     ),
-    "embedded-agent-BgECZgbU.mjs": (
-        "cdbef6f9013548d66f1786e842406528cc0196dda9c28faa41ae596abdc2f402",
-        ('import ', 'import { pinRun } from "./pantheon-agent-profiles.mjs";\n'
-         'import { allowMissingOwnerReply, intentionalSilence, markSyntheticOwnerFailure } from "./pantheon-native-images.mjs";\nimport '),
-        ('const terminalPayloads = input.incompleteTurnText !== void 0 ? [{\n\t\ttext: input.terminalToolPresentation',
-         'const terminalPayloads = input.incompleteTurnText !== void 0 ? [markSyntheticOwnerFailure({\n\t\ttext: input.terminalToolPresentation'),
-        ('\t}] : error ? input.payloadsForTerminalPath',
-         '\t}, input.terminalToolPresentation)] : error ? input.payloadsForTerminalPath'),
-        (' : input.terminalPrepared.payloadsWithToolMedia || [], {\n\t\t\ttext: timeoutText,\n\t\t\tisError: true\n\t\t}],',
-         ' : input.terminalPrepared.payloadsWithToolMedia || [], markSyntheticOwnerFailure({\n\t\t\ttext: timeoutText,\n\t\t\tisError: true\n\t\t})],'),
-        ('\t\tterminalReplyExpectation: resolveReplyExpectation(input.runParams),',
-         '\t\tterminalReplyExpectation: input.runParams[allowMissingOwnerReply] && terminalAssistant?.stopReason === "stop" && !input.hasTerminalToolPresentation ? "optional" : resolveReplyExpectation(input.runParams),'),
-        ('\t\tterminalReplyExpectation: input.settledTurnFinalizationOutcome === "silent-fallback" ? "optional" : resolveReplyExpectation(runParams),',
-         '\t\tterminalReplyExpectation: input.settledTurnFinalizationOutcome === "silent-fallback" || runParams[allowMissingOwnerReply] && input.attemptAssistant?.stopReason === "stop" && !input.readTerminalToolPresentation() ? "optional" : resolveReplyExpectation(runParams),'),
-        # silent-empty also covers upstream optional turns and recovery fallbacks.
-        ('{ terminalReplyKind: "silent-empty" }',
-         '{ terminalReplyKind: "silent-empty", ...intentionalSilence(input.attempt) ? { pantheonIntentionalSilence: true } : {} }'),
-        ('\tconst config = resolveEmbeddedRunConfig(internalParamsInput);',
-         '\tinternalParamsInput = pinRun(internalParamsInput, internalParamsInput.config);\n'
-         '\tconst config = resolveEmbeddedRunConfig(internalParamsInput);'),
-        (
-            "\t\t\tcurrentInboundContext: params.currentInboundContext,",
-            "\t\t\tcurrentInboundContext: params.currentInboundContext,\n"
-            "\t\t\tpantheonProfile: params.pantheonProfile,\n"
-            "\t\t\tpantheonPhotoTurn: params.pantheonPhotoTurn,",
-        ),
+    'command-owner-facts-DzCb1DiL.mjs': (
+        'ec65bae184da75554cef0f56a0e1d5af3668d9fbd10a5986464e7699b1b8aa57',
+        _before('const a=stripWildcardAllowFrom(resolveOwnerAllowFromList({cfg:e,plugin:i,providerId:r,',
+                'if(r===`telegram`&&!i)return false;'),
     ),
-    "builtin-openclaw-4RNo5CR8.mjs": (
-        "908ca851d3c7346cc91e1f24a35ba330f84f26e28c1f500cb231dd2b07b888b0",
-        ('import ', 'import { profileOptions } from "./pantheon-agent-profiles.mjs";\n'
-         'import { createNativePhotoHandoff, isNativePhotoProvenance, isPhotoRequiredProvenance, photoReceiptTool, unavailablePhotoNotice } from "./pantheon-native-images.mjs";\nimport '),
-        ('\t\t\tlet boundTools = allTools;',
-         '\t\t\tconst receipt = photoReceiptTool(params.setup.sessionAgentId, attempt.inputProvenance, attempt.config);\n'
-         '\t\t\tif (receipt && allTools.some(tool => tool.name === "exec")) allTools.push(receipt);\n'
-         '\t\t\tlet boundTools = allTools;'),
-        ('\t\treturn streamFn(model, context, providerOptions);',
-         '\t\treturn streamFn(model, context, profileOptions(attempt, input.sessionAgentId, model, providerOptions));'),
-        (
-            "\tlet params = input;\n\tconst runAbortController = new AbortController();",
-            "\tconst runAbortController = new AbortController();\n"
-            "\tconst photoHandoff = input.pantheonPhotoTurn ? createNativePhotoHandoff(input.pantheonPhotoTurn, runAbortController.signal) : void 0;\n"
-            "\tlet params = photoHandoff ? { ...input, pantheonPhotoHandoff: photoHandoff } : input;",
-        ),
-        (
-            "\t\t\tconst codingToolOptions = {\n",
-            "\t\t\tconst codingToolOptions = {\n"
-            "\t\t\t\tpantheonNativePhotoHandoff: attempt.pantheonPhotoHandoff?.read,\n",
-        ),
-        (
-            "\t\t\tsetLeasedSteering: (lease) => {\n\t\t\t\tleasedSteering = lease;",
-            "\t\t\tsetLeasedSteering: (lease) => {\n\t\t\t\tif (lease) attempt.pantheonPhotoHandoff?.invalidate();\n\t\t\t\tleasedSteering = lease;",
-        ),
-        (
-            "\t\tconst reserveTokens = settingsManager.getCompactionReserveTokens();\n\t\tconst terminal = projectAgentRunAttemptTerminal(input.state.terminal);",
-            "\t\tawait attempt.pantheonPhotoHandoff?.capture(imageResult, attempt.skipPreparedUserTurnMessage ? void 0 : attempt.userTurnTranscriptRecorder);\n"
-            "\t\tattempt.pantheonImages = imageResult.images;\n"
-            "\t\tif (!skipPromptSubmission && isNativePhotoProvenance(attempt.inputProvenance)) {\n"
-            "\t\t\tconst recorded = await attempt.userTurnTranscriptRecorder?.resolveMessage();\n"
-            "\t\t\tconst photoIndexes = (recorded ? readPersistedMediaFacts(recorded) ?? [] : []).flatMap((fact, index) => isImageMediaFact(fact) ? [index] : []);\n"
-            "\t\t\tif (!photoIndexes.length || imageResult.failedMediaCount > 0 || imageResult.images.length !== photoIndexes.length ||\n"
-            "\t\t\t\tphotoIndexes.some((index) => !imageResult.imageFactIndexes.includes(index))) throw new Error(unavailablePhotoNotice);\n"
-            "\t\t} else if (!skipPromptSubmission && isPhotoRequiredProvenance(preparedUserTurnMessage?.provenance) && !attempt.pantheonPhotoHandoff) throw new Error(unavailablePhotoNotice);\n"
-            "\t\tconst photoPrompt = attempt.pantheonPhotoHandoff?.projectPrompt(promptContext.promptForModel);\n"
-            "\t\tconst reserveTokens = settingsManager.getCompactionReserveTokens();\n\t\tconst terminal = projectAgentRunAttemptTerminal(input.state.terminal);",
-        ),
-        (
-            "\t\t\tmodelPrompt: promptContext.promptForModel,",
-            "\t\t\tmodelPrompt: photoPrompt ?? promptContext.promptForModel,\n"
-            "\t\t\tpreferModelPrompt: photoPrompt !== void 0,\n"
-            "\t\t\tphotoUnavailable: attempt.pantheonPhotoHandoff?.photoUnavailable,",
-        ),
-        (
-            'if (!canInjectMessage()) throw new Error("active session is finalizing");\n\t\tactiveQueueAdmissions++;',
-            'if (!canInjectMessage()) throw new Error("active session is finalizing");\n'
-            "\t\tattempt.pantheonPhotoHandoff?.invalidate();\n\t\tactiveQueueAdmissions++;",
-        ),
-        (
-            "\t\tconst resolveCleanupReason = () => {",
-            "\t\tphotoHandoff?.invalidate();\n\t\tconst resolveCleanupReason = () => {",
-        ),
+    'agent-turn-service-BScNfuRP.mjs': (
+        '35662b7b71569ae4c78a9e56eb28ca74aec5f05f258189616873c3981bc87253',
+        _before('async function prepareAgentContentPhase(e){',
+                'import {hasCompletePhotoPersistence, isNativePhotoDispatch, isNativePhotoProvenance, '
+                'unavailablePhotoNotice} from "./pantheon-native-images.mjs";'),
+        _before('if(e.normalizedAttachments.length>0){', '''
+          const photoRequired=isNativePhotoProvenance(e.inputProvenance);
+          if(photoRequired && (!isNativePhotoDispatch(n.message,e.inputProvenance) ||
+              !e.normalizedAttachments.length || e.normalizedAttachments.length!==e.request.attachments?.length)) {
+            respondError(e.respond,ErrorCodes.INVALID_REQUEST,unavailablePhotoNotice);
+            return;
+          }'''),
+        _before('r=!u;e.assertAdmissionCurrent?.();try{n=await parseMessageWithAttachments', '''
+          if(photoRequired && !u) {
+            respondError(e.respond,ErrorCodes.INVALID_REQUEST,unavailablePhotoNotice);
+            return;
+          }'''),
+        _before('n.message=(r?stripImageMediaMarkers(n.message,n.offloadedRefs):n.message).trim()', '''
+          if(photoRequired && n.imageOrder.length!==e.normalizedAttachments.length) {
+            await discardPreparedInboundMedia(n.offloadedRefs,e.context.logGateway);
+            throw new Error(unavailablePhotoNotice);
+          }'''),
+        _before('if(e.resolvedSessionKey&&!e.suppressVisibleSessionEffects&&!g){', '''
+          const photoRequired=isNativePhotoProvenance(e.inputProvenance);
+          if(photoRequired && (!e.resolvedSessionKey || e.suppressVisibleSessionEffects || g))
+            throw new Error(unavailablePhotoNotice);'''),
+        _before('e.assertCurrent();const a=i.entries.map(e=>e.fact);', '''
+          if(photoRequired && !hasCompletePhotoPersistence(i,e.request.attachments.length))
+            throw new Error(unavailablePhotoNotice);'''),
     ),
-    "attempt-system-prompt-prepare-BFRZxKas.mjs": (
-        "07c7c64b6a38383174267e4d2029b4574c4278dcace36931d53b9729e4b6ca58",
-        _import("unavailablePhotoNotice"),
-        (
-            "\tif (params.modelPrompt?.trim() && params.text === params.transcriptPrompt) return params.modelPrompt;",
-            "\tif (params.modelPrompt?.trim() && (params.preferModelPrompt || params.text === params.transcriptPrompt)) return params.modelPrompt;",
-        ),
-        (
-            "\t\t\t\tlet text = frozen ?? (firstText === void 0 ? void 0 : resolveModelPromptText({",
-            "\t\t\t\tif (params.photoUnavailable && frozen !== void 0) throw new Error(unavailablePhotoNotice);\n"
-            "\t\t\t\tlet text = frozen ?? (firstText === void 0 && !params.preferModelPrompt ? void 0 : resolveModelPromptText({",
-        ),
-        (
-            "\t\tmodelPrompt: input.modelPrompt,\n\t\tprependContext: input.prependContext,",
-            "\t\tmodelPrompt: input.modelPrompt,\n\t\tpreferModelPrompt: input.preferModelPrompt,\n"
-            "\t\tphotoUnavailable: input.photoUnavailable,\n\t\tprependContext: input.prependContext,",
-        ),
+    'builtin-openclaw-PuLlhOrf.mjs': (
+        '82f07109952cf9128e52e1dc25f24c8f36d20566aa149fbf1e3fcc7592b30db7',
+        _before('operation:`settled-tool-finalization`,disableTools:true,disableTrajectory:true,',
+                'pantheonProfile:e.pantheonProfile,'),
     ),
-    "sessions-spawn-tool-COq67gBu.mjs": (
-        "c8f3c08ae3b57dd073a2334ac28afbbafe20abc437d1a2ae1a96e0f371ec772b",
-        _import("photoCaptionStart, photoDispatchMessage, photoTargetAgent"),
-        (
-            "\t\t\tconst message = readSessionsSendMessage(params);\n\t\t\tconst mode = readSessionsSendMode(params);",
-            "\t\t\tlet photo;\n"
-            "\t\t\ttry {\n\t\t\t\tphoto = opts?.pantheonNativePhotoHandoff?.();\n"
-            "\t\t\t} catch (error) {\n\t\t\t\treturn sendFailure(\"forbidden\", formatErrorMessage(error));\n\t\t\t}\n"
-            "\t\t\tconst message = photo ? photo.message : readSessionsSendMessage(params);\n"
-            "\t\t\tconst mode = photo ? \"followup\" : readSessionsSendMode(params);\n"
-            "\t\t\tconst photoAgent = photo && photoTargetAgent(params.sessionKey);\n"
-            "\t\t\tif (photo && (!photoAgent || params.timeoutSeconds !== 0 || params.mode !== void 0 && params.mode !== \"followup\" || params.label !== void 0 || params.agentId !== void 0 || params.watch === true || opts.senderIsOwner !== true || opts.agentChannel !== \"telegram\" || opts.agentSessionKey !== \"agent:zeus:main\")) return sendFailure(\"forbidden\", \"Photo hand-offs require the Telegram owner, an exact specialist session key, and timeoutSeconds: 0 in followup mode.\");",
-        ),
-        (
-            "\t\t\tconst requesterSessionEntry = requesterSession.store[requesterSession.canonicalKey];",
-            "\t\t\tif (photo && (resolvedKey !== params.sessionKey || visibleSession.key !== params.sessionKey || targetAgentId !== photoAgent || requesterAgentId !== \"zeus\" || requesterSessionKey !== \"agent:zeus:main\")) return sendFailure(\"forbidden\", \"Could not verify the exact photo hand-off endpoints.\");\n"
-            "\t\t\tconst requesterSessionEntry = requesterSession.store[requesterSession.canonicalKey];",
-        ),
-        (
-            '\t\t\t\t\t\tsourceTool: "sessions_send",\n\t\t\t\t\t\t...requesterIsSubagent',
-            '\t\t\t\t\t\tsourceTool: "sessions_send",\n'
-            '\t\t\t\t\t\t...photo ? { sourcePromptPrefix: photoCaptionStart } : {},\n'
-            '\t\t\t\t\t\t...photo?.instructionId ? { telegramInstructionId: photo.instructionId } : {},\n'
-            '\t\t\t\t\t\t...requesterIsSubagent',
-        ),
-        (
-            "\t\t\t\t\tlet dispatchMessage = annotateInterSessionPromptText(message, inputProvenance);",
-            "\t\t\t\t\tlet dispatchMessage = photo ? photoDispatchMessage(photo, inputProvenance) : annotateInterSessionPromptText(message, inputProvenance);",
-        ),
-        (
-            "\t\t\t\t\tif (!targetAcpMeta && targetSessionEntry?.status === \"interrupted\"",
-            "\t\t\t\t\tif (photo && (requesterIsSubagent || targetAcpMeta || targetSession.canonicalKey !== params.sessionKey || targetSession.agentId !== photoAgent || isSubagentSessionFromEntry(targetSession.canonicalKey, targetSessionEntry, targetAcpMeta))) return sendFailure(\"forbidden\", \"The photo hand-off target is not an exact native specialist session.\");\n"
-            "\t\t\t\t\tif (!targetAcpMeta && targetSessionEntry?.status === \"interrupted\"",
-        ),
-        (
-            "\t\t\t\t\t\t\tassertSourceCurrent: opts?.assertSourceCurrent,\n"
-            "\t\t\t\t\t\t\tassertAccessCurrent: access.assertCurrent,",
-            "\t\t\t\t\t\t\tassertSourceCurrent: photo ? () => {\n"
-            "\t\t\t\t\t\t\t\tphoto.assertCurrent();\n"
-            "\t\t\t\t\t\t\t\topts?.assertSourceCurrent?.();\n"
-            "\t\t\t\t\t\t\t} : opts?.assertSourceCurrent,\n"
-            "\t\t\t\t\t\t\tassertAccessCurrent: access.assertCurrent,",
-        ),
-        (
-            "\t\t\t\t\t\t\t\treturn targetEndpoint();\n\t\t\t\t\t\t\t} : void 0",
-            "\t\t\t\t\t\t\t\tif (photo && (targetAcpMeta || isSubagentSessionFromEntry(targetSession.canonicalKey, targetSessionEntry, targetAcpMeta))) throw new Error(\"The photo hand-off target is no longer native.\");\n"
-            "\t\t\t\t\t\t\t\treturn targetEndpoint();\n\t\t\t\t\t\t\t} : void 0",
-        ),
-        (
-            "\t\t\t\t\t\t\tmessage: dispatchMessage,\n\t\t\t\t\t\t\tagentId: targetAgentId,",
-            "\t\t\t\t\t\t\tmessage: dispatchMessage,\n"
-            "\t\t\t\t\t\t\t...photo ? { attachments: photo.attachments } : {},\n"
-            "\t\t\t\t\t\t\tagentId: targetAgentId,",
-        ),
-        (
-            "\tconst active = await trySessionsSendActiveRunDelivery(params, options.ownChild);",
-            "\tconst active = params.sendParams.attachments ? {} : await trySessionsSendActiveRunDelivery(params, options.ownChild);",
-        ),
+    'attempt-B1zmUa_r.mjs': (
+        'c51b0fe382dadc72d2c165460614a078fb9507ab763acd58e7c2be7a773a83d2',
+        _before('async function runEmbeddedAttemptOwned(e,t,n,r){', '''
+          import {profileOptions} from './pantheon-agent-profiles.mjs';
+          import {createNativePhotoHandoff,isNativePhotoProvenance,isPhotoRequiredProvenance,
+            photoReceiptTool,unavailablePhotoNotice} from './pantheon-native-images.mjs';
+          import {p as persistedFacts,s as imageFact} from './media-facts-BVajJWo5.mjs';'''),
+        _before('const o=await measureEmbeddedAgentPreparation(`attempt.setup`,', '''
+          const handoff=i.pantheonPhotoTurn && createNativePhotoHandoff(i.pantheonPhotoTurn,a.signal);
+          if(handoff) i={...i,pantheonPhotoHandoff:handoff};'''),
+        ('const l={exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,',
+         'const l={pantheonNativePhotoHandoff:t.pantheonPhotoHandoff?.read,exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,'),
+        _before('let p=f;if(t.hostCapabilities)', '''
+          const receipt=photoReceiptTool(e.setup.sessionAgentId,t.inputProvenance,t.config);
+          if(receipt && f.some(tool=>tool.name==='exec')) f.push(receipt);'''),
+        _before('const ce=m.getCompactionReserveTokens();const le=projectAgentRunAttemptTerminal(', '''
+          const handoff=n.pantheonPhotoHandoff;
+          await handoff?.capture(se,n.skipPreparedUserTurnMessage?undefined:n.userTurnTranscriptRecorder);
+          n.pantheonImages=se.images;
+          if(!W && isNativePhotoProvenance(n.inputProvenance)) {
+            const recorded=await n.userTurnTranscriptRecorder?.resolveMessage();
+            const indexes=(recorded?persistedFacts(recorded)??[]:[]).flatMap((fact,i)=>imageFact(fact)?[i]:[]);
+            if(!indexes.length || se.failedMediaCount || se.images.length!==indexes.length ||
+               indexes.some(i=>!se.imageFactIndexes.includes(i))) throw new Error(unavailablePhotoNotice);
+          } else if(!W && isPhotoRequiredProvenance(b?.provenance) && !handoff) throw new Error(unavailablePhotoNotice);
+          const photoPrompt=handoff?.projectPrompt(X.promptForModel);'''),
+        ('images:se.images,modelPrompt:X.promptForModel,',
+         'images:se.images,modelPrompt:photoPrompt??X.promptForModel,preferModelPrompt:photoPrompt!==undefined,'
+         'photoUnavailable:handoff?.photoUnavailable,'),
+        _before('n.agent.streamFn=(e,n,r)=>{const i=r?.[PROVIDER_DEFERRED_TOOL_NAMES]',
+                'const profileAgent=e.sessionAgentId;'),
+        ('return withGuardedFetchBeforeRequest(y,()=>E(e,n,a))',
+         'return withGuardedFetchBeforeRequest(y,()=>E(e,n,profileOptions(t,profileAgent,e,a)))'),
+        # Reusing a cached request restores its old tool catalog with choice
+        # "none". Profiled finalization must send no tools to the provider.
+        ('const j=t.operation===`settled-tool-finalization`?readSettledTurnRequest(t):void 0;',
+         'const j=!t.pantheonProfile&&t.operation===`settled-tool-finalization`?readSettledTurnRequest(t):void 0;'),
+        ('if(!l())throw new MessageInjectionClosedError;p++;try{if(r?.steeringMode)',
+         'if(!l())throw new MessageInjectionClosedError;n.pantheonPhotoHandoff?.invalidate();p++;try{if(r?.steeringMode)'),
+        _before('const resolveCleanupReason=()=>{const e=projectAgentRunAttemptTerminal(p.terminal)',
+                'handoff?.invalidate();'),
     ),
-    "agent-turn-service-BFCTTTQP.mjs": (
-        "659a96a51f46afb102c5e94bc202280a0ebfd1c9910b2829c6e5bb84011277a3",
-        _import("hasCompletePhotoPersistence, isNativePhotoDispatch, isNativePhotoProvenance, unavailablePhotoNotice"),
-        (
-            "\tif (params.normalizedAttachments.length > 0) {\n\t\tparams.assertAdmissionCurrent?.();",
-            "\tconst photoRequired = isNativePhotoProvenance(params.inputProvenance);\n"
-            "\tif (photoRequired && (!isNativePhotoDispatch(content.message, params.inputProvenance) || !supportsInlineImages ||\n"
-            "\t\t!params.normalizedAttachments.length || params.normalizedAttachments.length !== params.request.attachments?.length)) {\n"
-            "\t\tparams.respond(false, void 0, errorShape(ErrorCodes.INVALID_REQUEST, unavailablePhotoNotice));\n"
-            "\t\treturn;\n\t}\n"
-            "\tif (params.normalizedAttachments.length > 0) {\n\t\tparams.assertAdmissionCurrent?.();",
-        ),
-        (
-            "\t\t\tcontent.message = content.message.trim();",
-            "\t\t\tif (photoRequired && content.imageOrder.length !== params.normalizedAttachments.length) {\n"
-            "\t\t\t\tawait discardPreparedInboundMedia(content.offloadedRefs, params.context.logGateway);\n"
-            "\t\t\t\tthrow new Error(unavailablePhotoNotice);\n"
-            "\t\t\t}\n"
-            "\t\t\tcontent.message = content.message.trim();",
-        ),
-        (
-            "\t\tif (params.resolvedSessionKey && !params.suppressVisibleSessionEffects && !suppressPromptPersistence) {",
-            "\t\tconst photoRequired = isNativePhotoProvenance(params.inputProvenance);\n"
-            "\t\tif (photoRequired && (!params.resolvedSessionKey || params.suppressVisibleSessionEffects || suppressPromptPersistence)) throw new Error(unavailablePhotoNotice);\n"
-            "\t\tif (params.resolvedSessionKey && !params.suppressVisibleSessionEffects && !suppressPromptPersistence) {",
-        ),
-        (
-            '\t\t\tcreatedMediaIds = persistedMedia.entries.filter((entry) => entry.imageKind === "inline").map((entry) => entry.id);',
-            '\t\t\tcreatedMediaIds = persistedMedia.entries.filter((entry) => entry.imageKind === "inline").map((entry) => entry.id);\n'
-            "\t\t\tif (photoRequired && !hasCompletePhotoPersistence(persistedMedia, params.request.attachments.length)) throw new Error(unavailablePhotoNotice);",
-        ),
+    'attempt-transcript-helpers-B6jBpML8.mjs': (
+        '6f94a763e2ab6a34c985193ec55d2b0987f23382daad22164de69e9cde0034e7',
+        _before('function resolveModelPromptText(e){',
+                'import {unavailablePhotoNotice} from "./pantheon-native-images.mjs";'),
+        ('if(e.modelPrompt?.trim()&&e.text===e.transcriptPrompt)',
+         'if(e.modelPrompt?.trim()&&(e.preferModelPrompt||e.text===e.transcriptPrompt))'),
+        ('let p=f??(u===void 0?void 0:i?u:resolveModelPromptText({...e,text:u}));', '''
+          if(e.photoUnavailable && f!==undefined) throw new Error(unavailablePhotoNotice);
+          let p=f??(e.preferModelPrompt?resolveModelPromptText({...e,text:u}):
+            u===void 0?undefined:i?u:resolveModelPromptText({...e,text:u}));'''),
+        _before('modelPrompt:e.modelPrompt,prependContext:e.prependContext,',
+                'preferModelPrompt:e.preferModelPrompt,photoUnavailable:e.photoUnavailable,'),
     ),
-    "main-session-recovery-checkpoint-CBR10hoj.mjs": (
-        "b50919c65eac8530d53db3fad7a4ac76a0a46a9275ee4ebffb75a74d920e27c5",
-        _import("isPhotoRequiredProvenance"),
-        (
-            "function selectMainSessionRecoveryCheckpoint(visit) {\n\tlet replaySafe = false;",
-            "function selectMainSessionRecoveryCheckpoint(visit, sourceRunId) {\n"
-            "\tlet latestPhotoRequired = false;\n"
-            "\tlet sourcePhotoRequired;\n"
-            "\tlet replaySafe = false;",
-        ),
-        (
-            "\t\t\tconst provenance = normalizeInputProvenance(asOptionalRecord(message)?.provenance);\n"
-            "\t\t\tif (!isMainSessionRestartRecoveryInputProvenance(provenance)) {",
-            "\t\t\tconst record = asOptionalRecord(message);\n"
-            "\t\t\tconst provenance = normalizeInputProvenance(record?.provenance);\n"
-            "\t\t\tif (!isMainSessionRestartRecoveryInputProvenance(provenance)) {\n"
-            "\t\t\t\tconst photoRequired = isPhotoRequiredProvenance(provenance);\n"
-            "\t\t\t\tconst inputId = record?.idempotencyKey;\n"
-            "\t\t\t\tif (sourceRunId && (inputId === sourceRunId || inputId === `${sourceRunId}:user`)) sourcePhotoRequired = photoRequired;\n"
-            "\t\t\t\tif (!inputId?.endsWith?.(\":late-media\")) latestPhotoRequired = photoRequired;",
-        ),
-        (
-            "\t\treplaySafe,\n\t\tsource\n",
-            "\t\treplaySafe,\n\t\tsource,\n\t\tphotoRequired: sourcePhotoRequired ?? latestPhotoRequired\n",
-        ),
+    'sessions-spawn-tool-DYaaV6rE.mjs': (
+        '5b6e5f95fceadb97990a0dc6f48a57852c1289d6a80ffb214dceb015f1f6213b',
+        _before('async function executeSessionsSend(e,t,',
+                'import {photoCaptionStart, photoDispatchMessage, photoTargetAgent} from "./pantheon-native-images.mjs";'),
+        ('const{message:f,description:p}=readSessionsSendContent(n);', '''
+          let photo;
+          try { photo=e.pantheonNativePhotoHandoff?.(); }
+          catch(error) { return sendFailure('forbidden',formatErrorMessage(error)); }
+          const photoAgent=photo && photoTargetAgent(n.sessionKey);
+          const photoKey=n.sessionKey;
+          if(photo) {
+            if(!photoAgent || n.timeoutSeconds!==0 || n.mode!==undefined && n.mode!=='followup' ||
+               n.label!==undefined || n.agentId!==undefined || n.watch===true || e.replyDestination ||
+               e.senderIsOwner!==true || e.agentChannel!=='telegram' || e.agentSessionKey!=='agent:zeus:main')
+              return sendFailure('forbidden','Invalid photo hand-off');
+            r='followup';
+          }
+          const {message:f,description:p}=photo??readSessionsSendContent(n);'''),
+        _before('const Y=q.store[q.canonicalKey];', '''
+          if(photo && (V!==photoKey || z.key!==photoKey || K!==photoAgent || T!=='zeus' || J!=='agent:zeus:main'))
+            return sendFailure('forbidden','Unverified photo endpoints');'''),
+        ('sourceTool:`sessions_send`,...p?{sourceSummary:p}',
+         'sourceTool:`sessions_send`,...photo?{sourcePromptPrefix:photoCaptionStart}:{},'
+         '...photo?.instructionId?{telegramInstructionId:photo.instructionId}:{},...p?{sourceSummary:p}'),
+        ('let w=annotateInterSessionPromptText(f,C);',
+         'let w=photo?photoDispatchMessage(photo,C):annotateInterSessionPromptText(f,C);'),
+        _before('if(!D&&S?.status===`interrupted`', '''
+          const nativeTarget=()=>!re && !D && b===photoKey && h.canonicalKey===photoKey &&
+            h.agentId===photoAgent && !isSubagentSessionFromEntry(h.canonicalKey,S,D);
+          if(photo && !nativeTarget()) return sendFailure('forbidden','Invalid photo recipient');'''),
+        ('assertSourceCurrent:e?.assertSourceCurrent,assertAccessCurrent:$.assertCurrent',
+         'assertSourceCurrent:photo?()=>{photo.assertCurrent();e.assertSourceCurrent?.()}:e?.assertSourceCurrent,'
+         'assertAccessCurrent:$.assertCurrent'),
+        _before('return targetEndpoint()}:void 0',
+                'if(photo && !nativeTarget())throw new Error("Photo recipient changed");'),
+        _before('if(Y?.completionOwnerSessionKey===h.canonicalKey)return await recordSessionsSendForRequester',
+                'if(photo)_.attachments=photo.attachments;'),
+        ('const c=await trySessionsSendActiveRunDelivery(e,n.ownChild);',
+         'const c=e.sendParams.attachments?{}:await trySessionsSendActiveRunDelivery(e,n.ownChild);'),
     ),
-    "session-transcript-summary-DzHZunuW.mjs": (
-        "e2e533de40dee98d497206c36761506d6a9c419e6a196971b5bff663d3b0ac15",
-        (
-            "\t\t\tcheckpoint: selectMainSessionRecoveryCheckpoint(visit)",
-            "\t\t\tcheckpoint: selectMainSessionRecoveryCheckpoint(visit, query.sourceRunId)",
-        ),
+    'allowed-updates-BRxbzDiY.mjs': (
+        'cd2bd20ea64532b46072a737a050c9f38658589628e022e6c6c7197966d4e092',
+        ('[`message_reaction`,`channel_post`,', '[`chat_member`,`message_reaction`,`channel_post`,'),
     ),
-    "main-session-restart-recovery-Bw1dcc1z.mjs": (
-        "90f60f3988792ebaf350db7fada6ec21ca213bc2a35da7d77272c97c3663e64f",
-        (
-            'async function readMainSessionRecoveryCheckpoint(scope) {\n\tconst { checkpoint } = await readSessionTranscriptSummaryAsync(scope, { kind: "recovery-checkpoint" });',
-            'async function readMainSessionRecoveryCheckpoint(scope, sourceRunId) {\n\tconst { checkpoint } = await readSessionTranscriptSummaryAsync(scope, { kind: "recovery-checkpoint", sourceRunId });',
-        ),
-        (
-            "\t\t\tlet replaySafeCheckpoint;\n\t\t\tlet source;",
-            "\t\t\tlet replaySafeCheckpoint;\n\t\t\tlet source;\n\t\t\tlet photoRequired;",
-        ),
-        (
-            "\t\t\t\tconst checkpoint = await readMainSessionRecoveryCheckpoint(transcriptScope);\n\t\t\t\tsource = checkpoint.source;",
-            "\t\t\t\tconst checkpoint = await readMainSessionRecoveryCheckpoint(transcriptScope, expectedRecoverySourceRunId ?? readInterruptedRunId(entry));\n"
-            "\t\t\t\tphotoRequired = checkpoint.photoRequired;\n"
-            "\t\t\t\tsource = checkpoint.source;",
-        ),
-        (
-            '\t\t\tif (!harnessCompletion && entry.restartRecoverySourceIngress === "internal" && expectedRecoverySourceRunId?.startsWith("announce:requester-settle:")) try {',
-            "\t\t\tif (photoRequired) {\n"
-            "\t\t\t\tconst settlement = await finishDelegatedRestartRecovery({\n"
-            "\t\t\t\t\t...target,\n"
-            "\t\t\t\t\tcfg: params.cfg,\n"
-            "\t\t\t\t\tentry,\n"
-            "\t\t\t\t\tgatewayRuntime: params.gatewayRuntime,\n"
-            "\t\t\t\t\tobservation: recoveryView.observation,\n"
-            '\t\t\t\t\treason: "the original Telegram photo binding was lost; please provide the missing details in text"\n'
-            "\t\t\t\t});\n"
-            '\t\t\t\tif (settlement === "settled" || settlement === "tombstoned") {\n'
-            "\t\t\t\t\tparams.handledSessionKeys.add(resumeDedupeKey);\n"
-            '\t\t\t\t\tdecision = { decision: "settled", reason: "photo_binding_unavailable", nextOwner: "none" };\n'
-            "\t\t\t\t\tresult.settled++;\n"
-            '\t\t\t\t} else if (settlement === "notice_failed") result.failed++;\n'
-            '\t\t\t\telse skip("state_changed");\n'
-            "\t\t\t\tcontinue;\n"
-            "\t\t\t}\n"
-            '\t\t\tif (!harnessCompletion && entry.restartRecoverySourceIngress === "internal" && expectedRecoverySourceRunId?.startsWith("announce:requester-settle:")) try {',
-        ),
+    'ingress-monitor-D1BYHVbg.mjs': (
+        'a80e98ab37fbd0a1f26fe940a2e21925067ba387749a32285eb862941517da95',
+        # A caller may supply cached facts instead of calling inspect(). The
+        # gate must precede both branches, on the serialized admission lane.
+        _before('const t=n.facts??await e.inspect(o);',
+                'if(e.pantheonAdmit && await e.pantheonAdmit(o)!==true){i.push({kind:`ignored`});continue}'),
+        ('const I=createChannelIngressAdmission({payload:n.payload,',
+         'const I=createChannelIngressAdmission({pantheonAdmit:n.pantheonAdmit,payload:n.payload,'),
+    ),
+    'transport-status-BFEwY-mj.mjs': (
+        '9ea9fa9fb9683058bf7035925c1786966244920ee03653165b56c128900a6207',
+        ('allMedia:X?[t?{path:t.path,', 'allMedia:X?[t?{sourceMessageId:String(E.message_id),path:t.path,'),
+        ('{kind:X.kind,unavailable:n}]:[]', '{sourceMessageId:String(E.message_id),kind:X.kind,unavailable:n}]:[]'),
+        _before('...t!=null?{messageIdOverride:String(t)}:{},...promptContextBoundaryOptions(',
+                'pantheonAlbumMessages:e.messages.map(({msg})=>msg),'),
+        _before('function createTelegramIngressMonitor(e){',
+                'import {admitTelegram} from "./pantheon-telegram-boundary.mjs";'),
+        ('return createChannelIngressMonitor({queue:e.queue,inspect,', '''return createChannelIngressMonitor({
+          pantheonAdmit:update=>admitTelegram(e.getConfig(),e.accountId,update),queue:e.queue,inspect,'''),
+        _before('const J=buildTelegramConversationId({chatId:r,thread:L});', '''
+        if (m.startsWith('ph:')) {
+          const click = globalThis[Symbol.for('pantheon.telegram.callback')];
+          if (!click || n.chat.type !== 'private' || n.forward_origin || n.message_thread_id ||
+              n.from?.id !== o.me.id || f.from.is_bot || String(r) !== P ||
+              !A.commands?.ownerAllowFrom?.includes(`telegram:${P}`)) return;
+          const {route} = await resolveTelegramConversationRoute({cfg:A, accountId:e, chatId:r,
+              senderId:P, isGroup:false, threadSpec:L});
+          if (route.agentId !== 'zeus' || route.accountId !== e) return;
+          const answer = await click(e, route.sessionKey, P, String(r), m, String(n.message_id));
+          if (answer) {
+            await clearRoutedCallbackButtons();
+            await H.replyToCallbackChat(answer);
+          }
+          return;
+        }'''),
+    ),
+    'images-BkC7d_Px.mjs': (
+        '8ca74253985668e6fe0f545013a38e351b65572d5380bd1bd62ce28debcea79d',
+        ('const v=m.flatMap(e=>e.kind===`offloaded`&&e.factIndex!==void 0?f.get(e.factIndex)??[]:[]);'
+         'const y=new Set(v.map(t=>refDedupeKey(t,t.workspaceDir??e.workspaceDir)));'
+         'const b=new Set(v.flatMap(e=>e.aliases.flatMap(e=>rawAliasDedupeKey(e)??[])));'
+         'const x=detectImageReferences(e.prompt).filter(t=>!b.has(rawAliasDedupeKey(t.raw)??``)&&!y.has(refDedupeKey(t,e.workspaceDir)));', ''),
+        (']:[]),...x];const loadRef=', ']:[])];const loadRef='),
+        ('for(const e of x){const t=await loadRef(e);if(t)w.push({image:t,factIndex:null})}', ''),
+    ),
+    'primitives-CG4xXJyd.mjs': (
+        'ea19cd68756b43b42abca17b35ced20ec63bb903674ab8ea40c363caa0be1a4c',
+        _before('sourcePromptPrefix:Type.Optional(Type.String()),',
+                'telegramInstructionId:Type.Optional(Type.String({pattern:"^[1-9][0-9]{0,18}$"})), '),
+    ),
+    'input-provenance-BIqYY_sR.mjs': (
+        '7251620c0073860fa2bd21c5d19e3ced238b2ec300a6515845dbc7c098ff6c23',
+        ('`sourcePromptPrefix`,`sourceSummary`', '`sourcePromptPrefix`,`telegramInstructionId`,`sourceSummary`'),
+    ),
+    'agent-scope-config-CnbR1gon.mjs': (
+        'c4326938a918b16d7088fd628f91739a91014c398bb8b0115158643c0b26c10a',
+        _before('function resolveAgentConfig(e,t){', 'import {admissionProfile} from "./pantheon-agent-profiles.mjs";'),
+        ('const n=readAgentConfigEntry(e,t);if(!n)return;', '''
+          let n=readAgentConfigEntry(e,t);if(!n)return;
+          const profile=admissionProfile(normalizeAgentId(t),e);
+          if (profile) n={...n,model:{primary:`${profile.provider}/${profile.route}`,fallbacks:[]},thinkingDefault:profile.effort};
+        '''),
+    ),
+    'model-fallback-runner-B5UxepzI.mjs': (
+        '13586aa01162f256e8eb625d2748d52e31957f7d4c1c9489a3307cc3c2e54b30',
+        _before('async function runWithModelFallbackInternal(e,t){', 'import {pinRun} from "./pantheon-agent-profiles.mjs";'),
+        _before('const r=resolveModelCandidateChain({cfg:e.cfg,agentId:e.agentId,', 'e=pinRun(e,e.cfg);'),
+        _before('const i=n?.modelPolicy;', '''
+          const checkRoute = candidates => {
+            if (e.pantheonProfile && (candidates.length !== 1 || candidates[0].provider !== e.provider ||
+                candidates[0].model !== e.model)) throw new Error('Unavailable household route');
+          };
+          checkRoute(r);'''),
+        _before('await e.prepareCandidateChain?.(a);', 'checkRoute(a);'),
+        ('a=u.candidates;const d=[...o?.attempts', 'a=u.candidates;checkRoute(a);const d=[...o?.attempts'),
+    ),
+    'tool-terminal-outcome-BpCb9r9w.mjs': (
+        '0d0dcec709eecdb17adb526a77636237cc0760aafce59346479ed50c15e639b2',
+        _before('function shouldTreatEmptyAssistantReplyAsSilent(e){',
+                'import {intentionalSilence} from "./pantheon-native-images.mjs";'),
+        _before('return resolveReplyCompletion(resolveReplyExpectation(e),t.silent?', '''
+          if (t.silent && e.attempt.toolMetas?.length && resolveReplyExpectation(e)==='required')
+            return !e.aborted && !e.timedOut && e.payloadCount===0 && intentionalSilence(e.attempt);'''),
+        _before('const m=e.terminalReplyExpectation===`result-required`;', '''
+          if (d.silent && d.nonVisibleEligibleForSilentReply && resolveReplyExpectation(e)==='required' &&
+              intentionalSilence(t)) return null;'''),
     ),
 }
 
@@ -662,22 +600,17 @@ def _read_pristine_file(path: Path) -> bytes:
 
 
 def patch_openclaw(package: Path) -> None:
-    _patch_package(package, VERSION, PATCHES, HELPERS)
-
-
-def _patch_package(package: Path, version: str, patches: dict, helpers: dict,
-                   helper_edits: dict | None = None) -> None:
-    dist = package / "dist"
+    dist = package / 'dist'
     for directory in (package, dist):
         if not S_ISDIR(directory.lstat().st_mode):
             raise ValueError(f"Native image patch requires a real directory: {directory}")
-    manifest = json.loads(_read_pristine_file(package / "package.json"))
-    if manifest.get('version') != version:
-        raise ValueError(f"Native image patch requires OpenClaw {version}; found {manifest.get('version')!r}")
+    manifest = json.loads(_read_pristine_file(package / 'package.json'))
+    if manifest.get('version') != VERSION:
+        raise ValueError(f"Native image patch requires OpenClaw {VERSION}; found {manifest.get('version')!r}")
     if manifest.get('name') != 'openclaw':
         raise ValueError('Unexpected OpenClaw package identity')
     staged = {}
-    for name, (digest, *replacements) in patches.items():
+    for name, (digest, *replacements) in PATCHES.items():
         relative = Path(name)
         if relative.is_absolute() or '..' in relative.parts:
             raise ValueError(f'Invalid patch path: {name}')
@@ -688,28 +621,19 @@ def _patch_package(package: Path, version: str, patches: dict, helpers: dict,
         data = _read_pristine_file(path)
         if sha256(data).hexdigest() != digest:
             raise ValueError(f"Native image patch rejected non-pristine OpenClaw chunk: {name}")
-        pristine = text = data.decode("utf-8")
+        pristine = text = data.decode('utf-8')
         for anchor, replacement in replacements:
-            if anchor == "import ":
-                anchor = pristine.partition("\n")[0] + "\n"
-                if not anchor.startswith("import "):
-                    raise ValueError(f"Native image import anchor drifted in {name}")
-                replacement = replacement.removesuffix("import ") + anchor
             if pristine.count(anchor) != 1 or text.count(anchor) != 1:
                 raise ValueError(f"Native image anchor is not unique in {name}: {anchor!r}")
             text = text.replace(anchor, replacement, 1)
-        staged[path] = text.encode("utf-8")
+        if replacements:
+            staged[path] = text.encode('utf-8')
     additions = {}
-    for name, source in helpers.items():
+    for name, source in HELPERS.items():
         path = dist / name
         if path.exists() or path.is_symlink():
             raise FileExistsError(path)
-        data = Path(__file__).with_name(source).read_bytes()
-        for before, after in (helper_edits or {}).get(name, ()):
-            if data.count(before.encode()) != 1:
-                raise ValueError(f'Native image helper anchor drifted in {source}')
-            data = data.replace(before.encode(), after.encode(), 1)
-        additions[path] = data
+        additions[path] = Path(__file__).with_name(source).read_bytes()
     for path, data in additions.items():
         with path.open('xb') as stream:
             stream.write(data)

@@ -8,6 +8,5 @@
   "channels": { "telegram": { "enabled": false } },
   "cron": { "enabled": false, "triggers": { "enabled": false } },
   "update": { "checkOnStart": false },
-  "discovery": { "mdns": { "mode": "off" } },
-  "agents": { "defaults": { "heartbeat": { "every": "0m" } } }
+  "discovery": { "mdns": { "mode": "off" } }
 }

@@ -38,7 +38,9 @@ class ContainerDefinitionTest(unittest.TestCase):
         runtime = dockerfile.split("FROM base AS runtime\n")[1].split("FROM base AS helpers\n")[0]
         runtime_sources = {part for line in runtime.splitlines() if line.startswith("COPY ")
                            for part in line.split()[1:-1]}
-        self.assertTrue({"deploy/native_images.py", "deploy/native-images.mjs"} <= runtime_sources)
+        from deploy.native_images import HELPERS
+        self.assertTrue({'deploy/native_images.py', 'deploy/telegram-boundary.mjs',
+                         *(f'deploy/{name}' for name in HELPERS.values())} <= runtime_sources)
         self.assertIn("install -d -o 1000 -g 1000 -m 0700 /build /build/artifacts", runtime)
         self.assertIn("USER 1000:1000\nRUN --mount=type=bind,from=artifacts,target=/incoming", runtime)
         self.assertIn("for package in node openclaw; do", runtime)
@@ -126,8 +128,10 @@ class ContainerDefinitionTest(unittest.TestCase):
         self.assertEqual(config["cron"], {"enabled": False, "triggers": {"enabled": False}})
         self.assertFalse(config["plugins"]["enabled"])
         self.assertEqual(config["hooks"], {"enabled": False, "internal": {"enabled": False}})
-        self.assertEqual(config["agents"]["defaults"]["heartbeat"]["every"], "0m")
-        self.assertFalse({"bindings", "models", "mcp", "mcpServers"} & config.keys())
+        native = json.loads((ROOT / 'deploy/openclaw.rehearsal.json').read_text())
+        for rehearsal in (native, config):
+            self.assertEqual(rehearsal['cron'], {'enabled': False, 'triggers': {'enabled': False}})
+            self.assertFalse({'agents', 'bindings', 'models', 'mcp', 'mcpServers'} & rehearsal.keys())
 
 
 class GatewayEntrypointTest(unittest.TestCase):

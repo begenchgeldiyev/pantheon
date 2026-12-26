@@ -253,6 +253,8 @@ class GatewayOnlyRuntimeTest(unittest.TestCase):
         self.version = self.pins["openclaw"]["version"]
         self.redirect_package = None
         self.enterContext(patch.object(runtime, "PINS_FILE", self.pin_file))
+        self.enterContext(patch.object(runtime, 'VERSION', self.version))
+        self.enterContext(patch.object(runtime, 'ARCHIVE_SHA256', self.pins['openclaw']['sha256']))
         self.enterContext(patch.object(runtime.os, "geteuid", return_value=1000))
         self.install = self.enterContext(patch.object(runtime.subprocess, "run", side_effect=self.pretend_npm_install))
 
@@ -301,6 +303,21 @@ class GatewayOnlyRuntimeTest(unittest.TestCase):
                 runtime.stage(self.artifacts, self.bundle, gateway_only=True)
         patch_openclaw.assert_not_called()
         self.assertFalse(self.bundle.exists())
+
+    def test_incomplete_lifecycle_cannot_be_published_for_read_only_use(self):
+        def unfinished(args, **kwargs):
+            self.pretend_npm_install(args, **kwargs)
+            marker = self.staged_package / pending
+            marker.parent.mkdir(exist_ok=True)
+            marker.touch()
+
+        self.install.side_effect = unfinished
+        for pending in ('.openclaw-lifecycle-pending', 'dist/openclaw-install-guard'):
+            with self.subTest(pending=pending), patch.object(runtime, 'patch_openclaw') as apply:
+                with self.assertRaisesRegex(ValueError, 'incomplete OpenClaw'):
+                    runtime.stage(self.artifacts, self.bundle, gateway_only=True)
+                apply.assert_not_called()
+                self.assertFalse(self.bundle.exists())
 
     def test_redirected_package_is_not_patched(self):
         self.redirect_package = self.root / "other-openclaw"

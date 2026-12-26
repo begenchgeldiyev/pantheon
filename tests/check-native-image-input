@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s [regression|safety] [--patched] [--image sha256:<local-image-id>]\n' "$0" >&2
+  printf 'Usage: %s [regression|safety] [--patched] --image sha256:<local-image-id>\n' "$0" >&2
   exit 2
 }
 
@@ -10,19 +10,18 @@ mode=regression
 case "${1:-}" in
   regression|safety) mode=$1; shift ;;
 esac
-image=sha256:9865e970fd97fc01a19fe199f26c44f2a70162d1591645483f10430e35e0deda
 if [[ ${1:-} == --patched ]]; then
   patched=(--patched)
   shift
 else
   patched=()
 fi
-if [[ ${1:-} == --image ]]; then
-  [[ ${2:-} =~ ^sha256:[0-9a-f]{64}$ ]] || usage
-  image=$2
-  shift 2
-fi
-(( $# == 0 )) || usage
+[[ $# == 2 && $1 == --image && $2 =~ ^sha256:[0-9a-f]{64}$ ]] || usage
+image=$2
+[[ ${PANTHEON_FIXTURE_ARCHIVE:-} == /* && -f $PANTHEON_FIXTURE_ARCHIVE ]] || {
+  printf 'Set PANTHEON_FIXTURE_ARCHIVE to the absolute path of the pinned npm archive.\n' >&2
+  exit 2
+}
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 docker_run=(docker --host unix:///var/run/docker.sock run --rm --pull=never --network=none
@@ -65,9 +64,10 @@ fi
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 --workdir /tmp \
   --mount "type=bind,source=$repo/tests/native-image-input.mjs,target=/native-image-input.mjs,readonly" \
   --mount "type=bind,source=$repo/tests/runtime-chunks.mjs,target=/runtime-chunks.mjs,readonly" \
+  --mount "type=bind,source=$PANTHEON_FIXTURE_ARCHIVE,target=/fixture.tgz,readonly" \
   --mount "type=bind,source=$repo/deploy/releases.json,target=/releases.json,readonly" \
   "${test_mounts[@]}" \
   --entrypoint /usr/bin/env \
   "$image" \
-  -i PATH=/opt/pantheon/runtime/node/bin:/usr/bin:/bin \
+  -i PATH=/opt/pantheon/runtime/node/bin:/usr/bin:/bin PANTHEON_FIXTURE_ARCHIVE=/fixture.tgz \
   /opt/pantheon/runtime/node/bin/node /native-image-input.mjs "$mode" "${patched[@]}"

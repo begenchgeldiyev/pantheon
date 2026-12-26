@@ -35,6 +35,28 @@ class RuntimeTest(unittest.TestCase):
             self.verify(artifact, "0" * 64)
         self.verify(artifact, hashlib.sha256(b"tampered").hexdigest())
 
+    def test_gateway_requires_the_reviewed_openclaw_archive_before_install(self):
+        import runtime
+        pins = json.loads(runtime.PINS_FILE.read_text())
+        target = pins['openclaw']
+        self.assertEqual(target['version'], '2026.12.20')
+        self.assertEqual(target['file'], 'openclaw-2026.12.20.tgz')
+        self.assertEqual(target['sha256'], '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a')
+        self.assertEqual(target['url'], 'https://registry.npmjs.org/openclaw/-/' + target['file'])
+        # A self-consistent manifest for a different archive must not authorize
+        # its install scripts, even when all of the manifest checksums match.
+        for item in (target, pins['node']):
+            data = item['file'].encode()
+            (self.root / item['file']).write_bytes(data)
+            item['sha256'] = hashlib.sha256(data).hexdigest()
+        manifest = self.root / 'releases.json'
+        manifest.write_text(json.dumps(pins))
+        with patch.object(runtime, 'PINS_FILE', manifest), patch.object(runtime, 'extract_archive') as extract:
+            with self.assertRaisesRegex(ValueError, 'unreviewed OpenClaw'):
+                self.stage(self.root, self.root / 'bundle', gateway_only=True)
+            extract.assert_not_called()
+        self.assertFalse((self.root / 'bundle').exists())
+
     def test_archive_cannot_escape_through_member_name(self):
         archive = self.root / "bad.tar"
         with tarfile.open(archive, "w") as tar:

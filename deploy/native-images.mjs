@@ -3,10 +3,10 @@ import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { photoContext } from './pantheon-photo-context.mjs';
-import { f as probeImage, l as stillPng, s as animatedWebp, p as resizeToJpeg } from './image-ops-CPoFRSYd.mjs';
-import { s as buildInterSessionPromptContext } from './input-provenance-D1LHo5Qj.mjs';
-import { g as readReplyInputChannel } from './host-private-capabilities-eTr803c9.mjs';
-import { D as setReplyPayloadMetadata, c as getReplyPayloadMetadata, o as copyReplyPayloadMetadata } from './reply-payload-BLX_BF2U.mjs';
+import { f as probeImage, u as stillPng, c as animatedWebp, p as resizeToJpeg } from './image-ops-CFikATxW.mjs';
+import { l as buildInterSessionPromptContext } from './input-provenance-BIqYY_sR.mjs';
+import { v as readReplyInputChannel } from './host-private-capabilities-Dw0-B9iW.mjs';
+import { j as setReplyPayloadMetadata, c as getReplyPayloadMetadata, o as copyReplyPayloadMetadata } from './reply-payload-ZGNrJSsP.mjs';
 
 export const allowMissingOwnerReply = Symbol('pantheon.allowMissingOwnerReply');
 const syntheticOwnerFailure = Symbol('pantheon.syntheticOwnerFailure');

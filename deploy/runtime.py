@@ -13,9 +13,9 @@ import tarfile
 import tempfile
 
 if __package__:
-    from .native_images import patch_openclaw
+    from .native_images import ARCHIVE_SHA256, VERSION, patch_openclaw
 else:
-    from native_images import patch_openclaw
+    from native_images import ARCHIVE_SHA256, VERSION, patch_openclaw
 
 
 PINS_FILE = Path(__file__).with_name("releases.json")
@@ -54,6 +54,9 @@ def stage(artifacts: Path, destination: Path, *, gateway_only: bool = False) -> 
         raise ValueError("stage as an unprivileged user; npm runs upstream install scripts")
 
     pins = json.loads(PINS_FILE.read_text())
+    target = pins['openclaw']
+    if (target['version'], target['sha256']) != (VERSION, ARCHIVE_SHA256):
+        raise ValueError('unreviewed OpenClaw release: archive does not match the staging patch')
     if gateway_only:
         pins = {name: pins[name] for name in ("node", "openclaw")}
     with tempfile.TemporaryDirectory(prefix=".pantheon-build-", dir=destination.parent) as temp:
@@ -93,6 +96,11 @@ def stage(artifacts: Path, destination: Path, *, gateway_only: bool = False) -> 
             raise ValueError("OpenClaw package must resolve to its staged path")
         if json.loads((package / "package.json").read_text())["version"] != pins["openclaw"]["version"]:
             raise ValueError("installed OpenClaw version does not match the pin")
+        # The launcher would try to finish postinstall on first use, after the
+        # staged tree has become read-only and the patch has added dist files.
+        for marker in ('.openclaw-lifecycle-pending', 'dist/openclaw-install-guard'):
+            if os.path.lexists(package / marker):
+                raise ValueError(f"incomplete OpenClaw package lifecycle: {marker}")
         patch_openclaw(package)
         if gateway_only:
             (bundle / "releases.json").write_text(json.dumps(pins, indent=2) + "\n")

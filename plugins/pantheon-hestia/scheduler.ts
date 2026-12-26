@@ -1,4 +1,4 @@
-import type {JobRef,Scope} from './contracts';
+import type {JobRef,Scope} from './contracts.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 
 export type SchedulerIO = DeliveryIO & {

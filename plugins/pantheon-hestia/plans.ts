@@ -33,7 +33,7 @@ export class Plans {
     this.latest.set(key,Math.max(id,this.latest.get(key)??0));
   }
 
-  context(origin:Origin){
+  context(origin:Origin):Data{
     const saved=this.pending.get(origin.topic);
     if(saved && saved.first.origin.epoch===origin.epoch && saved.proposal.expires>Date.now() &&
        Number(origin.message)>saved.after && this.latest.get(origin.topic)===Number(origin.message))

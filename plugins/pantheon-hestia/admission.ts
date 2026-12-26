@@ -1,4 +1,4 @@
-import type {Access, Origin, Scope, TrustedUpdate} from './contracts';
+import type {Access, Origin, Scope, TrustedUpdate} from './contracts.ts';
 
 type Row = Record<string,unknown>;
 const row = (value:unknown):value is Row => !!value && typeof value === 'object' && !Array.isArray(value);

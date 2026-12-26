@@ -1,4 +1,4 @@
-import type {Origin, Scope} from './contracts';
+import type {Origin, Scope} from './contracts.ts';
 
 const kinds = ['preference','date','place','film','plan','expense','joke','summary'] as const;
 type Shared = {ref:string; revision:number; subject:string; kind:typeof kinds[number]; value:string};

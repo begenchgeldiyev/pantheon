@@ -1,4 +1,4 @@
-import type {Origin} from './contracts';
+import type {Origin} from './contracts.ts';
 
 // Constructed from admitted messages and a versioned proposal by the trusted
 // adapter. The proposal revision changes on every edit, including itinerary edits.

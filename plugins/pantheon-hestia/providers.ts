@@ -5,7 +5,7 @@ import type {Settings} from './bridge.ts';
 import type {DeliveryIO,Part} from './outbound.ts';
 
 type Secrets={telegram:string;service:string;token:string;voice:string};
-const unavailable=():never=>{throw Error('Shared provider unavailable')};
+function unavailable():never{throw Error('Shared provider unavailable')}
 export function privateText(file:string){
   if(realpathSync(file)!==file)return unavailable();
   const fd=openSync(file,constants.O_NOFOLLOW|constants.O_NONBLOCK|constants.O_RDONLY);
@@ -39,7 +39,7 @@ export class Providers {
   private request:(url:string,options:RequestInit)=>Promise<Response>;
   constructor(settings:Settings,secrets:Secrets,request=fetch){
     if(!/^https:\/\/[a-z0-9.-]+$/.test(secrets.service)||!secrets.token||!secrets.voice||
-       !secrets.telegram.startsWith(settings.bot+':')||!settings.topics.general||!Object.keys(settings.terms).length)return unavailable();
+       !secrets.telegram.startsWith(settings.bot+':')||!settings.topics.general||!Object.keys(settings.terms).length)unavailable();
     this.settings=settings;this.secrets=secrets;this.request=request;
   }
   static load(){

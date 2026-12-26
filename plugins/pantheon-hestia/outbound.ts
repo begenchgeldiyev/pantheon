@@ -1,6 +1,5 @@
 import {active} from './admission.ts';
-import {command} from './contracts.ts';
-import type {Access, JobRef, Origin, Result, Scope, TrustedTurn} from './contracts';
+import {command,type Access,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
 
 export type Part = {kind:'text';text:string} | {kind:'voice';ref:string} | {kind:'reaction';emoji:string};
 type Source = Origin | JobRef;

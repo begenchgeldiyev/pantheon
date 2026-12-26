@@ -1,5 +1,5 @@
-import type {Origin} from './contracts';
-import type {Part} from './outbound';
+import type {Origin} from './contracts.ts';
+import type {Part} from './outbound.ts';
 
 export type TrustedMedia={origin:Origin;album?:string;created:number;ref:string;mime:string};
 type Frame={data:string;at?:number;page?:number};
@@ -64,5 +64,5 @@ export async function voiceReply(voice:boolean,answer:string,details:string,
       }
     } catch { /* No submission yet. Text is still safe. */ }
   }
-  return [{kind:'text',text:[answer,details].filter(Boolean).join('\n')}];
+  return [{kind:'text',text:answer===details?answer:[answer,details].filter(Boolean).join('\n')}];
 }

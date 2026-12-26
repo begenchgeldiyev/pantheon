@@ -71,4 +71,5 @@ test('voice plus address and synthesis failure before submission',async()=>{
   expect(await voiceReply(false,'Ответ',address,speech)).toEqual([{kind:'text',text:`Ответ\n${address}`}]);
   expect(await voiceReply(true,'Ответ',address,speech)).toEqual([{kind:'voice',ref:'voice_1'},{kind:'text',text:address}]);
   expect(await voiceReply(true,'Ответ',address,async()=>{throw Error();})).toEqual([{kind:'text',text:`Ответ\n${address}`}]);
+  expect(await voiceReply(true,address,address,async()=>{throw Error();})).toEqual([{kind:'text',text:address}]);
 });

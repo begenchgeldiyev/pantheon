@@ -21,6 +21,24 @@ print(json.dumps([command(a),command(b),result(c),result(d)]))`], {
   expect([command(a),command(b),result(c),result(d)]).toEqual(Object.values(examples));
 });
 
+test('both validators reject trailing line breaks in Telegram IDs and item tokens', () => {
+  const {turn} = examples;
+  const invalid = ['\n','\r','\r\n','\u2028','\u2029'].flatMap(end => [
+    {...turn,source:{...turn.source,message:`1${end}`}}, {...turn,item:`event-1${end}`},
+  ]);
+  for (const record of invalid) expect(() => command(record)).toThrow();
+  const run = spawnSync('python3', ['-c', `
+import json, sys
+from hestia_state import command
+for record in json.load(sys.stdin):
+    try: command(record)
+    except ValueError: continue
+    raise SystemExit('noncanonical value accepted')`], {
+    cwd: `${import.meta.dir}/../../bin/pantheon_ops`, input: JSON.stringify(invalid), encoding: 'utf8',
+  });
+  expect(run.status,run.stderr).toBe(0);
+});
+
 test('rejects ambiguous sources, malformed IDs and unknown envelope fields', () => {
   const {turn, scheduled} = examples;
   for (const change of [{actor:123},{forum:'100'},{topic:'1'},{topic:'03'},{actor:'９'}, {message:'1\n'},

@@ -1,5 +1,6 @@
 // Loaded only in the staged gateway. Native policy checks still apply.
 import {a as snapshot} from './runtime-snapshot-CHOx-IX-.mjs';
+import {p as resolveWorkspace} from './agent-scope-config-CnbR1gon.mjs';
 import {realpathSync,statSync} from 'node:fs';
 import {isAbsolute,resolve,sep} from 'node:path';
 
@@ -14,12 +15,12 @@ export function crossesSharedSession(request, agent, row) {
     (!row.agentId || sharedId(row.agentId)));
 }
 
-function ownFile(entry, args) {
-  if (!isAbsolute(entry?.workspace ?? '') || typeof args?.path !== 'string' || 'file_path' in args) return false;
+function ownFile(workspace, args) {
+  if (!isAbsolute(workspace) || typeof args?.path !== 'string' || 'file_path' in args) return false;
   try {
-    const root = realpathSync(entry.workspace);
+    const root = realpathSync(workspace);
     const file = resolve(root,args.path);
-    if (root !== entry.workspace || !file.startsWith(root+sep) || realpathSync(file) !== file) return false;
+    if (root !== workspace || !file.startsWith(root+sep) || realpathSync(file) !== file) return false;
     const stat = statSync(file);
     return stat.isFile() && stat.nlink === 1;
   } catch { return false; }
@@ -56,7 +57,7 @@ function privateTool(cfg,agent,name,args) {
       const inner = args.id.replace(/^openclaw:core:/,'');
       return inner !== 'dispatch_action' && privateTool(cfg,agent,inner,args.args);
     }
-    case 'read': return ownFile(cfg.agents.entries[agent], args);
+    case 'read': return ownFile(resolveWorkspace(cfg,agent), args);
     case 'exec': return reminder(agent,args);
     case 'sessions_send': return /^agent:(zeus|main|seneca):main$/.test(args?.sessionKey) &&
       Object.keys(args).every(k => ['sessionKey','message','timeoutSeconds'].includes(k));

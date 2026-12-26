@@ -1,7 +1,7 @@
 // Only run in a disconnected namespace with a disposable package and HOME.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync, symlinkSync, linkSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, linkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
@@ -217,6 +217,19 @@ test('preserve private workspaces and Telegram routes, refuse path aliases and a
     assert.throws(()=>check(ctx,null,'read',null,{path}),/shared agent boundary/i);
   for (const target of ['123','-99']) check(ctx,null,'message',null,{action:'send',channel:'telegram',target,message:'ok'});
   const old={...ctx,sessionKey:'agent:zeus:telegram:group:-99'};
+  const {p:resolveWorkspace}=await load('agent-scope-config-CnbR1gon');
+  const inherited={...config,agents:{ownership:'explicit',defaults:{workspace},entries:{...config.agents.entries,zeus:{}}}};
+  const own=resolveWorkspace(inherited,'zeus');
+  assert.equal(own,join(workspace,'zeus'));
+  mkdirSync(own);
+  writeFileSync(join(own,'MEMORY.md'),'own');
+  for(const turn of [ctx,old]) {
+    const request={...turn,config:inherited};
+    check(request,null,'read',null,{path:'MEMORY.md'});
+    check(request,null,'read',null,{path:join(own,'MEMORY.md')});
+    for (const path of ['../MEMORY.md',join(other,'MEMORY.md')])
+      assert.throws(()=>check(request,null,'read',null,{path}),/shared agent boundary/i);
+  }
   check(old,null,'web_fetch',null,{url:'https://example.org/'});
   check(old,null,'message',null,{action:'poll',channel:'telegram',target:'-99',pollQuestion:'Когда?',pollOption:['утром','вечером']});
   check(old,null,'message',null,{action:'send',channel:'telegram',target:'-99',location:{latitude:56,longitude:85}});

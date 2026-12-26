@@ -55,13 +55,13 @@ def topic(db, scope, topic_id, sequence, *, name=None, opened=None):
             # Retire an existing destination without learning a new name or
             # opening a topic. Reopening requires fresh, active evidence.
             if opened is False:
-                db.execute('UPDATE topics SET opened=0,sequence=? WHERE '+KEY+' AND topic=? AND sequence<?',
+                state.change(db,'topics','UPDATE topics SET opened=0,sequence=? WHERE '+KEY+' AND topic=? AND sequence<?',
                            (sequence,*key,topic_id,sequence))
             return
         previous = lookup(db,scope,topic_id)
         if previous is None and (name is None or opened is None):
             return
-        db.execute('''INSERT INTO topics VALUES(?,?,?,?,?,?) ON CONFLICT(account,forum,topic)
+        state.change(db,'topics','''INSERT INTO topics VALUES(?,?,?,?,?,?) ON CONFLICT(account,forum,topic)
             DO UPDATE SET name=excluded.name,opened=excluded.opened,sequence=excluded.sequence
             WHERE excluded.sequence>topics.sequence''',
             (*key,topic_id,name if name is not None else previous['name'],
@@ -97,8 +97,12 @@ def _invalidate(db, key, ref, forget):
     rows = db.execute('''WITH RECURSIVE affected(id) AS (
         SELECT ? UNION SELECT child FROM derived JOIN affected ON parent=id)
         SELECT ref,message FROM facts JOIN affected ON ref=id WHERE '''+KEY, (ref,*key)).fetchall()
-    db.executemany('INSERT OR IGNORE INTO forgotten VALUES(?,?,?)', [(*key,m) for _,m in rows])
-    db.executemany('DELETE FROM facts WHERE ref=?', [(r,) for r,_ in rows if forget or r != ref])
+    for r,message in rows:
+        state.change(db,'forgotten','INSERT OR IGNORE INTO forgotten VALUES(?,?,?)',(*key,message))
+        if forget or r != ref:
+            # Retire dependency evidence before SQLite can cascade the delete.
+            state.change(db,'derived','DELETE FROM derived WHERE parent=? OR child=?',(r,r))
+            state.change(db,'facts','DELETE FROM facts WHERE ref=?',(r,))
 
 
 def _apply(db, key, cmd):
@@ -113,9 +117,10 @@ def _apply(db, key, cmd):
         if any(not _matches(db,key,p['ref'],p['revision']) for p in parents):
             return CONFLICT
         ref = uuid4().hex
-        db.execute('INSERT INTO facts VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+        state.change(db,'facts','INSERT INTO facts VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                    (ref,*key,*origin,1,args['subject'],args['kind'],args['value']))
-        db.executemany('INSERT INTO derived VALUES(?,?)', [(p['ref'],ref) for p in parents])
+        for parent in parents:
+            state.change(db,'derived','INSERT INTO derived VALUES(?,?)',(parent['ref'],ref))
     else:
         ref = args['ref']
         if not _matches(db,key,ref,rev):
@@ -123,7 +128,7 @@ def _apply(db, key, cmd):
         forget = cmd['op'] == 'memory.forget'
         _invalidate(db,key,ref,forget)
         if not forget:
-            db.execute('UPDATE facts SET topic=?,actor=?,message=?,recorded=?,value=?,revision=revision+1 WHERE ref=?',
+            state.change(db,'facts','UPDATE facts SET topic=?,actor=?,message=?,recorded=?,value=?,revision=revision+1 WHERE ref=?',
                        (*origin,args['value'],ref))
     return {'status':'ok','data':{'ref':ref,'revision':rev+1}}
 

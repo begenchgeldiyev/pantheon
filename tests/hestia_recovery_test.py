@@ -51,9 +51,18 @@ class Recovery(unittest.TestCase):
                              once=False,deadline=20000)
             self.assertEqual(watches.manage(db,watch,100)['status'],'ok')
             self.assertEqual(jobs.manual(db,self.cmd('reminder.create',at=200,text='чай'),100)['status'],'ok')
-            source = jobs.due(db,self.scope,201)[0]['source']
+            job, = jobs.due(db,self.scope,201)
+            source = job['source']
+            self.batch = dict(self.cmd('output',topic='general',part=dict(kind='text',text=job['text'])),
+                              source=source,item='part:0')
+            state.claim(db,self.batch)
             with state.write(db):
+                state.submit_in_transaction(db,self.batch)
                 self.assertTrue(jobs.submit(db,source,201))
+            calendar.init(db)
+            hermes.prepare(private,hermes.GoogleCalendar('fixture',self.fail))
+            self.empty = self.root/'before-booking'
+            shutil.copytree(self.snapshot,self.empty)
             provider = hermes.GoogleCalendar('fixture',self.google)
             create = self.cmd('calendar.create',title='кино',kind='cinema',start=300,end=400,zone='Asia/Tomsk')
             result = calendar.calendar(db,create,lambda r:hermes.execute(private,r,provider,authority=db))
@@ -120,6 +129,111 @@ class Recovery(unittest.TestCase):
             db.execute('DELETE FROM reminder_plans')
         with self.assertRaises(ValueError):
             inventory(self.snapshot)
+
+    def test_manual_reminder_missing_after_create_or_change_blocks_sealing(self):
+        now = int(datetime.now(UTC).timestamp())
+        with closing(state.open_store(self.shared)) as db:
+            epoch = access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)['epoch']
+            def manual(op,message,revision=0,**args):
+                cmd = dict(self.cmd('reminder.'+op,**args),revision=revision,
+                           source=dict(self.origin,message=str(message),epoch=epoch))
+                result = jobs.manual(db,cmd,now)
+                self.assertEqual(result['status'],'ok')
+                inventory(self.snapshot)
+                return result['data']['ref']
+            ref = manual('create',101,at=now+3600,text='ключи')
+            self.assertEqual(manual('create',102,at=now+3600,text='ключи'),ref)
+            for version in (1,2):
+                if version==2:
+                    manual('change',103,1,ref=ref,at=now+7200,text='зонт')
+                for sql in ('DELETE FROM reminders','UPDATE reminders SET at=at+1',
+                            'UPDATE reminders SET submitted=1'):
+                    with self.subTest(version=version,sql=sql), tempfile.TemporaryDirectory() as temp:
+                        copy = Path(temp)/'capture'
+                        shutil.copytree(self.snapshot,copy)
+                        with closing(state.open_store(copy/'pantheon/hestia')) as damaged:
+                            self.assertEqual(damaged.execute(sql+' WHERE ref=?',(ref,)).rowcount,1)
+                        with self.assertRaises(ValueError):
+                            inventory(copy)
+            manual('cancel',104,2,ref=ref)
+            manual('create',105,at=now+100,text='истечёт')
+            self.assertEqual(jobs.due(db,self.scope,now+86500),[])
+            inventory(self.snapshot)
+
+    def test_submitted_manual_job_cannot_return_to_the_queue(self):
+        for sql,params in [('UPDATE reminders SET batch=NULL,submitted=0',()),
+                           ('UPDATE reminders SET submitted=0',()),
+                           ('DELETE FROM receipts WHERE identity=?',(state._keys(self.batch)[0],)),
+                           ('DELETE FROM receipts WHERE identity=?',(state._keys(self.output)[0],))]:
+            with self.subTest(sql=sql), tempfile.TemporaryDirectory() as temp:
+                copy = Path(temp)/'capture'
+                shutil.copytree(self.snapshot,copy)
+                with closing(state.open_store(copy/'pantheon/hestia')) as db:
+                    self.assertEqual(db.execute(sql,params).rowcount,1)
+                with self.assertRaises(ValueError):
+                    inventory(copy)
+
+    def test_loss_of_other_acknowledged_records_blocks_sealing(self):
+        for table in ('facts','purchases','watches'):
+            with self.subTest(table=table), tempfile.TemporaryDirectory() as temp:
+                copy = Path(temp)/'capture'
+                shutil.copytree(self.snapshot,copy)
+                with closing(state.open_store(copy/'pantheon/hestia')) as db:
+                    self.assertEqual(db.execute('DELETE FROM '+table).rowcount,1)
+                with self.assertRaises(ValueError):
+                    inventory(copy)
+
+    def test_snapshot_preserves_permissions_destinations_and_private_mapping(self):
+        with closing(state.open_store(self.shared)) as db:
+            access.begin_check(db,self.scope)
+            epoch = access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)['epoch']
+            parent, = db.execute('SELECT ref FROM facts').fetchone()
+            summary = self.cmd('memory.add',kind='summary',subject='both',value='Сибирь',
+                               parents=[dict(ref=parent,revision=1)])
+            summary.update(source=dict(self.origin,message='112',epoch=epoch))
+            self.assertEqual(memory.remember(db,summary)['status'],'ok')
+            idea = dict(topic='general',subject='cinema',occasion='premiere',reason='release',text='кино',expires=500)
+            self.assertTrue(watches.suggest(db,self.scope,idea,400))
+            access.controls(db,self.scope,owner_paused=True,calendar_enabled=False)
+        inventory(self.snapshot)
+        for directory,sql in [(self.shared,'UPDATE forum_access SET paused=0,calendar=1'),
+                              (self.shared,'DELETE FROM derived'),
+                              (self.shared,'DELETE FROM initiatives'),
+                              (self.shared,'DELETE FROM roster_checks'),
+                              (self.shared,'UPDATE reminder_plans SET offsets=\'[]\''),
+                              (self.shared,"UPDATE reminder_batches SET topic='777'"),
+                              (self.shared,'DELETE FROM reminder_batches'),
+                              (self.shared,'UPDATE topics SET opened=0'),
+                              (self.private,"UPDATE fixed_calendar SET path='other'"),
+                              (self.private,"UPDATE owned_events SET provider_id='other'")]:
+            with self.subTest(sql=sql), tempfile.TemporaryDirectory() as temp:
+                copy = Path(temp)/'capture'
+                shutil.copytree(self.snapshot,copy)
+                with closing(state.open_store(copy/directory.relative_to(self.snapshot))) as db:
+                    self.assertEqual(db.execute(sql).rowcount,1)
+                with self.assertRaises(ValueError):
+                    inventory(copy)
+        with closing(state.open_store(self.shared)) as db:
+            epoch = access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)['epoch']
+            forget = dict(self.cmd('memory.forget',ref=parent),revision=1,
+                          source=dict(self.origin,message='113',epoch=epoch))
+            self.assertEqual(memory.remember(db,forget)['status'],'ok')
+            self.assertEqual(memory.facts(db,self.scope),[])
+            inventory(self.snapshot)
+
+    def test_explicit_forgetting_deletion_and_watch_stop_are_recoverable(self):
+        with closing(state.open_store(self.shared)) as db:
+            epoch = access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)['epoch']
+            for table,op,apply in [('facts','memory.forget',memory.remember),
+                                   ('purchases','budget.delete',budget.record_purchase),
+                                   ('watches','watch.stop',lambda db,cmd:watches.manage(db,cmd,300))]:
+                ref, = db.execute('SELECT ref FROM '+table).fetchone()
+                cmd = dict(self.cmd(op,ref=ref),revision=1,source=dict(self.origin,message='111',epoch=epoch))
+                self.assertEqual(apply(db,cmd)['status'],'ok')
+                inventory(self.snapshot)
+            self.assertEqual(db.execute('DELETE FROM forgotten').rowcount,1)
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
 
     def move(self,db,start):
         epoch = access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)['epoch']
@@ -195,9 +309,12 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(jobs.manual(db,cmd,now)['status'],'ok')
                 inventory(self.snapshot)
             inventory(self.snapshot)
-            self.assertEqual(db.execute('DELETE FROM reminders WHERE plan=?',(self.ref,)).rowcount,1)
+            damaged = self.root/'missed'
+            shutil.copytree(self.snapshot,damaged)
+            with closing(state.open_store(damaged/'pantheon/hestia')) as other:
+                self.assertEqual(other.execute('DELETE FROM reminders WHERE plan=?',(self.ref,)).rowcount,1)
             with self.assertRaises(ValueError):
-                inventory(self.snapshot)
+                inventory(damaged)
             rules(2,[3600,1200,1200])
             self.assertEqual(db.execute('SELECT at FROM reminders WHERE plan=?',(self.ref,)).fetchall(),[(now+1800,)])
             rules(3,[])
@@ -284,6 +401,8 @@ class Recovery(unittest.TestCase):
         for directory, sql in [(self.shared,'UPDATE shared_events SET fence=NULL'),
                                (self.shared,"UPDATE calendar_requests SET pending=json_set(pending,'$.args.end',800)"),
                                (self.private,'DELETE FROM writes'),
+                               (self.private,"UPDATE writes SET marker='other'"),
+                               (self.shared,"UPDATE calendar_requests SET capability='other'"),
                                (self.private,"DELETE FROM receipts WHERE phase='submitted'"),
                                (self.private,"UPDATE receipts SET calendar_ref='unrelated' WHERE phase='submitted'"),
                                (self.private,"UPDATE writes SET provider_id='unrelated'")]:
@@ -296,17 +415,11 @@ class Recovery(unittest.TestCase):
                     inventory(copy)
 
     def test_before_first_booking_is_recoverable_without_a_provider_call(self):
-        with closing(state.open_store(self.shared)) as db, closing(state.open_store(self.private)) as private:
-            db.execute('DELETE FROM shared_events')
-            db.execute('DELETE FROM reminder_plans')
-            db.execute('DELETE FROM receipts WHERE outcome LIKE ?',('%'+self.ref+'%',))
-            private.execute('DROP TABLE owned_events')
-            private.execute('DROP TABLE writes')
-            private.execute('DELETE FROM receipts')
+        with closing(state.open_store(self.empty/'pantheon/hermes-calendar')) as private:
             hermes.prepare(private,hermes.GoogleCalendar('fixture',self.fail))
             with self.assertRaises(ValueError):
                 hermes.prepare(private,hermes.GoogleCalendar('other',self.fail))
-        self.assertEqual(inventory(self.snapshot)['tables']['pantheon/hermes-calendar/hestia.sqlite']['owned_events'],0)
+        self.assertEqual(inventory(self.empty)['tables']['pantheon/hermes-calendar/hestia.sqlite']['owned_events'],0)
 
     @unittest.skipUnless(shutil.which('restic'), 'restic required')
     def test_encrypted_restore_keeps_both_private_stores(self):

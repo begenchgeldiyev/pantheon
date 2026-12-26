@@ -84,13 +84,13 @@ def _reserve(db, cmd, op):
                     return result('denied')
                 if old['revision']!=cmd['revision'] or old['cancelled'] or old['fenced']:
                     return result('conflict')
-                db.execute('UPDATE shared_events SET fence=? WHERE account=? AND forum=? AND ref=?',
+                state.change(db,'shared_events','UPDATE shared_events SET fence=? WHERE account=? AND forum=? AND ref=?',
                            (key,*access._scope(src),ref))
             token = secrets.token_hex(32)
             # The event fence and submission must survive a crash together.
-            db.execute('''INSERT INTO receipts(identity,fingerprint,worker,phase,calendar_ref)
+            state.change(db,'receipts','''INSERT INTO receipts(identity,fingerprint,worker,phase,calendar_ref)
                           VALUES(?,?,?,'submitted',?)''',(key,fingerprint,db.worker,ref))
-            db.execute('INSERT INTO calendar_requests VALUES(?,?,?,?)',(key,ref,token,json.dumps(cmd)))
+            state.change(db,'calendar_requests','INSERT INTO calendar_requests VALUES(?,?,?,?)',(key,ref,token,json.dumps(cmd)))
         return dict(command=cmd,ref=ref,capability=token,reconcile=bool(previous),epoch=src['epoch'])
 
 
@@ -123,13 +123,13 @@ def _publish(db,cmd,op,ref,outcome,epoch):
                     detail.update({k:v for k,v in cmd['args'].items() if k!='ref'})
                 else:
                     detail['cancelled']=True
-            db.execute('INSERT INTO shared_events VALUES(?,?,?,?,?,NULL) ON CONFLICT(account,forum,ref) '
+            state.change(db,'shared_events','INSERT INTO shared_events VALUES(?,?,?,?,?,NULL) ON CONFLICT(account,forum,ref) '
                        'DO UPDATE SET revision=excluded.revision,detail=excluded.detail,fence=NULL',
                        (*scope,ref,rev,json.dumps(detail)))
             sync_event(db,previous,dict(detail,account=scope[0],forum=scope[1],ref=ref,revision=rev))
         elif outcome['status']!='conflict':
-            db.execute('UPDATE shared_events SET fence=NULL WHERE fence=?',(key,))
-        db.execute('DELETE FROM calendar_requests WHERE identity=?',(key,))
+            state.change(db,'shared_events','UPDATE shared_events SET fence=NULL WHERE fence=?',(key,))
+        state.change(db,'calendar_requests','DELETE FROM calendar_requests WHERE identity=?',(key,))
         state.settle_in_transaction(db,cmd,outcome)
         return outcome
 

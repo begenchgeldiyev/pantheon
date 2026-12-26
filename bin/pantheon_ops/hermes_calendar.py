@@ -147,7 +147,7 @@ def prepare(db, provider):
     with state.write(db):
         if isinstance(provider,GoogleCalendar):
             db.execute('CREATE TABLE IF NOT EXISTS fixed_calendar(id INTEGER PRIMARY KEY CHECK(id=1),path TEXT NOT NULL)')
-            db.execute('INSERT OR IGNORE INTO fixed_calendar VALUES(1,?)',(provider.path,))
+            state.change(db,'fixed_calendar','INSERT OR IGNORE INTO fixed_calendar VALUES(1,?)',(provider.path,))
             if db.execute('SELECT path FROM fixed_calendar').fetchone()[0]!=provider.path:
                 raise ValueError('calendar binding changed')
         db.execute('''CREATE TABLE IF NOT EXISTS owned_events(
@@ -184,9 +184,9 @@ def _begin(db, request, op):
         else:
             provider_id,etag=row[1:3]
         marker=uuid4().hex
-        db.execute('''INSERT INTO receipts(identity,fingerprint,worker,phase,calendar_ref)
+        state.change(db,'receipts','''INSERT INTO receipts(identity,fingerprint,worker,phase,calendar_ref)
                       VALUES(?,?,?,'submitted',?)''',(key,fingerprint,db.worker,ref))
-        db.execute('INSERT INTO writes VALUES(?,?,?,?,?,?)',(key,provider_id,etag,marker,start,end))
+        state.change(db,'writes','INSERT INTO writes VALUES(?,?,?,?,?,?)',(key,provider_id,etag,marker,start,end))
         return provider_id,etag,marker,False
 
 
@@ -200,11 +200,11 @@ def _finish(db,request,status,observed=None):
         outcome=result(status)
         if observed:
             revision=cmd['revision']+1
-            db.execute('''INSERT INTO owned_events VALUES(?,?,?,?,?,?,?) ON CONFLICT(account,forum,ref)
+            state.change(db,'owned_events','''INSERT INTO owned_events VALUES(?,?,?,?,?,?,?) ON CONFLICT(account,forum,ref)
                 DO UPDATE SET revision=excluded.revision,etag=excluded.etag,cancelled=excluded.cancelled''',
                 (src['account'],src['forum'],ref,revision,observed['id'],observed.get('etag') or '',cmd['op']=='calendar.cancel'))
             outcome=result('ok',ref=ref,revision=revision)
-        db.execute('DELETE FROM writes WHERE identity=?',(state._keys(cmd)[0],))
+        state.change(db,'writes','DELETE FROM writes WHERE identity=?',(state._keys(cmd)[0],))
         state.settle_in_transaction(db,cmd,outcome)
         return outcome
 

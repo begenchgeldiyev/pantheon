@@ -71,13 +71,13 @@ def _insert(db,key,topic,at,expires,body,plan=None,revision=1):
                    (*key,topic,at,body)).fetchone()
     if row and (not plan or not row[2] or row[2]==plan):
         if plan and not row[2]:
-            db.execute('UPDATE reminders SET plan=?,revision=?,expires=?,batch=NULL WHERE '+KEY+' AND ref=?',
+            state.change(db,'reminders','UPDATE reminders SET plan=?,revision=?,expires=?,batch=NULL WHERE '+KEY+' AND ref=?',
                        (plan,revision,expires,*key,row[0]))
             return dict(ref=row[0],revision=revision)
         return dict(ref=row[0],revision=row[1])
     ref=uuid4().hex
     epoch=access.current(db,dict(account=key[0],forum=key[1]))['epoch']
-    db.execute('INSERT INTO reminders VALUES(?,?,?,?,?,?,?,?,?,NULL,0,?)',(*key,ref,revision,topic,at,expires,body,plan,epoch))
+    state.change(db,'reminders','INSERT INTO reminders VALUES(?,?,?,?,?,?,?,?,?,NULL,0,?)',(*key,ref,revision,topic,at,expires,body,plan,epoch))
     return dict(ref=ref,revision=revision)
 
 
@@ -93,8 +93,8 @@ def occurrences(plan,offsets,scheduled_at):
 def _schedule(db,key,plan,offsets,now):
     # Keep submission evidence, but detach even submitted members from the
     # old batch. A final transport check requires the full original membership.
-    db.execute('UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan['ref']))
-    db.execute('DELETE FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,plan['ref']))
+    state.change(db,'reminders','UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan['ref']))
+    state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,plan['ref']))
     for at,expires in occurrences(plan,offsets,now):
         _insert(db,key,plan['topic'],at,expires,plan['title'],plan['ref'],plan['revision'])
 
@@ -113,7 +113,7 @@ def sync_event(db,previous,current):
     if current['revision']!=(previous['revision']+1 if previous else 1):
         raise ValueError('invalid plan revision')
     now=int(time.time())
-    db.execute('INSERT INTO reminder_plans VALUES(?,?,?,?,NULL,1,?,0) ON CONFLICT(account,forum,ref) '
+    state.change(db,'reminder_plans','INSERT INTO reminder_plans VALUES(?,?,?,?,NULL,1,?,0) ON CONFLICT(account,forum,ref) '
                'DO UPDATE SET detail=excluded.detail,version=version+1,scheduled_at=excluded.scheduled_at,pruned_at=0',
                (*key,ref,json.dumps(current),now))
     _schedule(db,key,current,json.loads(row[1]) if row and row[1] else None,now)
@@ -160,7 +160,7 @@ def _apply(db,cmd,now,key):
         plan=row and json.loads(row[0])
         if not plan or row[1]!=revision or plan['cancelled'] or _fenced(db,key,ref):
             return CONFLICT
-        db.execute('UPDATE reminder_plans SET offsets=?,version=version+1,scheduled_at=?,pruned_at=0 WHERE '+KEY+
+        state.change(db,'reminder_plans','UPDATE reminder_plans SET offsets=?,version=version+1,scheduled_at=?,pruned_at=0 WHERE '+KEY+
                    ' AND ref=?',(json.dumps(offsets),now,*key,ref))
         revision+=1
         _schedule(db,key,plan,offsets,now)
@@ -168,11 +168,11 @@ def _apply(db,cmd,now,key):
         where=KEY+' AND ref=? AND revision=? AND plan IS NULL AND submitted=0 AND expires>?'
         params=(*key,ref,revision,now)
         if op=='cancel':
-            changed=db.execute('DELETE FROM reminders WHERE '+where,params)
+            changed=state.change(db,'reminders','DELETE FROM reminders WHERE '+where,params)
         else:
-            changed=db.execute('UPDATE reminders SET at=?,expires=?,body=?,revision=revision+1,batch=NULL WHERE '+where,
+            changed=state.change(db,'reminders','UPDATE reminders SET at=?,expires=?,body=?,revision=revision+1,batch=NULL WHERE '+where,
                                (at,at+86400,body,*params))
-        if not changed.rowcount:
+        if not changed:
             return CONFLICT
         revision+=1
     return dict(status='ok',data=dict(ref=ref,revision=revision))
@@ -229,8 +229,15 @@ def submit(db,source,now):
     batch=_batch(db,source,now)
     if not batch:
         return False
-    return db.execute('UPDATE reminders SET submitted=1 WHERE batch=? AND submitted=0',
-                      (source['job'],)).rowcount==len(batch[1])
+    if state.change(db,'reminders','UPDATE reminders SET submitted=1 WHERE batch=? AND submitted=0',
+                    (source['job'],))!=len(batch[1]):
+        return False
+    # Only submission, never queueing or expiry, records an announcement.
+    for _,_,plan in batch[1]:
+        if plan and plan.startswith('watch:'):
+            state.change(db,'watches','UPDATE watches SET announced=queued,queued=NULL WHERE '+KEY+' AND ref=?',
+                         (*access._scope(source['scope']),plan[6:]))
+    return True
 
 
 def due(db,scope,now):
@@ -243,20 +250,20 @@ def due(db,scope,now):
         epoch=grant['epoch']
         # Recovery must distinguish intentionally retired occurrences from
         # lost work, even if the backup is verified long after the event.
-        db.execute('UPDATE reminder_plans SET pruned_at=max(pruned_at,?) WHERE '+KEY+
+        state.change(db,'reminder_plans','UPDATE reminder_plans SET pruned_at=max(pruned_at,?) WHERE '+KEY+
                    ' AND ref IN (SELECT plan FROM reminders WHERE '+KEY+' AND expires<=?)',(now,*key,*key,now))
-        db.execute('DELETE FROM reminders WHERE '+KEY+' AND expires<=?',(*key,now))
+        state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND expires<=?',(*key,now))
         pending=db.execute('SELECT id,occurrence FROM reminder_batches WHERE '+KEY+' AND id IN '
                            '(SELECT batch FROM reminders WHERE submitted=0)',key).fetchall()
         for job,at in pending:
             source=dict(scope=scope,job=job,revision=1,occurrence=at,epoch=epoch)
             if not _batch(db,source,now):
-                db.execute('UPDATE reminders SET batch=NULL WHERE batch=? AND submitted=0',(job,))
-        db.execute('DELETE FROM reminder_batches WHERE '+KEY+' AND id NOT IN '
+                state.change(db,'reminders','UPDATE reminders SET batch=NULL WHERE batch=? AND submitted=0',(job,))
+        state.change(db,'reminder_batches','DELETE FROM reminder_batches WHERE '+KEY+' AND id NOT IN '
                    '(SELECT batch FROM reminders WHERE batch IS NOT NULL)',key)
         # A pause changes the epoch. Carry future work forward without folding
         # unrelated, simultaneous reminders into the recovery digest.
-        db.execute('UPDATE reminders SET epoch=? WHERE '+KEY+' AND at>? AND submitted=0',(epoch,*key,now))
+        state.change(db,'reminders','UPDATE reminders SET epoch=? WHERE '+KEY+' AND at>? AND submitted=0 AND epoch!=?',(epoch,*key,now,epoch))
         rows=db.execute('SELECT ref,topic,at,plan,epoch FROM reminders WHERE '+KEY+
                         ' AND at<=? AND submitted=0 AND batch IS NULL ORDER BY at,ref',(*key,now))
         groups={}
@@ -270,9 +277,10 @@ def due(db,scope,now):
                 for i in range(0,len(available),size):
                     chunk=available[i:i+size]
                     job=uuid4().hex
-                    db.execute('INSERT INTO reminder_batches VALUES(?,?,?,?,?,?,?)',
+                    state.change(db,'reminder_batches','INSERT INTO reminder_batches VALUES(?,?,?,?,?,?,?)',
                                (job,*key,epoch,topic,chunk[0][2],len(chunk)))
-                    db.executemany('UPDATE reminders SET batch=? WHERE '+KEY+' AND ref=?',[(job,*key,r) for r,_,_ in chunk])
+                    for r,_,_ in chunk:
+                        state.change(db,'reminders','UPDATE reminders SET batch=? WHERE '+KEY+' AND ref=?',(job,*key,r))
         out=[]
         for job,at in db.execute('SELECT id,occurrence FROM reminder_batches WHERE '+KEY+' AND id IN '
                                  '(SELECT batch FROM reminders WHERE submitted=0)',key):

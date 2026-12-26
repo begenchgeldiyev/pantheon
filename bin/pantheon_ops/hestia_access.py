@@ -2,9 +2,9 @@
 import re
 
 if __package__:
-    from .hestia_state import write
+    from .hestia_state import change, write
 else:
-    from hestia_state import write
+    from hestia_state import change, write
 
 
 KEY = 'account=? AND forum=?'
@@ -38,7 +38,7 @@ def configure(db, scope, *, pair, bot):
             account TEXT NOT NULL, forum TEXT NOT NULL, ticket INTEGER NOT NULL,
             PRIMARY KEY(account,forum,ticket), FOREIGN KEY(account,forum) REFERENCES forum_access)
             WITHOUT ROWID''')
-        db.execute('''INSERT INTO forum_access(account,forum,owner,other,bot) VALUES(?,?,?,?,?)
+        change(db,'forum_access','''INSERT INTO forum_access(account,forum,owner,other,bot) VALUES(?,?,?,?,?)
                       ON CONFLICT(account,forum) DO NOTHING''', (*_scope(scope), *pair, bot))
         saved = current(db,scope)
         if saved['pair'] != pair or saved['bot'] != bot:
@@ -61,7 +61,7 @@ def controls(db, scope, *, owner_paused, calendar_enabled):
     if type(owner_paused) is not bool or type(calendar_enabled) is not bool:
         raise ValueError('invalid owner settings')
     with write(db):
-        db.execute('UPDATE forum_access SET paused=?,calendar=?,epoch=epoch+1 WHERE ' + KEY +
+        change(db,'forum_access','UPDATE forum_access SET paused=?,calendar=?,epoch=epoch+1 WHERE ' + KEY +
                    ' AND (paused!=? OR calendar!=?)',
                    (owner_paused,calendar_enabled,*_scope(scope),owner_paused,calendar_enabled))
         return current(db,scope)
@@ -70,12 +70,12 @@ def controls(db, scope, *, owner_paused, calendar_enabled):
 def begin_check(db, scope):
     """Reserve ordering before network I/O; service updates invalidate outstanding checks."""
     with write(db):
-        row = db.execute('UPDATE forum_access SET issued=issued+1 WHERE ' + KEY + ' RETURNING issued',
-                         _scope(scope)).fetchone()
-        if not row:
+        key = _scope(scope)
+        if not change(db,'forum_access','UPDATE forum_access SET issued=issued+1 WHERE ' + KEY,key):
             raise ValueError('unconfigured forum')
-        db.execute('INSERT INTO roster_checks VALUES(?,?,?)', (*_scope(scope),row[0]))
-        return row[0]
+        ticket, = db.execute('SELECT issued FROM forum_access WHERE ' + KEY,key).fetchone()
+        change(db,'roster_checks','INSERT INTO roster_checks VALUES(?,?,?)', (*key,ticket))
+        return ticket
 
 
 def observe(db, scope: dict, evidence: dict) -> dict:
@@ -89,31 +89,31 @@ def observe(db, scope: dict, evidence: dict) -> dict:
             # service event's own timestamp orders sequences; IDs break ties.
             date = evidence.get('date')
             if type(date) is int and 0 < date < 2**53:
-                changed = db.execute('UPDATE forum_access SET last_date=?,last_update=? WHERE ' + KEY +
+                changed = change(db,'forum_access','UPDATE forum_access SET last_date=?,last_update=? WHERE ' + KEY +
                                      ' AND (last_date,last_update)<(?,?)', (date,update,*key,date,update))
-                if not changed.rowcount:
+                if not changed:
                     return saved
             # Missing ordering evidence cannot prove that a change is stale.
-            db.execute('UPDATE forum_access SET consumed=issued,epoch=epoch+(fenced=0),fenced=1 WHERE ' + KEY,key)
-            db.execute('DELETE FROM roster_checks WHERE ' + KEY, key)
+            change(db,'forum_access','UPDATE forum_access SET consumed=issued,epoch=epoch+(fenced=0),fenced=1 WHERE ' + KEY,key)
+            change(db,'roster_checks','DELETE FROM roster_checks WHERE ' + KEY, key)
         elif kind in ('snapshot', 'unavailable'):
             ticket = evidence.get('ticket')
             issued, consumed = db.execute('SELECT issued,consumed FROM forum_access WHERE ' + KEY, key).fetchone()
             if type(ticket) is not int or not 0 < ticket <= issued:
                 raise ValueError('unissued membership observation')
-            if ticket <= consumed or not db.execute('DELETE FROM roster_checks WHERE ' + KEY + ' AND ticket=?',
-                                                     (*key, ticket)).rowcount:
+            if ticket <= consumed or not change(db,'roster_checks','DELETE FROM roster_checks WHERE ' + KEY + ' AND ticket=?',
+                                                (*key, ticket)):
                 return saved
             # A timeout consumes its own ticket, but carries no facts that
             # could supersede a concurrently observed roster change.
             if kind == 'snapshot':
-                db.execute('DELETE FROM roster_checks WHERE ' + KEY + ' AND ticket<?', (*key,ticket))
-                db.execute('UPDATE forum_access SET consumed=? WHERE ' + KEY, (ticket, *key))
+                change(db,'roster_checks','DELETE FROM roster_checks WHERE ' + KEY + ' AND ticket<?', (*key,ticket))
+                change(db,'forum_access','UPDATE forum_access SET consumed=? WHERE ' + KEY, (ticket, *key))
                 members = evidence.get('members')
                 exact = (type(evidence.get('count')) is int and evidence['count'] == 3 and
                          isinstance(members,list) and len(members) == 3 and all(map(_id,members)) and
                          set(members) == {*saved['pair'],saved['bot']})
-                db.execute('''UPDATE forum_access SET verified=max(verified,?),
+                change(db,'forum_access','''UPDATE forum_access SET verified=max(verified,?),
                               epoch=epoch+(fenced!=?), fenced=? WHERE ''' + KEY, (exact, not exact, not exact, *key))
         else:
             raise ValueError('invalid membership observation')

@@ -148,10 +148,11 @@ def shared_tables(root: Path, files: dict) -> dict:
                             db.execute(f'PRAGMA {schema}.user_version').fetchone() != (1,)):
                         raise ValueError('invalid shared recovery database')
                     tables = {r[0] for r in db.execute(f"SELECT name FROM {schema}.sqlite_schema WHERE type='table'")}
-                    if not set(required) <= tables:
+                    if not {*required,'recovery_records'} <= tables:
                         raise ValueError('incomplete shared recovery schema')
                     counts[name] = {table:db.execute(f'SELECT count(*) FROM {schema}.{table}').fetchone()[0]
-                                    for table in required}
+                                    for table in [*required,'recovery_records']}
+                    hestia_state.verify_records(db,schema,required)
                 if counts[SHARED]['forum_access'] != 1 or counts[HERMES]['fixed_calendar'] != 1:
                     raise ValueError('missing shared authority')
                 # Hermes may have committed the *next* revision before the shared

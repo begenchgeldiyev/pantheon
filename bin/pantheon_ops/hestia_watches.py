@@ -25,12 +25,6 @@ def _init(db):
         deadline INTEGER,cadence INTEGER,once_only INTEGER,next_at INTEGER,lease INTEGER,stopped INTEGER,
         last_value INTEGER,announced TEXT,failures INTEGER,actor TEXT,message TEXT,queued TEXT,
         PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
-    # Persist evidence in the scheduler's submission transaction. Expiring an
-    # unsubmitted reminder must never turn it into an announcement.
-    db.execute('''CREATE TRIGGER IF NOT EXISTS watch_submission AFTER UPDATE OF submitted ON reminders
-        WHEN OLD.submitted=0 AND NEW.submitted=1 AND NEW.plan LIKE 'watch:%'
-        BEGIN UPDATE watches SET announced=queued,queued=NULL
-            WHERE account=NEW.account AND forum=NEW.forum AND ref=substr(NEW.plan,7); END''')
     db.execute('''CREATE TABLE IF NOT EXISTS initiatives(
         account TEXT,forum TEXT,subject TEXT,occasion TEXT,at INTEGER,
         PRIMARY KEY(account,forum,subject,occasion)) WITHOUT ROWID''')
@@ -55,7 +49,7 @@ def _start(db,key,src,args,now):
             (threshold is not None and (type(threshold) is not int or threshold<=0))):
         return DENIED
     ref=uuid4().hex
-    db.execute('INSERT INTO watches VALUES(?,?,?,?,1,?,?,?,?,?,?,NULL,0,NULL,NULL,0,?,?,NULL)',
+    state.change(db,'watches','INSERT INTO watches VALUES(?,?,?,?,1,?,?,?,?,?,?,NULL,0,NULL,NULL,0,?,?,NULL)',
                (*key,ref,src['topic'],json.dumps(criteria),threshold,args['deadline'],cadence,args['once'],now,
                 src['actor'],src['message']))
     return dict(status='ok',data=dict(ref=ref,revision=1))
@@ -84,12 +78,12 @@ def manage(db,cmd,now):
                 cadence=args.get('cadence',3600)
                 if type(cadence) is not int or not 300<=cadence<=2592000:
                     raise ValueError('bad cadence')
-                changed=db.execute('UPDATE watches SET revision=revision+1,stopped=?,cadence=?,next_at=?,lease=NULL '
+                changed=state.change(db,'watches','UPDATE watches SET revision=revision+1,stopped=?,cadence=?,next_at=?,lease=NULL '
                                    'WHERE '+KEY+' AND ref=? AND revision=? AND deadline>? AND (stopped=0 OR ?)',
                                    (stop,cadence,now+cadence,*key,ref,rev,now,stop))
-                if changed.rowcount:
+                if changed:
                     if stop:
-                        db.execute('DELETE FROM reminders WHERE '+KEY+' AND plan=?',(*key,'watch:'+ref))
+                        state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND plan=?',(*key,'watch:'+ref))
                     outcome=dict(status='ok',data=dict(ref=ref,revision=rev+1))
                 else:
                     outcome=jobs.CONFLICT
@@ -112,7 +106,7 @@ def polls(db,scope,now):
         ready=[]
         for ref,topic,rev,criteria in rows:
             if jobs._open(db,key,topic):
-                db.execute('UPDATE watches SET lease=? WHERE '+KEY+' AND ref=?',(now,*key,ref))
+                state.change(db,'watches','UPDATE watches SET lease=? WHERE '+KEY+' AND ref=?',(now,*key,ref))
                 ready.append(dict(criteria=json.loads(criteria),source=dict(scope=scope,job=ref,revision=rev,
                                   occurrence=now,epoch=grant['epoch'])))
         return ready
@@ -145,7 +139,7 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
             return DENIED
         if not _reliable(observation) or (threshold is not None and not observation['value']):
             delay=cadence*2**min(5,errors+1)
-            db.execute('UPDATE watches SET next_at=?,lease=NULL,failures=failures+1 WHERE '+where,(now+delay,*params))
+            state.change(db,'watches','UPDATE watches SET next_at=?,lease=NULL,failures=failures+1 WHERE '+where,(now+delay,*params))
             return dict(status='failed',data={})
         value=observation['value']
         change=str(value) if threshold is None else 'threshold'
@@ -156,15 +150,15 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
         # A queued observation can expire before transport. Refresh only from
         # fresh evidence, invalidating a worker that still has the old quote.
         if pending:
-            db.execute('DELETE FROM reminders WHERE '+KEY+' AND ref=?',(*key,pending[0]))
+            state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND ref=?',(*key,pending[0]))
         if last!=value:
-            db.execute('UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan))
+            state.change(db,'reminders','UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan))
         if notify:
             body=f"Обновление: {value} — {observation['url']}"
             jobs._insert(db,key,topic,now,min(deadline,now+cadence),body,plan)
         elif threshold is not None and value>threshold:
             announced=None
-        db.execute('UPDATE watches SET last_value=?,announced=?,queued=?,next_at=?,lease=NULL,failures=0,stopped=? WHERE '+where,
+        state.change(db,'watches','UPDATE watches SET last_value=?,announced=?,queued=?,next_at=?,lease=NULL,failures=0,stopped=? WHERE '+where,
                    (value,announced,change if notify else None,now+cadence,bool(once and notify),*params))
         return dict(status='ok',data=dict(queued=notify))
 
@@ -184,6 +178,6 @@ def suggest(db,scope,idea,now):
         if db.execute('SELECT 1 FROM initiatives WHERE '+KEY+' AND subject=? AND (occasion=? OR at>?)',
                       (*key,subject,occasion,now-7*86400)).fetchone():
             return False
-        db.execute('INSERT INTO initiatives VALUES(?,?,?,?,?)',(*key,subject,occasion,now))
+        state.change(db,'initiatives','INSERT INTO initiatives VALUES(?,?,?,?,?)',(*key,subject,occasion,now))
         jobs._insert(db,key,idea['topic'],now,idea['expires'],idea['text'],'idea:'+uuid4().hex)
         return True

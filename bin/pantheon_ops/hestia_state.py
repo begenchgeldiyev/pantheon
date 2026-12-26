@@ -19,6 +19,9 @@ MIGRATIONS = [(
          calendar_ref TEXT,
          CHECK((phase='settled') = (outcome IS NOT NULL))
        ) WITHOUT ROWID''',
+    '''CREATE TABLE recovery_records (
+         kind TEXT, ref TEXT, fingerprint TEXT NOT NULL, PRIMARY KEY(kind,ref)
+       ) WITHOUT ROWID''',
 )]
 
 
@@ -163,6 +166,47 @@ def _digest(value):
     return sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+# Only current records, no second copy of message bodies or deleted facts.
+# An authorized mutation and its recovery evidence commit in one transaction.
+def _records(kind, rows):
+    keys = {
+        'receipts':'identity', 'calendar_requests':'identity', 'writes':'identity',
+        'fixed_calendar':'id', 'reminder_batches':'id', 'forum_access':'account forum',
+        'roster_checks':'account forum ticket', 'topics':'account forum topic',
+        'initiatives':'account forum subject occasion', 'derived':'parent child',
+        'forgotten':'account forum message',
+    }.get(kind,'account forum ref')
+    columns = [field[0] for field in rows.description]
+    indices = [columns.index(name) for name in keys.split()]
+    for row in rows:
+        yield _digest([row[i] for i in indices]), row
+
+
+def change(db, kind, sql, params):
+    """Apply a domain mutation with immutable primary keys inside write()."""
+    if not db.in_transaction:
+        raise ValueError('recovery evidence requires a transaction')
+    rows = db.execute(sql+' RETURNING *',params)
+    if sql.lstrip().upper().startswith('DELETE '):
+        db.executemany('DELETE FROM recovery_records WHERE kind=? AND ref=?',
+                       ((kind,key) for key,_ in _records(kind,rows)))
+    else:
+        db.executemany('INSERT OR REPLACE INTO recovery_records VALUES(?,?,?)',
+                       ((kind,key,_digest(row)) for key,row in _records(kind,rows)))
+    return rows.rowcount
+
+
+def verify_records(db, schema, tables):
+    for kind in tables:
+        rows = db.execute(f'SELECT * FROM {schema}.{kind}')
+        expected = dict(db.execute(f'SELECT ref,fingerprint FROM {schema}.recovery_records WHERE kind=?',(kind,)))
+        for key,row in _records(kind,rows):
+            if expected.pop(key,None) != _digest(row):
+                raise ValueError('inconsistent recovery record')
+        if expected:
+            raise ValueError('missing recovery record')
+
+
 def _keys(cmd):
     source = command(cmd)['source']
     # Transport retries get new update IDs. An epoch change invalidates the
@@ -195,9 +239,9 @@ def claim_in_transaction(db: Store, cmd: dict) -> str:
     if not db.in_transaction:
         raise ValueError('no transaction')
     key, fingerprint = _keys(cmd)
-    inserted = db.execute('''INSERT INTO receipts(identity,fingerprint,worker,phase)
+    inserted = change(db,'receipts','''INSERT INTO receipts(identity,fingerprint,worker,phase)
         VALUES(?,?,?,'claimed') ON CONFLICT(identity) DO NOTHING''', (key, fingerprint, db.worker))
-    return 'claimed' if inserted.rowcount else receipt(db, cmd)['status']
+    return 'claimed' if inserted else receipt(db, cmd)['status']
 
 
 def submit(db: Store, cmd: dict) -> None:
@@ -210,9 +254,9 @@ def submit_in_transaction(db, cmd):
     if not db.in_transaction:
         raise ValueError('no transaction')
     key, fingerprint = _keys(cmd)
-    changed = db.execute('''UPDATE receipts SET phase='submitted' WHERE identity=? AND fingerprint=?
+    changed = change(db,'receipts','''UPDATE receipts SET phase='submitted' WHERE identity=? AND fingerprint=?
         AND phase='claimed' AND worker=?''', (key, fingerprint, db.worker))
-    if not changed.rowcount:
+    if not changed:
         raise ValueError('no active claim')
 
 
@@ -233,8 +277,8 @@ def settle_in_transaction(db: Store, cmd: dict, outcome: dict) -> None:
         if receipt(db, cmd) != outcome:
             raise ValueError('action was not submitted')
         return
-    changed = db.execute('''UPDATE receipts SET phase='settled',outcome=? WHERE identity=? AND fingerprint=?
+    changed = change(db,'receipts','''UPDATE receipts SET phase='settled',outcome=? WHERE identity=? AND fingerprint=?
         AND (phase='submitted' OR (phase='claimed' AND worker=?))''',
         (json.dumps(outcome), key, fingerprint, db.worker))
-    if not changed.rowcount:
+    if not changed:
         raise ValueError('receipt mismatch or already settled')

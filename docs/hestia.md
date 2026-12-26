@@ -107,6 +107,14 @@ Never use the capture as a running state directory. Map the two restored trees
 back to their separate private roots on an offline copy, outside all workspaces.
 Run the verifier from a complete checkout including `bin/pantheon_ops`: it
 reuses the command validator and receipt keys to check incomplete operations.
+Each store maintains `recovery_records` in the same transaction as its domain
+writes. The verifier compares row fingerprints in both directions, including
+manual reminders, batches, permissions, memory dependencies, purchases, watches
+and private mappings. Cancellation, expiry and forgetting retire the affected
+records without retaining another copy of their contents. A mismatch blocks
+sealing; never regenerate the index from a suspect database. This detects
+missing or altered rows, not a simultaneous rollback of data and index. Check
+the capture against the independent source inventory and latest permissions.
 For example, a pending move must retain the original event fence and the
 matching provider mapping until the private write is reconciled. A newer
 Hermes revision requires the corresponding pending request and success receipt.
@@ -164,7 +172,7 @@ Recorded disconnected run (Node 24.24.0, OpenClaw 2026.12.20, CLIProxyAPI
 8.1.23): both rehearsal configurations validated, 70 staged tests passed
 including 15 forum flows, the isolated proxy authority check passed, and the
 patched image suites passed 62 regression and 12 safety cases. All 12 fixture
-lanes passed, including 16 recovery tests with the encrypted restore enabled.
+lanes passed, including 21 recovery tests with the encrypted restore enabled.
 The recorded run used synthetic identities, temporary homes and no external
 network. Repeat it against the release candidate after any relevant change.
 

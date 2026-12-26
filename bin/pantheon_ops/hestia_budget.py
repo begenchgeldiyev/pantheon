@@ -117,8 +117,8 @@ def _apply(db,cmd,quote,key,pair):
     if op=='budget.delete':
         state._fields(args,'ref')
         state._token(args['ref'])
-        removed=db.execute('DELETE FROM purchases WHERE '+KEY+' AND ref=? AND revision=?',(*key,args['ref'],revision))
-        return dict(status='ok',data={}) if removed.rowcount else memory.CONFLICT
+        removed=state.change(db,'purchases','DELETE FROM purchases WHERE '+KEY+' AND ref=? AND revision=?',(*key,args['ref'],revision))
+        return dict(status='ok',data={}) if removed else memory.CONFLICT
     if op not in ('budget.add','budget.correct'):
         return memory.DENIED
     add=op=='budget.add'
@@ -154,14 +154,14 @@ def _apply(db,cmd,quote,key,pair):
         if sorted(args.get('distinct',[]))!=matches:
             return dict(status='clarify',data=dict(matches=matches))
         ref=uuid4().hex
-        db.execute('INSERT INTO purchases VALUES(?,?,?,1,?,?,?,?,?)',
+        state.change(db,'purchases','INSERT INTO purchases VALUES(?,?,?,1,?,?,?,?,?)',
                    (*key,ref,json.dumps(cmd['source']),*values,json.dumps(details)))
     else:
         ref=args['ref']
         state._token(ref)
-        changed=db.execute('UPDATE purchases SET revision=revision+1,day=?,currency=?,minor=?,details=? WHERE '+KEY+
+        changed=state.change(db,'purchases','UPDATE purchases SET revision=revision+1,day=?,currency=?,minor=?,details=? WHERE '+KEY+
                            ' AND ref=? AND revision=?',(*values,json.dumps(details),*key,ref,revision))
-        if not changed.rowcount:
+        if not changed:
             return memory.CONFLICT
     data=dict(ref=ref,revision=revision+1,pending=details['kopecks'] is None)
     if details['payer']=='unknown':

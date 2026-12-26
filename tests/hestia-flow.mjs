@@ -75,8 +75,7 @@ test('all operations wired: installed helper, authenticated turns, replay, scope
   assert.equal(await b.admit('test',update(4,'гость',44)),null);
 });
 
-test('booking and cancellation require a fresh exact proposal and an original confirmation',async t=>{
-  const {bridge:b,home}=await fixture(t);
+function calendarFixture(home){
   // Keep the installed Hermes authority, mapping and conditional operations;
   // only the Google transport is replaced, in the disposable provider process.
   writeFileSync(join(home,'.config/pantheon/hermes-calendar.id'),'fixture',{mode:0o600});
@@ -98,6 +97,11 @@ def fake(method,path,headers,data):
 adapter._google=fake
 adapter.main()
 `);
+}
+
+test('booking and cancellation require a fresh exact proposal and an original confirmation',async t=>{
+  const {bridge:b,home}=await fixture(t);
+  calendarFixture(home);
   const args={title:'Кино',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk',kind:'cinema'};
   const admit=async(id,text,actor=11,topic=34,extra={})=>{
     const u=update(id,text,actor,topic);Object.assign(u.message,extra);return b.admit('test',u);
@@ -244,4 +248,82 @@ test('one gateway binds the run before tools, routes media and voice and rejects
   assert.equal(sent.length,1);
   gateway.stop();
   assert.equal(globalThis[Symbol.for('pantheon.telegram.admission')],undefined);
+});
+
+test('one message has distinct stable slots for purchases and reminders, independent of call order',async t=>{
+  const {bridge:b}=await fixture(t);
+  const turn=await b.admit('test',update(601,'Купила чай за 100 и хлеб за 50, напомни про оба'));
+  const base={date:'2026-12-24',currency:'RUB',category:'еда',completed:true,payer:'11'};
+  const purchases=[{...base,amount:'100',purpose:'чай'},{...base,amount:'50',purpose:'хлеб'}];
+  const reminders=purchases.map(p=>({text:p.purpose,at:now()+1200}));
+  for(const [op,items] of [['budget.add',purchases],['reminder.create',reminders]]){
+    const saved=[];
+    for(const args of items){
+      const result=await b.invoke(turn,op,args);assert.equal(result.status,'ok');saved.push(result);
+    }
+    assert.notEqual(saved[0].data.ref,saved[1].data.ref);
+    for(const i of [1,0])assert.deepEqual(await b.invoke(turn,op,Object.fromEntries(Object.entries(items[i]).reverse())),saved[i]);
+  }
+  assert.equal((await b.invoke(turn,'budget.totals',{})).data.kopecks,15000);
+  assert.equal((await b.invoke(turn,'budget.add',{...purchases[0],payer:'22'})).status,'conflict');
+  assert.equal((await b.invoke(turn,'reminder.list',{})).data.items.length,2);
+});
+
+test('confirmation and independent final each have one receipt, neither blocks the other',async t=>{
+  const {bridge:b,load}=await fixture(t);
+  const {deliver}=await load('outbound');
+  const turn=await b.admit('test',update(611,'Билеты и расход'));
+  const sent=[];
+  const io=b.delivery(async(_,part)=>{sent.push(part.text);return {sent:611+sent.length}});
+  const args={title:'Кино',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk',kind:'cinema'};
+  for(let i=0;i<2;i++){
+    assert.equal((await b.plan(turn,'calendar.create',args,io)).status,'clarify');
+    assert.equal((await deliver(turn.origin,[{kind:'text',text:'Расход записан'}],io)).status,'ok');
+  }
+  assert.equal(sent.length,2);assert.match(sent[0],/Кино/);assert.equal(sent[1],'Расход записан');
+});
+
+test('only original voice transcription authorizes calendar and watch intent in its own turn',async t=>{
+  const {bridge,load,home}=await fixture(t);
+  calendarFixture(home);
+  const {start}=await load('index');
+  const audio=execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','anullsrc=r=16000:cl=mono','-t','1','-c:a','libopus','-f','ogg','pipe:1']);
+  let ctx,transcript;
+  const requests=[];
+  const agent={run:async({idempotencyKey:runId,sessionKey,message})=>{requests.push(message);ctx={runId,sessionKey,agentId:'hestia'};return ctx}};
+  const gateway=await start(agent,{settings,ready:async()=>true,check:async()=>({count:3,members:['11','22','33']}),
+    read:async()=>audio.toString('base64'),transcribe:async()=>transcript,send:assert.fail},bridge);
+  t.after(()=>gateway.stop());
+  const turn=async(id,text,document=false)=>{
+    ctx=null;transcript=text;
+    const u=update(id,undefined);u.message[document?'document':'voice']={file_id:'a',mime_type:'audio/ogg'};
+    await globalThis[Symbol.for('pantheon.telegram.admission')]('test',u);
+    await gateway.idle();assert.ok(ctx);
+    assert.equal(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:'turn'}]}),true);
+    return async(op,args)=>JSON.parse((await gateway.tool(ctx).execute('tool',{op,args})).content[0].text);
+  };
+  const watch={criteria:{kind:'flights',subjects:['tomsk']},threshold:12,once:false,deadline:now()+1200};
+  const voice=await turn(621,'Следи за билетами');
+  assert.equal((await voice('watch.start',watch)).status,'ok');
+  const file=await turn(622,'Следи за билетами',true);
+  assert.equal((await file('watch.start',watch)).status,'denied');
+  const request=await turn(623,'Добавь кино завтра в 18:00');
+  const calendar={title:'Кино',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk',kind:'cinema'};
+  assert.equal((await request('calendar.create',calendar)).status,'ok');
+  assert.equal((await request('calendar.list',{})).data.items[0].title,'Кино');
+  assert.ok(requests.every(message=>!message.includes('Следи')&&!message.includes('Добавь')));
+});
+
+test('a later yes cannot jump over a pending voice correction',async t=>{
+  const {bridge:b,home}=await fixture(t);
+  calendarFixture(home);
+  const io=b.delivery(async()=>({sent:702}));
+  const first=await b.admit('test',update(701,'Билеты в кино'));
+  const plan={title:'Кино',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk',kind:'cinema'};
+  assert.equal((await b.plan(first,'calendar.create',plan,io)).status,'clarify');
+  const voice=update(703,undefined);voice.message.voice={file_id:'a'};
+  const pending=await b.admit('test',voice);
+  const yes=await b.admit('test',update(704,'да',22));
+  assert.equal((await b.plan(yes,'calendar.create',plan,io)).status,'clarify');
+  b.close(pending);
 });

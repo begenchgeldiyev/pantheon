@@ -12,12 +12,24 @@ const affirmative=/^(?:да|подтверждаю|согласен|соглас
 export class Plans {
   private pending=new Map<string,Pending>();
   private latest=new Map<string,number>();
+  private voice=new WeakMap<Origin,Pending>();
 
-  observe(origin:Origin,msg:Message){
+  observe(origin:Origin,msg:Message,awaitingVoice=false){
     const key=origin.topic,id=Number(origin.message);
+    // Hide the proposal while a voice message could still be a correction.
+    // Only that exact, still-latest message can restore it as an affirmation.
+    const held=this.voice.get(origin);
+    if(held){
+      this.voice.delete(origin);
+      if(this.latest.get(key)!==id)return;
+      if(affirmative.test(msg.text?.trim()??''))this.pending.set(key,held);
+    }
     const saved=this.pending.get(key);
-    if(saved && (saved.first.origin.epoch!==origin.epoch || saved.proposal.expires<=Date.now() ||
-        (id>saved.after && !affirmative.test(msg.text?.trim()??''))))this.pending.delete(key);
+    if(saved && (saved.first.origin.epoch!==origin.epoch || saved.proposal.expires<=Date.now()))this.pending.delete(key);
+    else if(saved && id>saved.after && (awaitingVoice || !affirmative.test(msg.text?.trim()??''))){
+      this.pending.delete(key);
+      if(awaitingVoice)this.voice.set(origin,saved);
+    }
     this.latest.set(key,Math.max(id,this.latest.get(key)??0));
   }
 

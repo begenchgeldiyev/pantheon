@@ -9,7 +9,7 @@ type Route = Scope & {topic:string;epoch:number;open:boolean;current:boolean};
 export type DeliveryIO = {
   grant:(source:Source)=>Promise<Access>;
   resolve:(source:Source)=>Promise<Route|null>;
-  claim:(source:Source,index:number,part:Part,target:Target)=>Promise<'claimed'|Result>;
+  claim:(source:Source,index:number,part:Part,target:Target,slot:'part'|'question')=>Promise<'claimed'|Result>;
   submit:(source:Source,index:number,part:Part,target:Target)=>Promise<boolean>;
   settle:(source:Source,index:number,outcome:Result)=>Promise<void>;
   send:(target:Target,part:Part)=>Promise<'sent'|'failed'|'unknown'|{sent:number}>;
@@ -44,7 +44,7 @@ async function destination(source:Source,io:DeliveryIO):Promise<Target|null> {
 const denied:Result = {status:'denied',data:{}};
 const unknown:Result = {status:'unknown',data:{}};
 
-export async function deliver(source:Source, parts:Part[], io:DeliveryIO):Promise<Result> {
+export async function deliver(source:Source, parts:Part[], io:DeliveryIO,slot:'part'|'question'='part'):Promise<Result> {
   try { command({v:1,source,op:'output',item:'batch',revision:0,args:{}}); }
   catch { return denied; }
   if (!Array.isArray(parts) || !parts.length || parts.length > 16 || !Array.from(parts).every(validPart) ||
@@ -56,7 +56,7 @@ export async function deliver(source:Source, parts:Part[], io:DeliveryIO):Promis
     if (!target) return denied;
     let messageId:number|undefined;
     for (const [index,part] of batch.entries()) {
-      const claim = await io.claim(fixed,index,part,target);
+      const claim = await io.claim(fixed,index,part,target,slot);
       if (claim !== 'claimed') {
         if (claim.status !== 'ok') return claim;
         if (claim.data.sent !== 1) return unknown;

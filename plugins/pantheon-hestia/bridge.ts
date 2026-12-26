@@ -1,10 +1,11 @@
 import {execFile} from 'node:child_process';
-import {randomBytes} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {join} from 'node:path';
 import {active,admit,membershipChange} from './admission.ts';
 import {command,result,type Access,type Data,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
 import {topicContext} from './context.ts';
 import {Plans,type Message} from './plans.ts';
+import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
 import {searchPublic,type PublicCriteria} from './research.ts';
@@ -23,6 +24,27 @@ type Operation=typeof operations[number];
 const writes=['calendar.create','calendar.move','calendar.cancel'] as const;
 const reserved=['actor','account','forum','topic','source','update','epoch','message','grant','policy','scope',
   'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote'];
+
+// Select the business item independently of invocation order. Other fields
+// (e.g. payer, category or watch threshold) remain part of the fingerprint:
+// changing them on a retry conflicts instead of silently creating another row.
+function logicalItem(op:string,args:Data){
+  if(typeof args.ref==='string')return args.ref;
+  let key:unknown[];
+  switch(op){
+    case 'budget.add': key=[args.date,args.currency,args.amount,args.purpose,args.distinct];break;
+    case 'reminder.create': key=[args.at,args.text];break;
+    case 'memory.add': key=[args.subject,args.kind,args.value];break;
+    case 'watch.start': {
+      const criteria=args.criteria as PublicCriteria;
+      key=[criteria.kind,criteria.subjects,criteria.month];break;
+    }
+    case 'calendar.create': key=[args.start,args.title];break;
+    case 'calendar.busy': key=[args.start,args.end];break;
+    default:return 'first';
+  }
+  return 'new:'+createHash('sha256').update(JSON.stringify(key)).digest('hex');
+}
 
 export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
   if(!/^[a-f0-9]{64}$/.test(key))throw Error('Missing private key');
@@ -90,11 +112,21 @@ export class Bridge {
     }
     if(topic!=='general')await this.call('discover',{topic,sequence});
     if(await this.call('admit',{source:origin})!==true)return null;
-    this.plans.observe(origin,msg);
+    this.plans.observe(origin,msg,!!msg.voice);
     const sessionKey=`agent:hestia:telegram:group:${origin.forum}:topic:${topic==='general'?'1':topic}`;
     const turn=Object.freeze({origin:Object.freeze(origin),sessionKey});
     this.turns.set(turn,structuredClone(msg));
     return turn;
+  }
+  bindVoice(turn:TrustedTurn,media:MediaContext){
+    const msg=this.turns.get(turn);
+    const item=media.items[0];
+    if(!msg?.voice || msg.text || msg.caption || msg.document || msg.photo || msg.video || msg.media_group_id ||
+       msg.quote || msg.reply_to_message || media.clarify || media.items.length!==1 || item.expires<=now() ||
+       !item.transcript.trim() || Object.entries(turn.origin).some(([k,v])=>item.origin[k as keyof Origin]!==v))return false;
+    msg.text=item.transcript;
+    this.plans.observe(turn.origin,msg);
+    return true;
   }
   close(turn:TrustedTurn){this.turns.delete(turn)}
   async current(turn:TrustedTurn){return this.turns.has(turn)&&!!await this.call('resolve',{source:turn.origin})&&this.turns.has(turn)}
@@ -102,7 +134,7 @@ export class Bridge {
     if(!this.turns.has(turn)||!input || Object.getPrototypeOf(input)!==Object.prototype ||
        Object.keys(input).some(k=>reserved.includes(k)))return denied;
     const {revision=0,...args}=structuredClone(input);
-    const item=typeof args.ref==='string'?args.ref:'first';
+    const item=logicalItem(op,args);
     const cmd=command({v:1,source:turn.origin,op,item,revision,args});
     if(!await this.current(turn))return denied;
     const quote=(op==='budget.add'||op==='budget.correct')&&!args.rate?
@@ -131,7 +163,7 @@ export class Bridge {
     if(!writes.includes(op)||!await this.current(turn))return denied;
     const decision=await this.plans.decide(turn.origin,this.turns.get(turn)!,await this.grant(),
       op.split('.')[1] as 'create'|'move'|'cancel',args,
-      text=>deliver(turn.origin,[{kind:'text',text}],io),ref=>this.call('event',{source:turn.origin,ref}));
+      text=>deliver(turn.origin,[{kind:'text',text}],io,'question'),ref=>this.call('event',{source:turn.origin,ref}));
     if(decision!=='allow')return {status:decision,data:{}};
     return this.execute(turn,op,args);
   }
@@ -156,8 +188,8 @@ export class Bridge {
   delivery(send:DeliveryIO['send']):DeliveryIO {
     const pending=new WeakMap<Source,object>();
     return {send,grant:()=>this.grant(),resolve:source=>this.call('resolve',{source}),
-      claim:async(source,index,part,target)=>{
-        const packet={worker:randomBytes(32).toString('hex'),command:command({v:1,source,op:'output',item:`part:${index}`,
+      claim:async(source,index,part,target,slot)=>{
+        const packet={worker:randomBytes(32).toString('hex'),command:command({v:1,source,op:'output',item:`${slot}:${index}`,
           revision:0,args:{part,topic:target.topic}})};
         const claim=await this.call('claim',packet);
         if(claim!=='claimed')return result(claim);

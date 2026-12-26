@@ -4,6 +4,46 @@ import {mkdtempSync, writeFileSync, chmodSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {profileFor, pinRun, verifyAttempt, profileOptions} from '../deploy/agent-profiles.mjs';
+import * as profiles from '../deploy/agent-profiles.mjs';
+
+test('quota failover returns to primary; invalid routes, permissions and generations never fail over',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'shared-profiles-'));
+  t.after(()=>{delete process.env.PANTHEON_PROFILE_FILE;rmSync(dir,{recursive:true});});
+  const file=process.env.PANTHEON_PROFILE_FILE=join(dir,'profiles.json');
+  const p={connectionId:'team',generation:'v1',model:'gpt-6.3-astra',route:'pantheon-team',provider:'proxy',effort:'high'};
+  const reserve={...p,connectionId:'backup',generation:'v2',route:'pantheon-backup'};
+  const state={version:1,revision:1,profiles:{zeus:p,main:p,seneca:p}};
+  const save=()=>writeFileSync(file,JSON.stringify(state),{mode:0o600});
+  const rows=[p,reserve].map(m=>({id:m.connectionId,generation:m.generation,models:[{...m,tools:true,images:true,efforts:['high']}]}));
+  const inventory=()=>writeFileSync(join(dir,'connections.json'),JSON.stringify(rows),{mode:0o600});
+  const models=[p,reserve].map(m=>({id:m.route,provider:'proxy',api:'openai-responses',reasoning:true,input:['text','image']}));
+  const registry={proxy:{api:'openai-responses',models}};
+  const cfg={models:{providers:registry}};
+  const run=()=>pinRun({agentId:'hestia',sessionKey:'agent:hestia:telegram:group:-100111:topic:34'},cfg);
+  inventory();save();
+  assert.throws(run);
+  state.shared={mode:'individual',primary:p,reserves:[reserve],paused:false,calendarEnabled:true};save();
+  const health={[p.route]:{reason:'quota',until:20,generation:'v1'}};
+  assert.equal(profiles.selectSharedProfile(state,registry,health,10).route,reserve.route);
+  assert.equal(profiles.selectSharedProfile(state,registry,health,20).route,p.route);
+  assert.throws(()=>profiles.selectSharedProfile(state,{},health,10));
+  const first=run();
+  assert.equal(first.model,p.route);
+  assert.deepEqual(first.fallbacksOverride,[]);
+  assert.equal(profiles.noteSharedFailure(first.pantheonProfile,'denied'),false);
+  assert.equal(run().model,p.route);
+  assert.equal(profiles.noteSharedFailure(first.pantheonProfile,'quota'),true);
+  const next=run();
+  assert.equal(next.model,reserve.route);
+  assert.equal(pinRun({agentId:'zeus'},cfg).model,p.route);
+  verifyAttempt(next.pantheonProfile,models[1],{model:reserve.route,reasoning:{effort:'high'}});
+  rows[0].generation='revoked';inventory();
+  assert.throws(run);
+  rows[0].generation='v1';rows[1].generation='revoked';inventory();
+  assert.throws(()=>verifyAttempt(next.pantheonProfile,models[1],{model:reserve.route,reasoning:{effort:'high'}}));
+  rows[1].generation='v2';inventory();state.shared.paused=true;save();
+  assert.throws(run);
+});
 
 test('outgoing projection omits unrelated history and denies tools on incomplete media',async()=>{
   const image={type:'input_image',image_url:'data:image/png;base64,fixture'};

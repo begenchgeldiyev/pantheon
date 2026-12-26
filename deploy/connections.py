@@ -38,7 +38,13 @@ def authorize(state, subject):
     require(state.get('version') == 1 and not state.get('blocked') and not state.get('switching'))
     require(state.get('removing') == subject and state['tracking'].get(subject['connectionId']) == 'stopped')
     require(set(state['profiles']) == {'zeus', 'main', 'seneca'})
-    for profile in state['profiles'].values():
+    profiles = list(state['profiles'].values())
+    if 'shared' in state:
+        shared = state['shared']
+        require(isinstance(shared, dict) and isinstance(shared.get('reserves'), list))
+        profiles.extend([shared.get('primary'), *shared['reserves']])
+    for profile in profiles:
+        require(isinstance(profile, dict))
         require(profile.get('connectionId') and profile['connectionId'] != subject['connectionId'])
 
 

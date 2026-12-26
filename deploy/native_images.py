@@ -279,7 +279,7 @@ PATCHES = {
     'bot-message-DuSSSVSt.mjs': (
         '6cdf27a2163f0e6fe145fc80d297f9435fb84b898dd6282cc7dbdb6c42d5507e',
         _before('const buildTelegramMessageContext=async(', '''
-          import {acceptsProfiles} from './pantheon-agent-profiles.mjs';
+          import {acceptsProfiles,sharedStatus} from './pantheon-agent-profiles.mjs';
           import {originalTelegramMessage,telegramImages,telegramPhotoInput} from './pantheon-native-images.mjs';'''),
         ('{audioTranscribedMediaIndex:ae}', '{audioTranscribedMediaIndex:ae,preflightTranscript:J}'),
         _before('const ve=resolveAckReaction(f,G.agentId,', '''
@@ -289,7 +289,7 @@ PATCHES = {
              original.message_id===k.message_id && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {
             $[Symbol.for('pantheon.telegram.origin')]={
               account:G.accountId,session:G.sessionKey,message:original,transcript:Q.preflightTranscript,
-              effective:state=>acceptsProfiles(state,f),
+              effective:state=>acceptsProfiles(state,f),sharedStatus:()=>sharedStatus(f),
               send:async(text,buttons)=>String((await d.api.sendMessage(original.chat.id,text,{
                 reply_markup:{inline_keyboard:buttons.map(button=>[button])}
               })).message_id)
@@ -586,7 +586,7 @@ PATCHES = {
     ),
     'model-fallback-runner-B5UxepzI.mjs': (
         '13586aa01162f256e8eb625d2748d52e31957f7d4c1c9489a3307cc3c2e54b30',
-        _before('async function runWithModelFallbackInternal(e,t){', 'import {pinRun} from "./pantheon-agent-profiles.mjs";'),
+        _before('async function runWithModelFallbackInternal(e,t){', 'import {pinRun,noteSharedFailure} from "./pantheon-agent-profiles.mjs";'),
         _before('const r=resolveModelCandidateChain({cfg:e.cfg,agentId:e.agentId,', 'e=pinRun(e,e.cfg);'),
         _before('const i=n?.modelPolicy;', '''
           const checkRoute = candidates => {
@@ -596,6 +596,12 @@ PATCHES = {
           checkRoute(r);'''),
         _before('await e.prepareCandidateChain?.(a);', 'checkRoute(a);'),
         ('a=u.candidates;const d=[...o?.attempts', 'a=u.candidates;checkRoute(a);const d=[...o?.attempts'),
+        _before('if(!W.classifiedResult&&e.canFallbackAfterError', '''
+          if(e.pantheonProfile?.agentId==='hestia' && G instanceof FailoverError &&
+             G.provider===i.provider && G.model===i.model && !G.authProfileFailure && !G.requestSizeCeiling) {
+            if(G.reason==='rate_limit')noteSharedFailure(e.pantheonProfile,'quota');
+            if(['timeout','overloaded','server_error'].includes(G.reason))noteSharedFailure(e.pantheonProfile,'temporary');
+          }'''),
     ),
     'tool-terminal-outcome-BpCb9r9w.mjs': (
         '0d0dcec709eecdb17adb526a77636237cc0760aafce59346479ed50c15e639b2',

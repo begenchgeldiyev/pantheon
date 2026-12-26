@@ -38,3 +38,17 @@ class RouteTest(unittest.TestCase):
         self.cfg['commands'] = {'ownerAllowFrom':['*']}
         with self.assertRaises(ValueError):
             prepare(self.cfg, [self.team], 'team', '123')
+
+    def test_explicit_shared_profile_and_ordered_reserves(self):
+        self.cfg['agents']['entries']['hestia']={}
+        primary=dict(self.team,tools=True,images=True,efforts=['high'])
+        reserve=dict(primary,connectionId='second',route='pantheon-second',plan='Other')
+        cfg,state=prepare(self.cfg,[primary,reserve],'team','123',reserves=['pantheon-second'])
+        self.assertEqual(len(state['profiles']),3)
+        self.assertEqual(state['shared']['mode'],'individual')
+        self.assertEqual(state['shared']['primary']['model'],'gpt-6.3-astra')
+        self.assertEqual(state['shared']['reserves'][0]['connectionId'],'second')
+        self.assertEqual(cfg['agents']['entries']['hestia']['model']['fallbacks'],[])
+        for bad in [dict(reserve,images=False),dict(reserve,tools=False),dict(reserve,efforts=['low'])]:
+            with self.assertRaises(ValueError):
+                prepare(self.cfg,[primary,bad],'team','123',reserves=['pantheon-second'])

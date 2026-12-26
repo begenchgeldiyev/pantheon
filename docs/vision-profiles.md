@@ -10,6 +10,16 @@ Call `deploy.team_route.prepare(config, inventory, team_id, owner)` on private i
 
 On rollback fence new requests first, restore compatible runtime and settings together, and undo only the reviewed alias addition if still identical and unused. Keep current receipts and account decisions; do not restore obsolete authorization or replay interrupted actions.
 
+## Shared profile (optional)
+
+For a verified forum candidate only, pass `reserves=[...]` to `prepare` with an ordered list of verified private route aliases. The selected Astra row and each reserve require `tools: true`, `images: true` and `high` in `efforts`. This creates `shared` alongside the original three profiles. Without `shared` the household continues normally and Hestia cannot start a model request. Do not activate with missing or unverified reserves.
+
+Use the owner's original private Telegram message to Zeus. «Переведи Гестию на GPT Personal» selects an independent profile; «Переведи Гестию на общий профиль» requires the three profiles to agree and follows subsequent common changes. «Резерв Гестии: GPT Team, Kimi» replaces the ordered list, «Резерв Гестии: нет» clears it. The primary cannot also be a reserve. Both roles prevent connection removal, even during a pause. «Модели» shows the configured and currently available choices. «Лимиты Гестии» reports tracked account limits, not usage attributed to this agent.
+
+«Пауза Гестии», «Возобнови Гестию», «Отключи календарь Гестии» and «Включи календарь Гестии» require the private permission handler. The membership pause is independent. Reconcile the profile snapshot against the access store before restart after an interrupted settings change.
+
+Each native turn keeps one verified route. A typed provider rate limit puts that generation on a five-minute cooldown for Hestia; temporary server failures use 30 seconds. The next turn chooses the first eligible route in order. Cooldowns are process-local; expiry or restart permits a fresh primary attempt. Never restart a completed tool call to regenerate an answer. Missing credentials, invalid inventory, denial and arbitrary error text do not authorize a reserve.
+
 ## Private state and provider contract
 
 `PANTHEON_PROFILE_FILE` selects the opt-in v1 snapshot. Use a dedicated directory outside the workspaces. The adjacent `connections.json` is a private, credential-free array published atomically by the operator's provider integration. For example:

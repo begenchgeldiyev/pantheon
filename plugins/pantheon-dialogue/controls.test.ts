@@ -2,7 +2,7 @@ import {test, expect} from 'bun:test';
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {Controls} from './controls';
+import {Controls,originalCommand} from './controls';
 
 function fixture(t:()=>void = ()=>{}) {
   const dir=mkdtempSync(join(tmpdir(),'owner-'));
@@ -24,6 +24,54 @@ function fixture(t:()=>void = ()=>{}) {
     async()=>'**Осталось лимитов · 11:15**\n**GPT Team**\nНеделя — осталось 32%\n**Kimi Pro**\nНедоступно · secret\n**Сбросы**\nKimi Pro — 3\nGPT Team — 1',()=>true);
   return {run,read,rows,prompts,owner,make,file,restart(){controls=make();},cleanup(){rmSync(dir,{recursive:true});}};
 }
+
+test('explicit Hestia override survives common change, reserve in use',async()=>{
+  const f=fixture();
+  try {
+    const state=f.read();
+    const reserve={...state.profiles.main,connectionId:'id2',route:'pantheon-2'};
+    state.shared={mode:'individual',primary:state.profiles.main,reserves:[reserve],paused:false,calendarEnabled:true};
+    writeFileSync(f.file,JSON.stringify(state));
+    expect(await f.run('Переведи Гестию на GPT Personal')).toContain('Гестия');
+    expect(f.read().profiles.zeus.connectionId).toBe('id0');
+    await f.run('Переведи всех на OpenCode Go');
+    expect(f.read().shared.primary.connectionId).toBe('id1');
+    expect(await f.run('Я больше не пользуюсь Kimi')).toContain('Гестия');
+    expect(f.prompts).toEqual([]);
+    expect(await f.run('Модели')).toContain('Гестия');
+    expect(await f.run('Лимиты Гестии')).toContain('GPT Personal');
+    expect(await f.run('Резерв Гестии: GPT Team, Kimi')).toContain('Гестия');
+    expect(f.read().shared.reserves.map((p:any)=>p.connectionId)).toEqual(['id0','id2']);
+    await f.run('Резерв Гестии: Kimi');
+    await f.run('Переведи Гестию на общий профиль');
+    expect(f.read().shared.mode).toBe('common');
+    await f.run('Переведи всех на GPT Team');
+    expect(f.read().shared.primary.connectionId).toBe('id0');
+  } finally {f.cleanup();}
+});
+
+test('owner control denied from forum, permission change needs durable readback',async()=>{
+  const f=fixture();
+  const key=Symbol.for('pantheon.hestia.controls');
+  const calls:unknown[]=[];
+  try {
+    const s=f.read();
+    s.shared={mode:'individual',primary:s.profiles.main,reserves:[],paused:false,calendarEnabled:true};
+    writeFileSync(f.file,JSON.stringify(s));
+    expect(originalCommand({chat:{id:-100111,type:'supergroup'},from:{id:123},message_id:1,text:'Пауза Гестии'},'123')).toBeUndefined();
+    Object.assign(globalThis,{[key]:async(input:unknown)=>{calls.push(input);return true;}});
+    await f.run('Пауза Гестии');
+    expect(f.read().shared.paused).toBe(true);
+    await f.run('Отключи календарь Гестии');
+    expect(f.read().shared.calendarEnabled).toBe(false);
+    await f.run('Возобнови Гестию');
+    expect(f.read().shared.paused).toBe(false);
+    expect(calls.at(-1)).toEqual({paused:false,calendarEnabled:false});
+    delete (globalThis as any)[key];
+    expect(await f.run('Включи календарь Гестии')).toContain('недоступно');
+    expect(f.read().shared.calendarEnabled).toBe(false);
+  } finally {delete (globalThis as any)[key];f.cleanup();}
+});
 
 test('discovery and hiding do not switch models or leak untracked quotas',async()=>{
   let calls=0; const f=fixture(()=>calls++);

@@ -109,7 +109,7 @@ export class Dialogue {
       const raw=originalCommand(source.message,owner,source.transcript);
       if(!raw)return;
       const current=()=>this.identity()===owner && !this.notes?.collecting();
-      const text=await controls.command(raw,event.messageId,current,source.send,this.read,source.effective);
+      const text=await controls.command(raw,event.messageId,current,source.send,this.read,source.effective,source.sharedStatus);
       if(text===undefined)return;
       return text && current()?{handled:true,text}:{handled:true};
     }

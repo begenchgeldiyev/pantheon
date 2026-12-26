@@ -16,29 +16,28 @@ function readPrivate(file) {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
+function validateState(state) {
+  if (state?.version !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 1 || state.blocked || state.switching) return unavailable();
+}
+
+function validateProfile(p, registry) {
+  if (!p?.connectionId || !p.generation || !p.provider || !p.model || !/^pantheon-[a-z0-9.-]{1,90}$/.test(p.route) ||
+      !['low', 'medium', 'high'].includes(p.effort)) return unavailable();
+  if (!registry) return;
+  const provider = registry[p.provider];
+  const rows = provider?.models?.filter(m => m.id === p.route);
+  if (provider?.api !== 'openai-responses' || rows?.length !== 1 || !rows[0].reasoning ||
+      !rows[0].input?.includes('image') || !rows[0].input.includes('text')) return unavailable();
+}
+
 export function resolveProfile(state, agentId, registry) {
   if (!household.includes(agentId)) return;
-  if (state?.version !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 1 || state.blocked || state.switching) return unavailable();
-  for (const id of household) {
-    const p = state.profiles?.[id];
-    if (!p?.connectionId || !p.generation || !p.model || !/^pantheon-[a-z0-9.-]{1,90}$/.test(p.route) ||
-        !['low', 'medium', 'high'].includes(p.effort)) return unavailable();
-    if (registry) {
-      const provider = registry[p.provider];
-      const rows = provider?.models?.filter(m => m.id === p.route);
-      if (provider?.api !== 'openai-responses' || rows?.length !== 1 || !rows[0].reasoning ||
-          !rows[0].input?.includes('image') || !rows[0].input.includes('text')) return unavailable();
-    }
-  }
+  validateState(state);
+  for (const id of household) validateProfile(state.profiles?.[id], registry);
   return { ...state.profiles[agentId], agentId, revision: state.revision };
 }
 
-export function profileFor(agentId, cfg) {
-  if (process.env.PANTHEON_PROFILE_FILE === undefined || !household.includes(agentId)) return;
-  const file = process.env.PANTHEON_PROFILE_FILE;
-  const state = readPrivate(file);
-  const p = resolveProfile(state, agentId, cfg?.models?.providers);
-  const rows = readPrivate(join(dirname(file), 'connections.json'));
+function verifyInventory(state, rows, p) {
   if (!Array.isArray(rows) || state.tracking?.[p.connectionId] === 'stopped') return unavailable();
   const matches = rows.filter(row => row.id === p.connectionId);
   const aliases = rows.flatMap(row => row.models.filter(model => model.route === p.route));
@@ -49,12 +48,72 @@ export function profileFor(agentId, cfg) {
   return p;
 }
 
+function sharedRoutes(state, registry) {
+  validateState(state);
+  const s = state.shared;
+  if (!['common','individual'].includes(s?.mode) || typeof s.paused !== 'boolean' ||
+      typeof s.calendarEnabled !== 'boolean' || !Array.isArray(s.reserves)) return unavailable();
+  const routes = [s.primary, ...s.reserves];
+  for (const p of routes) {
+    validateProfile(p, registry);
+    if (state.tracking?.[p.connectionId] === 'stopped') return unavailable();
+  }
+  if (new Set(routes.map(p=>p.route)).size !== routes.length) return unavailable();
+  return routes;
+}
+
+const health = Object.create(null);
+const cooldown = {quota:300000, temporary:30000};
+
+export function selectSharedProfile(state, registry, health, now) {
+  const routes = sharedRoutes(state, registry);
+  if (state.shared.paused) return unavailable();
+  for (const p of routes) {
+    const failure = health[p.route];
+    if (failure?.generation === p.generation && failure.until > now) {
+      if (!Object.hasOwn(cooldown, failure.reason)) return unavailable();
+      continue;
+    }
+    return {...p, agentId:'hestia', revision:state.revision};
+  }
+  return unavailable();
+}
+
+export function noteSharedFailure(profile, reason) {
+  if (profile?.agentId !== 'hestia' || !Object.hasOwn(cooldown, reason)) return false;
+  try {
+    const active = profileFor('hestia');
+    if (Object.keys(active).some(k=>active[k] !== profile[k])) return false;
+    health[profile.route] = {reason, generation:profile.generation, until:Date.now()+cooldown[reason]};
+    return true;
+  } catch { return false; }
+}
+
+export function profileFor(agentId, cfg) {
+  const file = process.env.PANTHEON_PROFILE_FILE;
+  if (agentId !== 'hestia' && (file === undefined || !household.includes(agentId))) return;
+  const state = readPrivate(file);
+  const rows = readPrivate(join(dirname(file), 'connections.json'));
+  const registry = cfg?.models?.providers;
+  if (agentId !== 'hestia') return verifyInventory(state, rows, resolveProfile(state, agentId, registry));
+  if (cfg && !registry) return unavailable();
+  // Revocation or invalid inventory is not a reason to try another credential.
+  for (const p of sharedRoutes(state, registry)) verifyInventory(state, rows, p);
+  return selectSharedProfile(state, registry, health, Date.now());
+}
+
+export function sharedStatus(cfg) {
+  try { return profileFor('hestia', cfg).route; } catch { return null; }
+}
+
 // Validate the full candidate with the same registry checks as pinRun. Only
 // this dry run may inspect a fenced revision as if it were already published.
 export function acceptsProfiles(state, cfg) {
   if (!cfg.models?.providers) return false;
   try {
-    resolveProfile({...state, switching:false}, 'zeus', cfg.models.providers);
+    const candidate = {...state, switching:false};
+    resolveProfile(candidate, 'zeus', cfg.models.providers);
+    if (candidate.shared) sharedRoutes(candidate, cfg.models.providers);
     return true;
   } catch { return false; }
 }
@@ -68,6 +127,7 @@ export function admissionProfile(agentId, cfg) {
 
 export function pinRun(params, cfg) {
   const agentId = params.sessionKey?.match(/^agent:([^:]+):/)?.[1] ?? params.agentId;
+  if (params.agentId === 'hestia' && agentId !== 'hestia') return unavailable();
   const profile = profileFor(agentId, cfg);
   if (!profile) return params;
   if (params.agentId && params.agentId !== agentId) return unavailable();

@@ -16,7 +16,7 @@ export type Prompt = (text:string,buttons:Button[])=>Promise<string>;
 type TelegramMessage = { chat?:{type:string;id:number}; from?:{id:number;is_bot?:boolean}; message_id:number;
   text?:string; voice?:unknown; [k:string]:unknown };
 type RegistryCheck = (state:State)=>boolean;
-export type Origin = { message:TelegramMessage; transcript?:string; send:Prompt; account:string; session:string; effective:RegistryCheck };
+export type Origin = { message:TelegramMessage; transcript?:string; send:Prompt; account:string; session:string; effective:RegistryCheck; sharedStatus?:()=>string|null };
 
 export function originalCommand(m:TelegramMessage,owner:string,transcript?:string) {
   if(m.chat?.type!=='private'||String(m.chat.id)!==owner||String(m.from?.id)!==owner||m.from?.is_bot||
@@ -28,6 +28,7 @@ export function originalCommand(m:TelegramMessage,owner:string,transcript?:strin
 }
 type Decision = { id:string; generation:string; prompt:string; expires:number; scope:string };
 type State = { version:1; revision:number; profiles:Record<Agent,Profile>; blocked?:boolean; switching?:boolean;
+  shared?:{mode:'common'|'individual';primary:Profile;reserves:Profile[];paused:boolean;calendarEnabled:boolean};
   labels?:Record<string,string>;
   removing?:Pick<Profile,'connectionId'|'generation'>;
   tracking:Record<string,'tracked'|'hidden'|'stopped'|'ignored'>; pending:Record<string,Decision>; seen:string[] };
@@ -38,7 +39,12 @@ const unknown = 'Уточни подключение, модель и урове
 const failed = 'Переключить не удалось. Сохранены предыдущие настройки.';
 const unavailable = 'Управление временно недоступно. Проверь «Модели» и «Подписки» перед повтором.';
 const stale = 'Кнопка устарела. Авторизация не удалена этой командой.';
-const usage = (s:State,id:string) => all.filter(k=>s.profiles[k].connectionId===id);
+const sharedProfiles = (s:State) => s.shared?[s.shared.primary,...s.shared.reserves]:[];
+function usage(s:State,id:string) {
+  const names=all.filter(k=>s.profiles[k].connectionId===id).map(k=>agents[k]);
+  if(sharedProfiles(s).some(p=>p.connectionId===id))names.push('Гестия');
+  return names;
+}
 const equal = (a:string,b:string) => a.toLowerCase()===b.toLowerCase();
 const identifier = (s:string) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(s) && !Object.hasOwn(Object.prototype,s);
 
@@ -103,7 +109,11 @@ function parse(text:string) {
   if (/^(лимиты|лимиьы|лимиы|kbvbns|\/limits|покажи лимиты)$/.test(cmd)) return {op:'limits',arg:''};
   if (/^(подписки|\/subscriptions|покажи подписки)$/.test(cmd)) return {op:'subscriptions',arg:''};
   if (/^(модели|\/models|покажи модели)$/.test(cmd)) return {op:'models',arg:''};
+  if (/^(?:покажи )?лимиты гестии$/.test(cmd))return {op:'sharedLimits',arg:''};
+  if (/^(пауза гестии|приостанови гестию|возобнови гестию|отключи календарь гестии|включи календарь гестии)$/.test(cmd))return {op:'permission',arg:cmd};
   for (const [op,re] of [
+    ['shared',/^(?:переведи гестию на|пусть гестия работает через) (.+)$/],
+    ['reserves',/^резерв гестии: (.+)$/],
     ['catalog',/^(?:какие модели доступны в|модели в) (.+)$/],
     ['buy',/^(?:я )?купил (.+)$/], ['ignore',/^игнорируй (.+)$/],
     ['hide',/^(?:скрой|убери) (.+?) из лимитов$/],
@@ -143,7 +153,7 @@ export class Controls {
     finally {if(fd!==undefined){closeSync(fd);unlinkSync(lock);}}
   }
 
-  async command(text:string,id:string,owner:()=>boolean,send:Prompt,limits:()=>Promise<string>,effective?:RegistryCheck) {
+  async command(text:string,id:string,owner:()=>boolean,send:Prompt,limits:()=>Promise<string>,effective?:RegistryCheck,sharedStatus?:()=>string|null) {
     const intent=parse(text);
     if (!intent) return;
     return this.locked(owner,async(s,rows)=>{
@@ -154,12 +164,42 @@ export class Controls {
       s.seen=[...s.seen.slice(-127),key];
       publish(this.file,s);
       const label=(p:Profile)=>rows.find(r=>r.id===p.connectionId && r.generation===p.generation)?.name??'подключение недоступно';
-      if(op==='models') return all.map(k=>{
-        const p=s.profiles[k];return `${agents[k]}: ${label(p)} · ${p.model} · ${p.effort}`;
-      }).join('\n');
+      const describe=(p:Profile)=>`${label(p)} · ${p.model} · ${p.effort}`;
+      if(op==='models') {
+        const lines=all.map(k=>`${agents[k]}: ${describe(s.profiles[k])}`);
+        if(s.shared){
+          const route=sharedStatus?.();
+          const active=sharedProfiles(s).find(p=>p.route===route);
+          lines.push(`Гестия: ${s.shared.paused?'пауза':active?describe(active):'недоступно'}`,
+            `Основная: ${describe(s.shared.primary)} (${s.shared.mode==='common'?'общая':'отдельная'})`,
+            `Резерв: ${s.shared.reserves.map(describe).join(', ')||'нет'}`,
+            `Календарь: ${s.shared.calendarEnabled?'включён':'отключён'}`);
+        }
+        return lines.join('\n');
+      }
+      if(op==='sharedLimits') {
+        if(!s.shared)return unavailable;
+        const ids=new Set(sharedProfiles(s).map(p=>p.connectionId));
+        const tracking={...s.tracking};
+        for(const id of Object.keys(tracking))if(!ids.has(id))tracking[id]='hidden';
+        return ['Гестия · лимиты подключений целиком',...report({...s,tracking},rows,await limits().catch(()=>''))].join('\n');
+      }
+      if(op==='permission') {
+        if(!s.shared || !owner())return unavailable;
+        const apply=Reflect.get(globalThis,Symbol.for('pantheon.hestia.controls'));
+        if(typeof apply!=='function')return unavailable;
+        const change={paused:arg.includes('календарь')?s.shared.paused:!arg.startsWith('возобнови'),
+          calendarEnabled:arg.includes('календарь')?arg.startsWith('включи'):s.shared.calendarEnabled};
+        if(await apply(change)!==true || !owner())return unavailable;
+        Object.assign(s.shared,change);
+        s.revision++;
+        publish(this.file,s);
+        if(JSON.stringify(readPrivate(this.file))!==JSON.stringify(s))return unavailable;
+        return `Гестия: ${change.paused?'пауза':'пауза владельца снята'}, календарь ${change.calendarEnabled?'включён':'отключён'}.`;
+      }
       if(op==='subscriptions'||op==='limits') {
         const lines=op==='limits'?report(s,rows,await limits().catch(()=>'')):rows.map(r=>{
-          const used=usage(s,r.id).map(k=>agents[k]).join(', ');
+          const used=usage(s,r.id).join(', ');
           return `${r.name} (${r.id}) · ${s.tracking[r.id]==='tracked'?'в лимитах':'скрыта'} · ${used||'не используется'}`;
         });
         for(const [id,tracking] of Object.entries(s.tracking)) if(tracking==='tracked' && !rows.some(r=>r.id===id))
@@ -167,14 +207,14 @@ export class Controls {
         for(const r of rows) if(!s.tracking[r.id]) lines.push(`Новое подключение: «Отслеживай ${r.name}» или «Игнорируй ${r.name}».`);
         return lines.join('\n').slice(0,3800)||'Нет подключений.';
       }
-      if(op==='switch') return this.switch(s,rows,arg,intent.cmd!,owner,effective);
+      if(op==='switch'||op==='shared'||op==='reserves') return this.switch(s,rows,arg,intent.cmd!,owner,effective,op);
       const matches=named(rows,arg);
       if(!matches.length && ['buy','track'].includes(op))return 'Нет подключения. Нужна серверная интеграция и авторизация у провайдера. Не отправляй ключ в чат.';
       if(matches.length!==1)return unknown;
       const row=matches[0];
       if(op==='catalog') return row.models.map(m=>`${m.model}: ${m.tools && m.images && m.efforts.length ? 'проверена · '+m.efforts.join(', '):'в каталоге, не проверена'}`).join('\n')||'Каталог недоступен.';
       if(op==='buy')return `Подключение есть. Скажи «Отслеживай ${row.name}».`;
-      if(op==='stop' && usage(s,row.id).length) return 'Сначала выбери замену для: '+usage(s,row.id).map(k=>agents[k]).join(', ')+'.';
+      if(op==='stop' && usage(s,row.id).length) return 'Сначала выбери замену для: '+usage(s,row.id).join(', ')+'.';
       for(const [key,d] of Object.entries(s.pending)) if(d.id===row.id)delete s.pending[key];
       if(op==='track') s.tracking[row.id]='tracked';
       else if(op==='stop') s.tracking[row.id]='stopped';
@@ -194,30 +234,58 @@ export class Controls {
     });
   }
 
-  private async switch(s:State,rows:Connection[],arg:string,cmd:string,owner:()=>boolean,effective?:RegistryCheck) {
-    const targets:Agent[]=/^(переведи сенеку|пусть сенека)/.test(cmd)?['seneca']:
+  private async switch(s:State,rows:Connection[],arg:string,cmd:string,owner:()=>boolean,effective:RegistryCheck|undefined,op:string) {
+    const targets:Agent[]=op!=='switch'?[]:/^(переведи сенеку|пусть сенека)/.test(cmd)?['seneca']:
       /^(переведи гермеса|пусть гермес)/.test(cmd)?['main']:/^(зевс|переведи зевса|пусть зевс)/.test(cmd)?['zeus']:all;
-    const effort=arg.match(/(?:^| )(high|medium|low)$/)?.[1];
-    const choice=arg.replace(/(?:^| )(high|medium|low)$/,'').replace(/^astra 6\.3$/,'gpt-6.3-astra');
-    const matches=named(rows,choice);
-    if(matches.length>1)return unknown;
-    const next=structuredClone(s);
-    for(const k of targets) {
-      const old=s.profiles[k];
+    function choose(arg:string,old:Profile):Profile|undefined {
+      const effort=arg.match(/(?:^| )(high|medium|low)$/)?.[1];
+      const choice=arg.replace(/(?:^| )(high|medium|low)$/,'').replace(/^astra 6\.3$/,'gpt-6.3-astra');
+      const matches=named(rows,choice);
+      if(matches.length>1)return;
       const row=matches[0]??rows.find(r=>r.id===old.connectionId && r.generation===old.generation);
-      if(!row || s.tracking[row.id]==='stopped')return unknown;
+      if(!row || s.tracking[row.id]==='stopped')return;
       const model=matches.length?'':choice||old.model;
       const level=effort??old.effort;
       const options=row.models.filter(m=>(!model||equal(m.model,model)) && m.tools && m.images && m.efforts.includes(level));
-      if(options.length!==1)return unknown;
+      if(options.length!==1)return;
       const m=options[0];
-      next.profiles[k]={connectionId:row.id,generation:row.generation,provider:m.provider,model:m.model,route:m.route,effort:level};
+      return {connectionId:row.id,generation:row.generation,provider:m.provider,model:m.model,route:m.route,effort:level};
+    }
+    const next=structuredClone(s);
+    for(const k of targets) {
+      const chosen=choose(arg,s.profiles[k]);
+      if(!chosen)return unknown;
+      next.profiles[k]=chosen;
+    }
+    const changingShared=op!=='switch'||(targets===all&&next.shared?.mode==='common');
+    const checks=targets.map(k=>next.profiles[k]);
+    if(changingShared) {
+      const shared=next.shared;
+      if(!shared)return unavailable;
+      if(op==='reserves') {
+        shared.reserves=[];
+        for(const name of arg==='нет'?[]:arg.split(/\s*,\s*/)) {
+          const chosen=choose(name,shared.primary);
+          if(!chosen)return unknown;
+          shared.reserves.push(chosen);
+        }
+      } else if(op==='shared' && arg!=='общий профиль') {
+        const chosen=choose(arg,shared.primary);
+        if(!chosen)return unknown;
+        shared.mode='individual';shared.primary=chosen;
+      } else {
+        if(!all.every(k=>Object.keys(next.profiles.main).every(key=>
+          next.profiles[k][key as keyof Profile]===next.profiles.main[key as keyof Profile])))return unknown;
+        shared.mode='common';shared.primary={...next.profiles.main};
+      }
+      const routes=sharedProfiles(next);
+      if(new Set(routes.map(p=>p.route)).size!==routes.length)return unknown;
+      checks.push(...routes);
     }
     const verify=async()=>{
-      for(const k of targets) if(!owner() || !await this.adapter('verify',next.profiles[k]))return false;
+      for(const p of checks) if(!owner() || !await this.adapter('verify',p))return false;
       const current=validate(this.inventory());
-      return owner() && effective?.(next)===true && targets.every(k=>{
-        const p=next.profiles[k];
+      return owner() && effective?.(next)===true && checks.every(p=>{
         return current.some(r=>r.id===p.connectionId && r.generation===p.generation && r.models.some(m=>
           m.model===p.model && m.route===p.route && m.provider===p.provider && m.images && m.tools && m.efforts.includes(p.effort)));
       });
@@ -231,7 +299,10 @@ export class Controls {
         delete next.switching;
         publish(this.file,next);
         if(JSON.stringify(readPrivate(this.file))!==JSON.stringify(next))throw Error();
-        return targets.map(k=>`${agents[k]}: ${rows.find(r=>r.id===next.profiles[k].connectionId)!.name} · ${next.profiles[k].model} · ${next.profiles[k].effort}`).join('\n');
+        const describe=(p:Profile)=>`${rows.find(r=>r.id===p.connectionId)!.name} · ${p.model} · ${p.effort}`;
+        const lines=targets.map(k=>`${agents[k]}: ${describe(next.profiles[k])}`);
+        if(changingShared && next.shared)lines.push(`Гестия: ${describe(next.shared.primary)}. Резерв: ${next.shared.reserves.map(describe).join(', ')||'нет'}.`);
+        return lines.join('\n');
       }
     } catch { /* restore the whole prior revision */ }
     s.revision=next.revision+1;

@@ -61,6 +61,12 @@ class ConnectionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.authority.run('verify',self.profile)
 
+    def test_reserve_in_use_even_while_paused(self):
+        self.state.update(removing=self.subject,shared=dict(mode='individual',paused=True,calendarEnabled=False,
+                          primary=self.state['profiles']['main'],reserves=[self.profile]))
+        with self.assertRaises(ValueError):
+            authorize(self.state,self.subject)
+
     def test_remove_requires_consumed_exact_decision_and_idle_profiles(self):
         for change in ({'blocked':True},{'switching':True},{'tracking':{}},{'profiles':{}},{}):
             with self.assertRaises(ValueError):

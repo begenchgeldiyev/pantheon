@@ -8,6 +8,7 @@ import {mkdtempSync, writeFileSync, rmSync, mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {selectSharedProfile} from '../deploy/agent-profiles.mjs';
 
 test('team unavailable cannot draw on personal even with the same model', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'proxy-fixture-'));
@@ -47,7 +48,8 @@ test('team unavailable cannot draw on personal even with the same model', async 
     };
     if(!oauth) config['api-keys']={codex:(enabled?['team','personal']:['personal']).map(name => ({name,
       'base-url':`http://127.0.0.1:${upstream.address().port}`,keys:[{'api-key':name}],
-      models:[{name:model,alias:name==='team'?alias:model,thinking:{levels:['medium','high']}}]}))};
+      models:[{name:model,alias:name==='team'?alias:model,thinking:{levels:['medium','high']}},
+        ...(name==='personal'?[{name:model,alias:'pantheon-reserve',thinking:{levels:['high']}}]:[])]}))};
     if(oauth) for (const name of ['team','personal']) {
       const credential={type:'codex',access_token:name,account_id:name,disabled:name==='team'&&!enabled,
         proxy_url:endpoints[name],plan_type:'self_serve_business_prolite',
@@ -78,9 +80,23 @@ test('team unavailable cannot draw on personal even with the same model', async 
         }
         continue;
       }
-      if(enabled){
+      if(enabled) {
         assert.equal(code,200,text);
         assert.deepEqual(calls,[['Bearer team',model,'high']]);
+        // Simulate the gateway cooldown while both proxy routes are healthy.
+        // The proxy has its own real-time cooldown after a 503 below.
+        const primary={connectionId:'team',generation:'v1',route:alias,model,provider:'proxy',effort:'high'};
+        const reserve={...primary,connectionId:'personal',route:'pantheon-reserve'};
+        const state={version:1,revision:1,shared:{mode:'individual',primary,reserves:[reserve],paused:false,calendarEnabled:true}};
+        const registry={proxy:{api:'openai-responses',models:[alias,reserve.route].map(id=>({id,input:['text','image'],reasoning:true}))}};
+        const health={[alias]:{generation:'v1',reason:'quota',until:10}};
+        for(const [now,account] of [[9,'personal'],[10,'team']]) {
+          const route=selectSharedProfile(state,registry,health,now).route;
+          const [code,text]=await request(route);
+          assert.equal(code,200,JSON.stringify({route,text,calls}));
+          assert.deepEqual(calls.at(-1),['Bearer '+account,model,'high']);
+        }
+        calls.length=0;
         for(status of [503,429]) assert.ok((await request(alias))[0]>=400);
       } else assert.ok(code>=400);
       assert.equal(calls.filter(([id])=>id==='Bearer personal').length,0);

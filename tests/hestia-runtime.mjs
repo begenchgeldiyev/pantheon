@@ -499,6 +499,36 @@ test('media: the original Telegram instruction survives normalization for a phot
   for (const bad of ['0','-1','1.2','2e4',' 123']) assert.ok(!pattern.test(bad));
 });
 
+test('profile: classified quota after a tool changes only the next shared turn',async t=>{
+  const {t:fallback}=await load('model-fallback-runner-B5UxepzI');
+  const {o:FailoverError}=await load('error-CmGjnyNm');
+  const dir=mkdtempSync(join(tmpdir(),'shared-turn-'));
+  t.after(()=>{delete process.env.PANTHEON_PROFILE_FILE;rmSync(dir,{recursive:true});});
+  const file=process.env.PANTHEON_PROFILE_FILE=join(dir,'profiles.json');
+  const primary={connectionId:'test',generation:'one',provider:'fixture',route:'pantheon-astra',model:'astra',effort:'high'};
+  const other={...primary,connectionId:'backup',route:'pantheon-backup'};
+  const profiles={zeus:primary,main:primary,seneca:primary};
+  const shared={mode:'individual',primary,reserves:[other],paused:false,calendarEnabled:true};
+  writeFileSync(file,JSON.stringify({version:1,revision:1,profiles,shared}),{mode:0o600});
+  writeFileSync(join(dir,'connections.json'),JSON.stringify([primary,other].map(p=>({id:p.connectionId,
+    generation:p.generation,models:[{...p,images:true,tools:true,efforts:['high']}]}))),{mode:0o600});
+  const cfg={agents:{entries:{hestia:{},zeus:{}}},models:{providers:{fixture:{api:'openai-responses',
+    models:[primary,other].map(p=>({id:p.route,reasoning:true,input:['text','image']}))}}}};
+  const calls=[];
+  const turn=(agentId,reason)=>fallback({cfg,agentId,provider:'fixture',model:primary.route,skipAuthProfileRuntime:true,
+    run:async(provider,model)=>{
+      calls.push(model);
+      if(reason)throw new FailoverError('fixture',{reason,provider,model});
+      return 'ok';
+    }});
+  await assert.rejects(turn('hestia','auth'));
+  await assert.rejects(turn('hestia','rate_limit'));
+  assert.deepEqual(calls,['pantheon-astra','pantheon-astra']);
+  await turn('hestia');
+  await turn('zeus');
+  assert.deepEqual(calls.slice(2),['pantheon-backup','pantheon-astra']);
+});
+
 test('profile: stale session route is replaced and a missing snapshot prevents a model attempt', async t => {
   const {i: resolve} = await load('agent-scope-config-CnbR1gon');
   const {t: fallback} = await load('model-fallback-runner-B5UxepzI');

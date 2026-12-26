@@ -70,7 +70,7 @@ class GoogleCalendar:
 
     def read(self,key):
         item=self.transport('GET',self.path+'/'+quote(key,safe=''),{},None)
-        row=dict(id=item['id'],etag=item['etag'],cancelled=item.get('status')=='cancelled')
+        row=dict(id=item['id'],etag=item.get('etag'),cancelled=item.get('status')=='cancelled')
         if not row['cancelled']:
             row.update(start=_instant(item['start'],None),end=_instant(item['end'],None),title=item.get('summary'),
                        marker=item.get('extendedProperties',{}).get('private',{}).get('hestiaRequest'))
@@ -191,7 +191,7 @@ def _finish(db,request,status,observed=None):
             revision=cmd['revision']+1
             db.execute('''INSERT INTO owned_events VALUES(?,?,?,?,?,?,?) ON CONFLICT(account,forum,ref)
                 DO UPDATE SET revision=excluded.revision,etag=excluded.etag,cancelled=excluded.cancelled''',
-                (src['account'],src['forum'],ref,revision,observed['id'],observed['etag'],cmd['op']=='calendar.cancel'))
+                (src['account'],src['forum'],ref,revision,observed['id'],observed.get('etag') or '',cmd['op']=='calendar.cancel'))
             outcome=result('ok',ref=ref,revision=revision)
         db.execute('DELETE FROM writes WHERE identity=?',(state._keys(cmd)[0],))
         state.settle_in_transaction(db,cmd,outcome)
@@ -236,13 +236,13 @@ def execute(db, request: dict, provider: CalendarProvider, *, authority) -> dict
                 return _finish(db,request,'denied')
             provider.write(op,key,etag,marker,fields)
         observed=provider.read(key)
-        if not observed or observed['id']!=key or not observed['etag'] or observed['etag']==etag:
+        if not observed or observed['id']!=key:
             return result('unknown')
         if op=='cancel':
             # Only the mapped ID may be retired. Deleted events can lose private metadata.
             if observed.get('cancelled') is not True:
                 return result('unknown')
-        elif (observed.get('marker')!=marker or observed.get('cancelled') or
+        elif (not observed.get('etag') or observed['etag']==etag or observed.get('marker')!=marker or observed.get('cancelled') or
               any(observed.get(k)!=args[k] for k in ('start','end')) or
               (op=='create' and observed.get('title')!=args['title'])):
             return result('unknown')

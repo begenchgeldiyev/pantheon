@@ -216,3 +216,36 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.call(move),dict(status='failed',data={}))
         self.assertFalse(event(self.db,self.scope,ref)['fenced'])
         self.assertEqual(self.provider.writes,['create'])
+
+    def test_denied_reconciliation_does_not_settle_unknown(self):
+        ref=self.call(self.create)['data']['ref']
+        move=self.cmd('move',13,1,ref=ref,start=310,end=410,zone='Asia/Tomsk')
+        self.provider.timeout=True
+        self.assertEqual(self.call(move)['status'],'unknown')
+        self.assertEqual(calendar(self.db,move,lambda _:dict(status='denied',data={}))['status'],'unknown')
+        self.assertTrue(event(self.db,self.scope,ref)['fenced'])
+        self.assertEqual(hestia_calendar.reconcile(self.db,self.scope,1,self.hermes),1)
+        self.assertEqual(event(self.db,self.scope,ref)['start'],310)
+        self.assertEqual(self.provider.writes,['create','move'])
+
+    def test_google_cancel_readback_without_etag(self):
+        item={}
+        writes=[]
+        def transport(method,path,headers,body):
+            if method=='GET':
+                return {'items':[]} if '?' in path else item.copy()
+            writes.append(method)
+            if method=='POST':
+                item.update(body,etag='created')
+            if method=='DELETE':
+                key=item['id']
+                item.clear()
+                item.update(id=key,status='cancelled')
+                raise TimeoutError()
+        self.provider=hermes_calendar.GoogleCalendar('owner@example.org',transport)
+        ref=self.call(self.create)['data']['ref']
+        cancel=self.cmd('cancel',13,1,ref=ref)
+        self.assertEqual(self.call(cancel)['status'],'unknown')
+        self.assertEqual(self.call(cancel)['status'],'ok')
+        self.assertTrue(event(self.db,self.scope,ref)['cancelled'])
+        self.assertEqual(writes,['POST','DELETE'])

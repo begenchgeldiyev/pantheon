@@ -159,6 +159,9 @@ def _dispatch(db,request,op,hermes):
     cmd=request['command']
     try:
         outcome = state.result(hermes(request))
+        # A refused readback says nothing about an earlier provider write.
+        if request['reconcile'] and op!='busy' and outcome['status']=='denied':
+            return result('unknown')
         if op=='busy' and outcome['status']=='ok':
             busy = outcome['data']['busy']
             if not isinstance(busy,list) or not all(type(pair) is list and len(pair)==2 and

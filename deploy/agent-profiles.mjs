@@ -79,14 +79,18 @@ export function selectSharedProfile(state, registry, health, now) {
   return unavailable();
 }
 
-export function noteSharedFailure(profile, reason) {
-  if (profile?.agentId !== 'hestia' || !Object.hasOwn(cooldown, reason)) return false;
+function observeResponse(profile, resolved, status) {
+  // The runner classifies arbitrary local error messages. Only the Responses
+  // transport sees an HTTP result for this verified request. A proxy 503 may
+  // mean missing authorization, so it is intentionally not a fallback signal.
+  if (resolved?.id !== profile.route || resolved.provider !== profile.provider || resolved.api !== 'openai-responses') return;
+  const reason = status === 429 ? 'quota' : [502,504].includes(status) ? 'temporary' : null;
+  if (!reason) return;
   try {
     const active = profileFor('hestia');
-    if (Object.keys(active).some(k=>active[k] !== profile[k])) return false;
+    if (Object.keys(active).some(k=>active[k] !== profile[k])) return;
     health[profile.route] = {reason, generation:profile.generation, until:Date.now()+cooldown[reason]};
-    return true;
-  } catch { return false; }
+  } catch { /* An invalid or revoked profile cannot authorize a switch. */ }
 }
 
 export function profileFor(agentId, cfg) {
@@ -148,7 +152,13 @@ export function profileOptions(attempt, agentId, model, options) {
   const handoff = attempt.pantheonPhotoHandoff;
   if (!profile && !handoff) return options;
   if (profile && (profile.agentId !== agentId || model.id !== profile.route || model.provider !== profile.provider)) return unavailable();
-  return { ...options, ...(profile && { reasoning: profile.effort }), onPayload: async (payload, resolved) => {
+  let verified = false;
+  const response = profile?.agentId === 'hestia' ? {onResponse: (http, resolved) => {
+    if (verified) observeResponse(profile, resolved, http?.status);
+    return options.onResponse?.(http, resolved);
+  }} : {};
+  return { ...options, ...response, ...(profile && { reasoning: profile.effort }), onPayload: async (payload, resolved) => {
+    verified = false;
     const body = await options.onPayload?.(payload, resolved) ?? payload;
     if (profile) verifyAttempt(profile, model, body);
     if (Array.isArray(body.input)) {
@@ -174,6 +184,7 @@ export function profileOptions(attempt, agentId, model, options) {
       body.tools = [];
       delete body.tool_choice;
     }
+    verified = true;
     return body;
   } };
 }

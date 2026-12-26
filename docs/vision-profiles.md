@@ -18,7 +18,7 @@ Use the owner's original private Telegram message to Zeus. «Переведи Г
 
 «Пауза Гестии», «Возобнови Гестию», «Отключи календарь Гестии» and «Включи календарь Гестии» require the private permission handler. The membership pause is independent. Reconcile the profile snapshot against the access store before restart after an interrupted settings change.
 
-Each native turn keeps one verified route. A typed provider rate limit puts that generation on a five-minute cooldown for Hestia; temporary server failures use 30 seconds. The next turn chooses the first eligible route in order. Cooldowns are process-local; expiry or restart permits a fresh primary attempt. Never restart a completed tool call to regenerate an answer. Missing credentials, invalid inventory, denial and arbitrary error text do not authorize a reserve.
+Each native turn keeps one verified route. HTTP 429 on a verified Responses request puts that generation on a five-minute cooldown for Hestia; HTTP 502 and 504 use 30 seconds. HTTP 503 is ambiguous: the proxy can report a missing authorization that way. The next turn chooses the first eligible route in order. Cooldowns are process-local; expiry or restart permits a fresh primary attempt. Never restart a completed tool call to regenerate an answer. Missing credentials, invalid inventory, denial and arbitrary error text do not authorize a reserve.
 
 ## Private state and provider contract
 

@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {profileFor, pinRun, verifyAttempt, profileOptions} from '../deploy/agent-profiles.mjs';
 import * as profiles from '../deploy/agent-profiles.mjs';
 
-test('quota failover returns to primary; invalid routes, permissions and generations never fail over',t=>{
+test('quota failover returns to primary; invalid routes, permissions and generations never fail over',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'shared-profiles-'));
   t.after(()=>{delete process.env.PANTHEON_PROFILE_FILE;rmSync(dir,{recursive:true});});
   const file=process.env.PANTHEON_PROFILE_FILE=join(dir,'profiles.json');
@@ -30,9 +30,16 @@ test('quota failover returns to primary; invalid routes, permissions and generat
   const first=run();
   assert.equal(first.model,p.route);
   assert.deepEqual(first.fallbacksOverride,[]);
-  assert.equal(profiles.noteSharedFailure(first.pantheonProfile,'denied'),false);
+  const observed=[];
+  const options=profileOptions(first,'hestia',models[0],{onResponse:r=>observed.push(r.status)});
+  await options.onResponse({status:429},models[0]); // No verified payload yet.
+  await options.onPayload({model:p.route,reasoning:{effort:'high'}},models[0]);
+  await options.onResponse({status:429},models[1]);
+  await options.onResponse({status:401},models[0]);
+  await options.onResponse({status:503},models[0]); // May mean no authorized proxy account.
   assert.equal(run().model,p.route);
-  assert.equal(profiles.noteSharedFailure(first.pantheonProfile,'quota'),true);
+  await options.onResponse({status:504},models[0]);
+  assert.deepEqual(observed,[429,429,401,503,504]);
   const next=run();
   assert.equal(next.model,reserve.route);
   assert.equal(pinRun({agentId:'zeus'},cfg).model,p.route);

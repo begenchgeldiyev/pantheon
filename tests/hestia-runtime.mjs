@@ -1,6 +1,8 @@
 // Only run in a disconnected namespace with a disposable package and HOME.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, linkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { registerHooks } from 'node:module';
@@ -499,7 +501,7 @@ test('media: the original Telegram instruction survives normalization for a phot
   for (const bad of ['0','-1','1.2','2e4',' 123']) assert.ok(!pattern.test(bad));
 });
 
-test('profile: classified quota after a tool changes only the next shared turn',async t=>{
+test('profile: only a provider response changes the next shared turn, never a local error',async t=>{
   const {t:fallback}=await load('model-fallback-runner-B5UxepzI');
   const {o:FailoverError}=await load('error-CmGjnyNm');
   const dir=mkdtempSync(join(tmpdir(),'shared-turn-'));
@@ -518,15 +520,40 @@ test('profile: classified quota after a tool changes only the next shared turn',
   const turn=(agentId,reason)=>fallback({cfg,agentId,provider:'fixture',model:primary.route,skipAuthProfileRuntime:true,
     run:async(provider,model)=>{
       calls.push(model);
+      if(reason instanceof Error)throw reason;
       if(reason)throw new FailoverError('fixture',{reason,provider,model});
       return 'ok';
     }});
-  await assert.rejects(turn('hestia','auth'));
-  await assert.rejects(turn('hestia','rate_limit'));
-  assert.deepEqual(calls,['pantheon-astra','pantheon-astra']);
+  for(const error of [new Error('rate limit exceeded'),new Error('tool denied: rate limit exceeded'),
+      new Error('local timeout'),'auth','rate_limit']) {
+    await assert.rejects(turn('hestia',error));
+    await turn('hestia');
+    assert.deepEqual(calls.splice(0),['pantheon-astra','pantheon-astra'],String(error));
+  }
+  const {n:complete}=await load('stream-0WvGwhev');
+  const {pinRun,profileOptions}=await load('pantheon-agent-profiles');
+  let status=403;
+  const requests=[];
+  const server=createServer(async(req,res)=>{
+    let body='';for await(const chunk of req)body+=chunk;
+    requests.push(JSON.parse(body).model);
+    res.writeHead(status,{'content-type':'application/json','x-should-retry':'false'});
+    res.end(JSON.stringify({error:{message:'rate limit exceeded'}}));
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>server.close());
+  const model={...cfg.models.providers.fixture.models[0],provider:'fixture',api:'openai-responses',name:'astra',
+    baseUrl:`http://127.0.0.1:${server.address().port}/v1`,contextWindow:200000,maxTokens:8192,
+    cost:{input:0,output:0,cacheRead:0,cacheWrite:0}};
+  for(status of [403,429]) {
+    const run=pinRun({agentId:'hestia'},cfg);
+    const options=profileOptions(run,'hestia',model,{apiKey:'fixture',signal:AbortSignal.timeout(10000)});
+    const result=await complete(model,{messages:[{role:'user',content:'fixture',timestamp:1}]},options);
+    assert.equal(result.stopReason,'error');
+  }
+  assert.deepEqual(requests,['pantheon-astra','pantheon-astra']);
   await turn('hestia');
   await turn('zeus');
-  assert.deepEqual(calls.slice(2),['pantheon-backup','pantheon-astra']);
+  assert.deepEqual(calls,['pantheon-backup','pantheon-astra']);
 });
 
 test('profile: stale session route is replaced and a missing snapshot prevents a model attempt', async t => {

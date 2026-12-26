@@ -94,7 +94,7 @@ def _reserve(db, cmd, op):
         return dict(command=cmd,ref=ref,capability=token,reconcile=bool(previous),epoch=src['epoch'])
 
 
-def _publish(db,cmd,op,ref,outcome,epoch):
+def _publish(db,cmd,op,ref,outcome,epoch,background):
     key,_ = state._keys(cmd)
     scope = access._scope(cmd['source'])
     with state.write(db):
@@ -126,7 +126,8 @@ def _publish(db,cmd,op,ref,outcome,epoch):
             state.change(db,'shared_events','INSERT INTO shared_events VALUES(?,?,?,?,?,NULL) ON CONFLICT(account,forum,ref) '
                        'DO UPDATE SET revision=excluded.revision,detail=excluded.detail,fence=NULL',
                        (*scope,ref,rev,json.dumps(detail)))
-            sync_event(db,previous,dict(detail,account=scope[0],forum=scope[1],ref=ref,revision=rev))
+            sync_event(db,previous,dict(detail,account=scope[0],forum=scope[1],ref=ref,revision=rev),
+                       notice=(op,cmd['source']['topic']) if background else None)
         elif outcome['status']!='conflict':
             state.change(db,'shared_events','UPDATE shared_events SET fence=NULL WHERE fence=?',(key,))
         state.change(db,'calendar_requests','DELETE FROM calendar_requests WHERE identity=?',(key,))
@@ -157,12 +158,12 @@ def reconcile(db,scope,epoch,hermes):
         if op=='busy' or access._scope(cmd['source'])!=access._scope(scope) or not permitted(db,cmd,epoch):
             continue
         request=dict(command=cmd,ref=ref,capability=token,reconcile=True,epoch=epoch)
-        if _dispatch(db,request,op,hermes)['status']=='ok':
+        if _dispatch(db,request,op,hermes,background=True)['status']=='ok':
             completed+=1
     return completed
 
 
-def _dispatch(db,request,op,hermes):
+def _dispatch(db,request,op,hermes,*,background=False):
     cmd=request['command']
     try:
         outcome = state.result(hermes(request))
@@ -180,4 +181,4 @@ def _dispatch(db,request,op,hermes):
             outcome = result('clarify')
     except Exception:
         return result('unknown')
-    return _publish(db,cmd,op,request['ref'],outcome,request['epoch'])
+    return _publish(db,cmd,op,request['ref'],outcome,request['epoch'],background)

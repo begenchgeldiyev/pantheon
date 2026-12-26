@@ -99,7 +99,7 @@ def _schedule(db,key,plan,offsets,now):
         _insert(db,key,plan['topic'],at,expires,plan['title'],plan['ref'],plan['revision'])
 
 
-def sync_event(db,previous,current):
+def sync_event(db,previous,current,*,notice=None):
     if not db.in_transaction:
         raise ValueError('event and reminders require one transaction')
     _init(db)
@@ -117,6 +117,17 @@ def sync_event(db,previous,current):
                'DO UPDATE SET detail=excluded.detail,version=version+1,scheduled_at=excluded.scheduled_at,pruned_at=0',
                (*key,ref,json.dumps(current),now))
     _schedule(db,key,current,json.loads(row[1]) if row and row[1] else None,now)
+    # A background readback has no active turn to announce its result. Retire
+    # stale notices with the revision, including any last pre-transport check.
+    plan='notice:'+ref
+    state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND plan=?',(*key,plan))
+    if notice:
+        op,topic=notice
+        verb={'create':'добавлено','move':'перенесено','cancel':'отменено'}[op]
+        zone=current['zone']
+        local_start=datetime.fromtimestamp(current['start'],ZoneInfo(zone))
+        text=f"Событие {verb}: «{current['title']}», {local_start:%d.%m.%Y %H:%M} ({zone})."
+        _insert(db,key,topic,now,now+86400,text,plan,current['revision'])
 
 
 def _open(db,key,topic):
@@ -124,6 +135,10 @@ def _open(db,key,topic):
 
 
 def _fenced(db,key,plan):
+    if plan and plan.startswith('notice:'):
+        plan=plan[7:]
+        if not access.current(db,dict(account=key[0],forum=key[1]))['calendarEnabled']:
+            return True
     if not plan or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_events'").fetchone():
         return False
     return bool(db.execute('SELECT 1 FROM shared_events WHERE '+KEY+' AND ref=? AND fence IS NOT NULL',(*key,plan)).fetchone())
@@ -138,7 +153,7 @@ def _apply(db,cmd,now,key):
     state._fields(args,fields[op])
     if op=='list':
         rows=db.execute('SELECT ref,revision,topic,at,body,plan FROM reminders WHERE '+KEY+
-                        ' AND submitted=0 AND expires>? ORDER BY at,ref',(*key,now))
+                        " AND submitted=0 AND expires>? AND (plan IS NULL OR plan NOT LIKE 'notice:%') ORDER BY at,ref",(*key,now))
         versions={ref:v for ref,v in db.execute('SELECT ref,version FROM reminder_plans WHERE '+KEY,key)}
         return dict(status='ok',data=dict(items=[dict(ref=r,revision=v,topic=t,at=a,text=b,plan=p)
             for r,v,t,a,b,p in rows if not _fenced(db,key,p)],versions=versions))
@@ -269,7 +284,9 @@ def due(db,scope,now):
         groups={}
         for r,t,a,p,created in rows:
             if _open(db,key,t) and not _fenced(db,key,p):
-                groups.setdefault(None if created!=epoch else t,[]).append((r,t,a))
+                # Each readback gets a separate output receipt in its source topic.
+                group=p if p and p.startswith('notice:') else (None if created!=epoch else t)
+                groups.setdefault(group,[]).append((r,t,a))
         for group,available in groups.items():
             topic=available[0][1] if len({t for _,t,_ in available})==1 else 'general'
             if _open(db,key,topic):
@@ -288,7 +305,8 @@ def due(db,scope,now):
             batch=_batch(db,source,now)
             if batch:
                 bodies=list(dict.fromkeys(b for _,b,_ in batch[1]))
-                text='Напоминаю: '+'; '.join(bodies)
+                notice=any(p and p.startswith('notice:') for _,_,p in batch[1])
+                text=bodies[0] if notice else 'Напоминаю: '+'; '.join(bodies)
                 if len(text)>2000:
                     text='Напоминаю: '+'; '.join(bodies[:5])+f'… Всего напоминаний: {len(bodies)}.'
                 out.append(dict(source=source,text=text))

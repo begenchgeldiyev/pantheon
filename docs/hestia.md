@@ -43,6 +43,12 @@ candidate. Preserve the existing dialogue plugin and owner-only
 the first recovery boot. The scheduler lives in the gateway service; a separate
 cron job or second consumer would be incorrect.
 
+Check the effective Zeus group and DM tool inventory. Rehearse permitted
+reads, edits and writes under the agent's own resolved workspace and private
+memory lookup. The guard rejects file aliases, extra memory roots, custom
+indexes and requests for other corpora. Resolve any incompatible tools or
+index configuration before cutover.
+
 Before first startup create separate empty `0700` directories under
 `$HOME/.local/state/pantheon/` named `hestia` and `hermes-calendar`. For a
 restore, use the matching restored stores instead. Startup prepares the empty
@@ -126,6 +132,9 @@ For each event the verifier derives the required reminder times from its last
 scheduling time and rules. Only a recorded expiry cleanup retires a due row;
 verification long after capture cannot excuse missing work. The verifier also
 checks batch submission evidence. Use the same tzdata as the scheduler.
+When background readback confirms an uncertain calendar change, its source
+topic gets a separate queued notice with local time and zone. It expires after
+24 hours. Revoked access blocks dispatch; a new revision supersedes the notice.
 
 1. Before rollback, pause through Zeus and independently fence forum ingress,
    outgoing transports and scheduler. Drain writers and capture current state.
@@ -169,7 +178,7 @@ Rehearse rollback privately against the exact retained bundle and off-host
 snapshot before switching.
 
 Recorded disconnected run (Node 24.24.0, OpenClaw 2026.12.20, CLIProxyAPI
-8.1.23): both rehearsal configurations validated, 70 staged tests passed
+8.1.23): both rehearsal configurations validated, 71 staged tests passed
 including 15 forum flows, the isolated proxy authority check passed, and the
 patched image suites passed 62 regression and 12 safety cases. All 12 fixture
 lanes passed, including 21 recovery tests with the encrypted restore enabled.

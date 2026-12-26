@@ -126,6 +126,20 @@ test('restart between move and reminder: read back once without a second provide
   const current=await restarted.admit('test',update(403,'А когда напомнишь?'));
   const reminders=(await restarted.invoke(current,'reminder.list',{})).data.items;
   assert.deepEqual(reminders.map(r=>[r.at,r.revision]),[[start,2]]);
+  const notices=await restarted.due();
+  assert.equal(notices.length,1);
+  const [notice]=notices;
+  assert.match(notice.text,/перенесено.*кино/iu);
+  assert.ok(notice.text.includes(zone));
+  assert.ok(!notice.text.includes(event.data.ref));
+  const {deliver}=await load('outbound');
+  const sent=[];
+  const delivery=restarted.delivery(async target=>{sent.push(target);return 'unknown'});
+  const send=()=>deliver(notice.source,[{kind:'text',text:notice.text}],delivery);
+  assert.equal((await send()).status,'unknown');
+  assert.equal((await send()).status,'unknown');
+  assert.deepEqual(sent,[{...scope,topic:'34'}]);
+  assert.deepEqual(await b.due(),[]);
   assert.equal(JSON.parse(readFileSync(join(home,'events'))).etag,'vv');
 });
 

@@ -8,6 +8,8 @@ import hestia_memory as memory
 from hestia_state import open_store
 from hestia_calendar import calendar, event
 import hestia_calendar
+import hestia_jobs as jobs
+import time
 from hermes_calendar import execute
 import hermes_calendar
 
@@ -190,6 +192,35 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(hestia_calendar.reconcile(self.db,self.scope,current['epoch'],self.hermes),1)
         self.assertEqual(event(self.db,self.scope,ref)['revision'],2)
         self.assertEqual(self.provider.writes,['create','move'])
+
+    def test_reconciled_changes_have_separate_current_topic_notices(self):
+        self.provider.timeout=True
+        self.create['args']['kind']='other'
+        self.assertEqual(self.call(self.create)['status'],'unknown')
+        self.assertEqual(hestia_calendar.reconcile(self.db,self.scope,1,self.hermes),1)
+        ref=self.call(self.create)['data']['ref']
+        def notice(verb):
+            now=int(time.time())
+            job,=jobs.due(self.db,self.scope,now)
+            self.assertIn(verb,job['text'])
+            self.assertIn('Кино',job['text'])
+            self.assertNotIn(ref,job['text'])
+            self.assertEqual(jobs.resolve(self.db,job['source'],now)['topic'],'34')
+            return job['source']
+        created=notice('добавлено')
+        move=self.cmd('move',13,1,ref=ref,start=310,end=410,zone='Asia/Tomsk')
+        self.assertEqual(self.call(move)['status'],'unknown')
+        self.assertIsNone(jobs.resolve(self.db,created,int(time.time())))
+        self.assertEqual(hestia_calendar.reconcile(self.db,self.scope,1,self.hermes),1)
+        moved=notice('перенесено')
+        self.assertEqual(self.call(self.cmd('cancel',14,2,ref=ref))['status'],'unknown')
+        self.assertEqual(hestia_calendar.reconcile(self.db,self.scope,1,self.hermes),1)
+        self.assertIsNone(jobs.resolve(self.db,moved,int(time.time())))
+        cancelled=notice('отменено')
+        access.controls(self.db,self.scope,owner_paused=False,calendar_enabled=False)
+        self.assertIsNone(jobs.resolve(self.db,cancelled,int(time.time())))
+        self.assertEqual(jobs.due(self.db,self.scope,int(time.time())),[])
+        self.assertEqual(self.provider.writes,['create','move','cancel'])
 
     def test_reconcile_after_crash_before_hermes_must_not_write(self):
         self.assertEqual(calendar(self.db,self.create,lambda _:None)['status'],'unknown')

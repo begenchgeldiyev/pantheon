@@ -1,8 +1,8 @@
 // Loaded only in the staged gateway. Native policy checks still apply.
 import {a as snapshot} from './runtime-snapshot-CHOx-IX-.mjs';
 import {p as resolveWorkspace} from './agent-scope-config-CnbR1gon.mjs';
-import {realpathSync,statSync} from 'node:fs';
-import {isAbsolute,resolve,sep} from 'node:path';
+import {lstatSync,realpathSync} from 'node:fs';
+import {dirname,isAbsolute,resolve,sep} from 'node:path';
 
 const sharedKey = key => /^agent:hestia:/i.test(String(key ?? '').trim());
 const sharedId = id => String(id ?? '').trim().toLowerCase() === 'hestia';
@@ -15,15 +15,35 @@ export function crossesSharedSession(request, agent, row) {
     (!row.agentId || sharedId(row.agentId)));
 }
 
-function ownFile(workspace, args) {
-  if (!isAbsolute(workspace) || typeof args?.path !== 'string' || 'file_path' in args) return false;
+function ownFile(workspace, args, create=false) {
+  if (!isAbsolute(workspace) || typeof args?.path !== 'string' || !args.path || 'file_path' in args ||
+      /^[~@]|[\0\\]|^\s|\s$/.test(args.path) || args.path.split('/').includes('..')) return false;
   try {
     const root = realpathSync(workspace);
     const file = resolve(root,args.path);
-    if (root !== workspace || !file.startsWith(root+sep) || realpathSync(file) !== file) return false;
-    const stat = statSync(file);
-    return stat.isFile() && stat.nlink === 1;
+    if (root !== workspace || !file.startsWith(root+sep)) return false;
+    // A write may create parents, but must never follow a dangling link.
+    for(let path=file;path!==root;path=dirname(path)) {
+      const stat=lstatSync(path,{throwIfNoEntry:false});
+      if(!stat){if(!create)return false;continue;}
+      if(path===file ? !stat.isFile() || stat.nlink!==1 : !stat.isDirectory())return false;
+    }
+    return true;
   } catch { return false; }
+}
+
+function ownMemory(cfg,agent,name,args) {
+  // The pinned memory tool binds the index to the session agent. A custom
+  // corpus, external index or extra roots need separate isolation evidence.
+  if(!args || cfg.memory?.backend && cfg.memory.backend!=='builtin' ||
+     args.corpus!==undefined && args.corpus!=='memory')return false;
+  for(const entry of [cfg,cfg.agents.defaults,cfg.agents.entries[agent]]){
+    const search=entry?.memory?.search;
+    if(search?.extraPaths?.length || search?.store?.path)return false;
+  }
+  if(name==='memory_get')return Object.keys(args).every(k=>['path','from','lines','corpus'].includes(k)) &&
+    ownFile(resolveWorkspace(cfg,agent),args);
+  return typeof args.query==='string' && Object.keys(args).every(k=>['query','maxResults','minScore','corpus'].includes(k));
 }
 
 function reminder(agent, args) {
@@ -57,7 +77,8 @@ function privateTool(cfg,agent,name,args) {
       const inner = args.id.replace(/^openclaw:core:/,'');
       return inner !== 'dispatch_action' && privateTool(cfg,agent,inner,args.args);
     }
-    case 'read': return ownFile(resolveWorkspace(cfg,agent), args);
+    case 'read': case 'edit': case 'write': return ownFile(resolveWorkspace(cfg,agent),args,name==='write');
+    case 'memory_search': case 'memory_get': return ownMemory(cfg,agent,name,args);
     case 'exec': return reminder(agent,args);
     case 'sessions_send': return /^agent:(zeus|main|seneca):main$/.test(args?.sessionKey) &&
       Object.keys(args).every(k => ['sessionKey','message','timeoutSeconds'].includes(k));

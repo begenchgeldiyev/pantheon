@@ -95,7 +95,8 @@ def check_reminders(db, published, jobs, state):
         raise ValueError('missing shared reminder plans')
     for a,f,r,at,revision,topic,body,expires,batch,submitted in db.execute('''
             SELECT account,forum,plan,at,revision,topic,body,expires,batch,submitted FROM reminders
-            WHERE plan IS NOT NULL AND plan NOT LIKE 'watch:%' AND plan NOT LIKE 'idea:%' '''):
+            WHERE plan IS NOT NULL AND plan NOT LIKE 'watch:%' AND plan NOT LIKE 'idea:%'
+                AND plan NOT LIKE 'notice:%' '''):
         if submitted and batch is None:
             continue  # Retained evidence detached by a later plan revision.
         if expected.pop(((a,f,r),at),None) != (revision,topic,body,expires):

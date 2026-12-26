@@ -243,6 +243,39 @@ test('preserve private workspaces and Telegram routes, refuse path aliases and a
   assert.throws(()=>check({...ctx,agentId:'hestia',sessionKey:sessionKey+'garbage'},null,'hestia','pantheon-hestia',{}),/shared agent boundary/i);
 });
 
+test('Zeus group and DM retain workspace updates and agent-local memory search',async t=>{
+  const {assertSharedTool:check}=await load('pantheon-hestia-runtime');
+  const root=mkdtempSync(join(tmpdir(),'own-tools-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const workspace=join(root,'zeus'),other=join(root,'workspace-hestia');
+  for(const dir of [workspace,other]){
+    mkdirSync(dir);writeFileSync(join(dir,'MEMORY.md'),'fixture');
+  }
+  symlinkSync(other,join(workspace,'outside'));
+  symlinkSync(join(other,'new.md'),join(workspace,'dangling'));
+  linkSync(join(other,'MEMORY.md'),join(workspace,'linked'));
+  const config={agents:{entries:{zeus:{workspace},hestia:{workspace:other}}},bindings:[binding]};
+  for(const sessionKey of ['agent:zeus:main','agent:zeus:telegram:group:-99']){
+    const ctx={agentId:'zeus',sessionKey,config};
+    const use=(tool,args)=>check(ctx,null,tool,null,args);
+    use('write',{path:'MEMORY.md',content:'update'});
+    use('write',{path:'memory/new.md',content:'update'});
+    use('edit',{path:join(workspace,'MEMORY.md'),oldText:'fixture',newText:'new'});
+    use('memory_search',{query:'встреча',maxResults:2});
+    use('dispatch_action',{id:'openclaw:core:memory_get',args:{path:'MEMORY.md',lines:5}});
+    for(const path of ['outside/new.md','dangling','linked','../workspace-hestia/MEMORY.md',join(other,'MEMORY.md')])
+      for(const tool of ['read','write','edit','memory_get'])
+        assert.throws(()=>use(tool,{path}),/shared agent boundary/i);
+    assert.throws(()=>use('write',{path:'MEMORY.md',file_path:join(other,'MEMORY.md')}),/shared agent boundary/i);
+    for(const extra of [{agentId:'hestia'},{path:other},{corpus:'sessions'}])
+      assert.throws(()=>use('memory_search',{query:'встреча',...extra}),/shared agent boundary/i);
+    const unsafe={...config,agents:{...config.agents,defaults:{memory:{search:{extraPaths:[other]}}}}};
+    assert.throws(()=>check({...ctx,config:unsafe},null,'memory_search',null,{query:'a'}),/shared agent boundary/i);
+    const global={...config,memory:{search:{extraPaths:[other]}}};
+    assert.throws(()=>check({...ctx,config:global},null,'memory_search',null,{query:'a'}),/shared agent boundary/i);
+  }
+});
+
 test('native final and queued sending hooks can cancel independently', async t => {
   const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
   setConfig(shared);

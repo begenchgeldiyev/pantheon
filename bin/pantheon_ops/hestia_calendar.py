@@ -105,6 +105,11 @@ def _publish(db,cmd,op,ref,outcome,epoch):
         if outcome['status']=='unknown':
             return outcome
         if op!='busy' and outcome['status']=='ok':
+            if __package__:
+                from .hestia_jobs import sync_event
+            else:
+                from hestia_jobs import sync_event
+            previous = event(db,cmd['source'],ref)
             rev = cmd['revision']+1
             if outcome['data'] != dict(ref=ref,revision=rev):
                 return result('unknown')
@@ -120,6 +125,7 @@ def _publish(db,cmd,op,ref,outcome,epoch):
             db.execute('INSERT INTO shared_events VALUES(?,?,?,?,?,NULL) ON CONFLICT(account,forum,ref) '
                        'DO UPDATE SET revision=excluded.revision,detail=excluded.detail,fence=NULL',
                        (*scope,ref,rev,json.dumps(detail)))
+            sync_event(db,previous,dict(detail,account=scope[0],forum=scope[1],ref=ref,revision=rev))
         elif outcome['status']!='conflict':
             db.execute('UPDATE shared_events SET fence=NULL WHERE fence=?',(key,))
         db.execute('DELETE FROM calendar_requests WHERE identity=?',(key,))

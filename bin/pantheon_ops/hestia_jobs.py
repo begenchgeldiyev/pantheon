@@ -80,6 +80,9 @@ def _insert(db,key,topic,at,expires,body,plan=None,revision=1):
 
 
 def _schedule(db,key,plan,offsets,now):
+    # Keep submission evidence, but detach even submitted members from the
+    # old batch. A final transport check requires the full original membership.
+    db.execute('UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan['ref']))
     db.execute('DELETE FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,plan['ref']))
     if plan['cancelled']:
         return

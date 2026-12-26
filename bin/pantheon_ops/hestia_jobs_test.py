@@ -104,6 +104,21 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(self.call('cancel',15,2,ref=created['ref'])['status'],'ok')
         self.assertIsNone(jobs.resolve(self.db,source,self.now+80))
 
+    def test_submit_then_move_cancel_or_disable_before_transport(self):
+        for action in ('cancel','move','disable'):
+            plan=dict(self.plan,ref=action,title=action)
+            self.sync(None,plan)
+            source=jobs.due(self.db,self.scope,self.now+4400)[0]['source']
+            with write(self.db):
+                self.assertTrue(jobs.submit(self.db,source,self.now+4400))
+            self.assertTrue(jobs.resolve(self.db,source,self.now+4400))
+            if action=='disable':
+                self.assertEqual(self.call('rules',14,1,ref=action,offsets=[])['status'],'ok')
+            else:
+                self.sync(plan,dict(plan,start=self.now+15000,revision=2,cancelled=action=='cancel'))
+            self.assertIsNone(jobs.resolve(self.db,source,self.now+4400))
+            self.assertEqual(jobs.due(self.db,self.scope,self.now+4400),[])
+
     def test_old_batch_never_becomes_current_after_topic_reopens(self):
         self.call('create',at=self.now+10,text='Ключи')
         source=jobs.due(self.db,self.scope,self.now+10)[0]['source']

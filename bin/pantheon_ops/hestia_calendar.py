@@ -88,7 +88,8 @@ def _reserve(db, cmd, op):
                            (key,*access._scope(src),ref))
             token = secrets.token_hex(32)
             # The event fence and submission must survive a crash together.
-            db.execute("INSERT INTO receipts VALUES(?,?,?,'submitted',NULL)",(key,fingerprint,db.worker))
+            db.execute('''INSERT INTO receipts(identity,fingerprint,worker,phase,calendar_ref)
+                          VALUES(?,?,?,'submitted',?)''',(key,fingerprint,db.worker,ref))
             db.execute('INSERT INTO calendar_requests VALUES(?,?,?,?)',(key,ref,token,json.dumps(cmd)))
         return dict(command=cmd,ref=ref,capability=token,reconcile=bool(previous),epoch=src['epoch'])
 

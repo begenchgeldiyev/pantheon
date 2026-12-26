@@ -16,6 +16,7 @@ MIGRATIONS = [(
     '''CREATE TABLE receipts (
          identity TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, worker TEXT NOT NULL,
          phase TEXT NOT NULL CHECK(phase IN ('claimed','submitted','settled')), outcome TEXT,
+         calendar_ref TEXT,
          CHECK((phase='settled') = (outcome IS NOT NULL))
        ) WITHOUT ROWID''',
 )]

@@ -184,7 +184,8 @@ def _begin(db, request, op):
         else:
             provider_id,etag=row[1:3]
         marker=uuid4().hex
-        db.execute("INSERT INTO receipts VALUES(?,?,?,'submitted',NULL)",(key,fingerprint,db.worker))
+        db.execute('''INSERT INTO receipts(identity,fingerprint,worker,phase,calendar_ref)
+                      VALUES(?,?,?,'submitted',?)''',(key,fingerprint,db.worker,ref))
         db.execute('INSERT INTO writes VALUES(?,?,?,?,?,?)',(key,provider_id,etag,marker,start,end))
         return provider_id,etag,marker,False
 

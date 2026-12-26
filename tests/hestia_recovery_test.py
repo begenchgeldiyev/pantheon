@@ -138,6 +138,29 @@ class Recovery(unittest.TestCase):
                 inventory(self.snapshot)
             self.assertTrue(calendar.event(db,self.scope,self.ref)['fenced'])
 
+    def test_creation_lost_before_hermes_is_not_an_unknown_telegram_part(self):
+        with closing(state.open_store(self.shared)) as db, closing(state.open_store(self.private)) as private:
+            epoch = access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)['epoch']
+            create = self.cmd('calendar.create',title='ужин',kind='restaurant',start=700,end=800,zone='Asia/Tomsk')
+            create['source'] = dict(self.origin,message='103',epoch=epoch)
+            request = calendar._reserve(db,create,'create')
+            inventory(self.snapshot)
+            def readback(request):
+                self.assertTrue(request['reconcile'])
+                return hermes.execute(private,request,hermes.GoogleCalendar('fixture',self.fail),authority=db)
+            self.assertEqual(calendar.reconcile(db,self.scope,epoch,readback),0)
+            self.assertEqual(private.execute('SELECT count(*) FROM writes').fetchone(),(0,))
+            self.assertEqual(state.receipt(db,create)['status'],'unknown')
+            self.assertEqual(state.receipt(db,self.output)['status'],'unknown')
+            db.execute('UPDATE calendar_requests SET ref=?',('a'*32,))
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+            db.execute('UPDATE calendar_requests SET ref=?',(request['ref'],))
+            self.assertEqual(db.execute('DELETE FROM calendar_requests WHERE identity=?',
+                                        (state._keys(create)[0],)).rowcount,1)
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+
     def future_cinema(self,db,now):
         move = self.move(db,now+9000)
         provider = hermes.GoogleCalendar('fixture',self.google)
@@ -262,6 +285,7 @@ class Recovery(unittest.TestCase):
                                (self.shared,"UPDATE calendar_requests SET pending=json_set(pending,'$.args.end',800)"),
                                (self.private,'DELETE FROM writes'),
                                (self.private,"DELETE FROM receipts WHERE phase='submitted'"),
+                               (self.private,"UPDATE receipts SET calendar_ref='unrelated' WHERE phase='submitted'"),
                                (self.private,"UPDATE writes SET provider_id='unrelated'")]:
             with self.subTest(sql=sql), tempfile.TemporaryDirectory() as temp:
                 copy = Path(temp)/'capture'
@@ -328,6 +352,10 @@ class Recovery(unittest.TestCase):
             self.assertEqual(calendar.event(db,self.scope,self.ref)['revision'],2)
             self.assertEqual(calendar.reconcile(db,self.scope,epoch,self.fail),0)
         with closing(state.open_store(self.private)) as private:
+            private.execute("UPDATE receipts SET calendar_ref='unrelated' WHERE identity=?",(state._keys(move)[0],))
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+            private.execute('UPDATE receipts SET calendar_ref=? WHERE identity=?',(self.ref,state._keys(move)[0]))
             private.execute('DELETE FROM receipts')
         with self.assertRaises(ValueError):
             inventory(self.snapshot)

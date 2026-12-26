@@ -30,16 +30,21 @@ def check_pending_calendar(db, expected, hestia_calendar, hestia_state):
         raise ValueError('incomplete calendar write evidence')
     fences = {(a,f,r):identity for a,f,r,identity in db.execute(
         'SELECT account,forum,ref,fence FROM shared_events WHERE fence IS NOT NULL')}
-    for identity, ref, raw, phase, fingerprint, remote, remote_fingerprint, outcome in db.execute('''
-            SELECT c.identity,c.ref,c.pending,s.phase,s.fingerprint,h.phase,h.fingerprint,h.outcome
+    # A new event has no fence or provider mapping before Hermes receives it.
+    # The receipt retains its shared reference independently of the command.
+    pending = dict(db.execute('''SELECT identity,calendar_ref FROM main.receipts
+                                 WHERE phase='submitted' AND calendar_ref IS NOT NULL'''))
+    for identity, ref, raw, fingerprint, remote, remote_fingerprint, remote_ref, outcome in db.execute('''
+            SELECT c.identity,c.ref,c.pending,s.fingerprint,h.phase,h.fingerprint,h.calendar_ref,h.outcome
             FROM calendar_requests c JOIN main.receipts s USING(identity)
             LEFT JOIN hermes.receipts h USING(identity)'''):
         cmd = json.loads(raw)
         op = hestia_calendar.validate(cmd)
         src, args = cmd['source'], cmd['args']
         key = (src['account'],src['forum'],ref)
-        if (phase != 'submitted' or hestia_state._keys(cmd) != (identity,fingerprint) or
-                (remote is not None and remote_fingerprint != fingerprint)):
+        if (pending.pop(identity,None) != ref or
+                hestia_state._keys(cmd) != (identity,fingerprint) or
+                (remote is not None and (remote_fingerprint,remote_ref) != (fingerprint,ref))):
             raise ValueError('inconsistent pending calendar request')
         if op == 'busy':
             continue
@@ -59,14 +64,14 @@ def check_pending_calendar(db, expected, hestia_calendar, hestia_state):
             revision = cmd['revision'] + 1
             if json.loads(outcome) == dict(status='ok',data=dict(ref=ref,revision=revision)):
                 expected[key] = (revision,op=='cancel')
-    if writes:
-        raise ValueError('orphaned calendar write')
+    if writes or pending:
+        raise ValueError('orphaned calendar write or request')
     # A provider conflict retires the request but deliberately leaves the
     # event blocked. Only matching final receipts can explain such a fence.
-    for identity in fences.values():
+    for (_,_,ref),identity in fences.items():
         row = db.execute('''SELECT s.outcome FROM main.receipts s JOIN hermes.receipts h
-            USING(identity,fingerprint) WHERE identity=? AND s.phase='settled'
-            AND h.phase='settled' AND s.outcome=h.outcome''',(identity,)).fetchone()
+            USING(identity,fingerprint,calendar_ref) WHERE identity=? AND calendar_ref=? AND s.phase='settled'
+            AND h.phase='settled' AND s.outcome=h.outcome''',(identity,ref)).fetchone()
         if not row or json.loads(row[0]) != hestia_calendar.result('conflict'):
             raise ValueError('orphaned calendar fence')
 
@@ -156,11 +161,11 @@ def shared_tables(root: Path, files: dict) -> dict:
                              for a,f,r,v,detail in db.execute('SELECT account,forum,ref,revision,detail FROM shared_events')}
                 check_reminders(db,published,hestia_jobs,hestia_state)
                 confirmed = set()
-                for outcome, in db.execute('''SELECT h.outcome FROM hermes.receipts h JOIN main.receipts s
-                        USING(identity,fingerprint) WHERE s.phase='settled' AND h.phase='settled' AND s.outcome=h.outcome'''):
+                for ref,outcome in db.execute('''SELECT calendar_ref,h.outcome FROM hermes.receipts h JOIN main.receipts s
+                        USING(identity,fingerprint,calendar_ref) WHERE s.phase='settled' AND h.phase='settled' AND s.outcome=h.outcome'''):
                     receipt = json.loads(outcome)
-                    if receipt['status']=='ok':
-                        confirmed.add((receipt['data']['ref'],receipt['data']['revision']))
+                    if receipt['status']=='ok' and receipt['data']['ref']==ref:
+                        confirmed.add((ref,receipt['data']['revision']))
                 expected = {}
                 for key, event in published.items():
                     if (key[2],1) not in confirmed or (key[2],event['revision']) not in confirmed:

@@ -110,7 +110,9 @@ reuses the command validator and receipt keys to check incomplete operations.
 For example, a pending move must retain the original event fence and the
 matching provider mapping until the private write is reconciled. A newer
 Hermes revision requires the corresponding pending request and success receipt.
-An unresolved fence requires the matching request and submitted receipt; an
+Each submitted calendar receipt retains the shared reference independently
+of the command. Even before Hermes sees a creation, a missing or misbound
+request blocks sealing. An unresolved fence requires a matching request; an
 external conflict remains fenced with matching final receipts on both sides.
 For each event the verifier derives the required reminder times from its last
 scheduling time and rules. Only a recorded expiry cleanup retires a due row;
@@ -162,7 +164,7 @@ Recorded disconnected run (Node 24.24.0, OpenClaw 2026.12.20, CLIProxyAPI
 8.1.23): both rehearsal configurations validated, 70 staged tests passed
 including 15 forum flows, the isolated proxy authority check passed, and the
 patched image suites passed 62 regression and 12 safety cases. All 12 fixture
-lanes passed, including 15 recovery tests with the encrypted restore enabled.
+lanes passed, including 16 recovery tests with the encrypted restore enabled.
 The recorded run used synthetic identities, temporary homes and no external
 network. Repeat it against the release candidate after any relevant change.
 

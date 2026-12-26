@@ -201,12 +201,18 @@ def claim_in_transaction(db: Store, cmd: dict) -> str:
 
 def submit(db: Store, cmd: dict) -> None:
     """Commit once before external I/O. A crash from here on means unknown."""
-    key, fingerprint = _keys(cmd)
     with write(db):
-        changed = db.execute('''UPDATE receipts SET phase='submitted' WHERE identity=? AND fingerprint=?
-            AND phase='claimed' AND worker=?''', (key, fingerprint, db.worker))
-        if not changed.rowcount:
-            raise ValueError('no active claim')
+        submit_in_transaction(db, cmd)
+
+
+def submit_in_transaction(db, cmd):
+    if not db.in_transaction:
+        raise ValueError('no transaction')
+    key, fingerprint = _keys(cmd)
+    changed = db.execute('''UPDATE receipts SET phase='submitted' WHERE identity=? AND fingerprint=?
+        AND phase='claimed' AND worker=?''', (key, fingerprint, db.worker))
+    if not changed.rowcount:
+        raise ValueError('no active claim')
 
 
 def settle(db: Store, cmd: dict, result: dict) -> None:

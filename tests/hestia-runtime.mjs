@@ -544,8 +544,11 @@ test('profile: only a provider response changes the next shared turn, never a lo
   const model={...cfg.models.providers.fixture.models[0],provider:'fixture',api:'openai-responses',name:'astra',
     baseUrl:`http://127.0.0.1:${server.address().port}/v1`,contextWindow:200000,maxTokens:8192,
     cost:{input:0,output:0,cacheRead:0,cacheWrite:0}};
+  const gate=Symbol.for('pantheon.hestia.payload');
+  globalThis[gate]=async ctx=>ctx.runId==='http-fixture' && ctx.sessionKey===sessionKey;
+  t.after(()=>delete globalThis[gate]);
   for(status of [403,429]) {
-    const run=pinRun({agentId:'hestia'},cfg);
+    const run=pinRun({agentId:'hestia',sessionKey,runId:'http-fixture'},cfg);
     const options=profileOptions(run,'hestia',model,{apiKey:'fixture',signal:AbortSignal.timeout(10000)});
     const result=await complete(model,{messages:[{role:'user',content:'fixture',timestamp:1}]},options);
     assert.equal(result.stopReason,'error');

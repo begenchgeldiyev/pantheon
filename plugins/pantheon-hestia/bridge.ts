@@ -1,0 +1,170 @@
+import {execFile} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import {join} from 'node:path';
+import {active,admit,membershipChange} from './admission.ts';
+import {command,result,type Access,type Data,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
+import {topicContext} from './context.ts';
+import {Plans,type Message} from './plans.ts';
+import {deliver,type DeliveryIO} from './outbound.ts';
+import {historicalRate} from './rates.ts';
+import {searchPublic,type PublicCriteria} from './research.ts';
+
+export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>};
+type RPC=(request:Record<string,unknown>)=>Promise<any>;
+type Search={search:(query:string)=>Promise<unknown[]>};
+type Source=Origin|JobRef;
+const denied:Result={status:'denied',data:{}};
+const now=()=>Math.floor(Date.now()/1000);
+export const operations=['context','clock','memory.add','memory.correct','memory.forget','calendar.busy',
+  'calendar.list','budget.list','watch.list',
+  'reminder.create','reminder.change','reminder.list','reminder.cancel','reminder.rules',
+  'watch.start','watch.stop','watch.change','budget.add','budget.correct','budget.delete','budget.totals'] as const;
+type Operation=typeof operations[number];
+const writes=['calendar.create','calendar.move','calendar.cancel'] as const;
+const reserved=['actor','account','forum','topic','source','update','epoch','message','grant','policy','scope',
+  'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote'];
+
+export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
+  if(!/^[a-f0-9]{64}$/.test(key))throw Error('Missing private key');
+  return request=>new Promise((resolve,reject)=>{
+    const data=JSON.stringify(request);
+    const media=request.action==='decode';
+    const fail=()=>reject(Error('Shared helper unavailable'));
+    if(Buffer.byteLength(data)>(media?46*1024**2:65536))return fail();
+    const child=execFile(join(home,'hestia/pantheon-hestia'),[],{cwd:home,env:{HOME:home,PATH:path,PYTHONDONTWRITEBYTECODE:'1'},
+      timeout:media?70000:50000,maxBuffer:media?64*1024**2:1024**2,encoding:'utf8'},(error,stdout)=>{
+      if(error)return fail();
+      try {resolve(JSON.parse(stdout))} catch {fail()}
+    });
+    child.stdin!.on('error',fail).end(key+'\n'+data);
+  });
+}
+
+export class Bridge {
+  private rpc:RPC;
+  private settings!:Settings;
+  private turns=new WeakMap<TrustedTurn,Message>();
+  private plans=new Plans();
+  private rate:ReturnType<typeof historicalRate>;
+  scope!:Scope;
+  constructor(rpc:RPC,rate:Parameters<typeof historicalRate>[0]=async()=>null){
+    this.rpc=rpc;this.rate=historicalRate(rate);
+  }
+  private call(action:string,params:object={}) {return this.rpc({...params,action,scope:this.scope})}
+  async setup(settings:Settings):Promise<Access> {
+    this.settings=structuredClone(settings);
+    this.scope=Object.freeze({account:settings.account,forum:settings.forum});
+    return this.call('setup',{pair:settings.pair,bot:settings.bot});
+  }
+  grant():Promise<Access>{return this.call('grant')}
+  async check(observe:()=>Promise<{count:number;members:string[]}>):Promise<Access>{
+    const ticket=await this.call('begin');
+    const data=await observe().catch(()=>null);
+    const grant=await this.call('observe',{evidence:data?{...data,kind:'snapshot',ticket}:{kind:'unavailable',ticket}});
+    if(active(grant))for(const [topic,name] of Object.entries(this.settings.topics))
+      await this.call('topic',{topic,name,sequence:0,opened:true});
+    return grant;
+  }
+  async controls(change:{paused:boolean;calendarEnabled:boolean}) {
+    const {paused,calendarEnabled}=change;
+    const saved=await this.call('controls',{paused,calendarEnabled});
+    return saved.ownerPaused===paused && saved.calendarEnabled===calendarEnabled;
+  }
+  async admit(account:string,update:Record<string,unknown>):Promise<TrustedTurn|null> {
+    const input={account,update};
+    const evidence=membershipChange(input,this.scope);
+    if(evidence){await this.call('observe',{evidence});return null}
+    const grant=await this.grant();
+    const msg=update.message as Message & Record<string,any>;
+    const closure=msg?.forum_topic_closed||msg?.general_forum_topic_hidden;
+    const origin=admit(input,closure?{...grant,membershipPaused:false,ownerPaused:false}:grant);
+    if(!origin || !Number.isSafeInteger(msg.date))return null;
+    const {topic}=origin;
+    const sequence=Number(origin.message);
+    const name=msg.forum_topic_created?.name??msg.forum_topic_edited?.name;
+    const reopened=msg.forum_topic_reopened||msg.general_forum_topic_unhidden;
+    if(closure||name||reopened){
+      this.plans.observe(origin,msg);
+      await this.call('topic',{topic,sequence,name,opened:closure?false:reopened||msg.forum_topic_created?true:undefined});
+      return null;
+    }
+    if(topic!=='general')await this.call('discover',{topic,sequence});
+    if(await this.call('admit',{source:origin})!==true)return null;
+    this.plans.observe(origin,msg);
+    const sessionKey=`agent:hestia:telegram:group:${origin.forum}:topic:${topic==='general'?'1':topic}`;
+    const turn=Object.freeze({origin:Object.freeze(origin),sessionKey});
+    this.turns.set(turn,structuredClone(msg));
+    return turn;
+  }
+  close(turn:TrustedTurn){this.turns.delete(turn)}
+  async current(turn:TrustedTurn){return this.turns.has(turn)&&!!await this.call('resolve',{source:turn.origin})&&this.turns.has(turn)}
+  private async execute(turn:TrustedTurn,op:string,input:Data):Promise<Result>{
+    if(!this.turns.has(turn)||!input || Object.getPrototypeOf(input)!==Object.prototype ||
+       Object.keys(input).some(k=>reserved.includes(k)))return denied;
+    const {revision=0,...args}=structuredClone(input);
+    const item=typeof args.ref==='string'?args.ref:'first';
+    const cmd=command({v:1,source:turn.origin,op,item,revision,args});
+    if(!await this.current(turn))return denied;
+    const quote=(op==='budget.add'||op==='budget.correct')&&!args.rate?
+      await this.rate(args.currency as string,args.date as string):undefined;
+    if(!this.turns.has(turn))return denied;
+    const outcome=result(await this.call('invoke',{command:cmd,quote}));
+    if(op==='context' && outcome.status==='ok') {
+      const {facts}=topicContext(turn.origin,outcome.data.facts as Parameters<typeof topicContext>[1]);
+      return {status:'ok',data:{facts,...this.plans.context(turn.origin)}};
+    }
+    return outcome;
+  }
+  async invoke(ctx:TrustedTurn|JobRef,op:Operation,args:Data):Promise<Result>{
+    if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx))return denied;
+    try {
+      if(op==='watch.start') {
+        const msg=this.turns.get(ctx)!;
+        if(msg.quote || !/^(?:гестия[, ]+)?(?:следи|отслеживай|проверяй|сообщи когда|уведоми)\s/iu.test(msg.text?.trim()??''))return denied;
+        const criteria=args.criteria as PublicCriteria;
+        if(!criteria.subjects.every(id=>Object.hasOwn(this.settings.terms,id)))return denied;
+      }
+      return await this.execute(ctx,op,args);
+    } catch {return {status:'unknown',data:{}}}
+  }
+  async plan(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
+    if(!writes.includes(op)||!await this.current(turn))return denied;
+    const decision=await this.plans.decide(turn.origin,this.turns.get(turn)!,await this.grant(),
+      op.split('.')[1] as 'create'|'move'|'cancel',args,
+      text=>deliver(turn.origin,[{kind:'text',text}],io),ref=>this.call('event',{source:turn.origin,ref}));
+    if(decision!=='allow')return {status:decision,data:{}};
+    return this.execute(turn,op,args);
+  }
+  async search(turn:TrustedTurn,criteria:PublicCriteria,provider:Search):Promise<Result>{
+    const sources=await searchPublic(criteria,{allowed:()=>this.current(turn),
+      publicTerms:new Map(Object.entries(this.settings.terms)),search:q=>provider.search(q)});
+    return sources.length?{status:'ok',data:{sources}}:{status:'clarify',data:{}};
+  }
+  async poll(provider:Search){
+    for(const {criteria,source} of await this.call('polls')){
+      let raw:any[]=[];
+      const sources=await searchPublic(criteria,{allowed:()=>this.call('pollCurrent',{source}),
+        publicTerms:new Map(Object.entries(this.settings.terms)),search:async q=>raw=await provider.search(q)}).catch(()=>[]);
+      const row=sources.length?raw.find(r=>r?.url===sources[0].url):undefined;
+      await this.call('report',{source,observation:row?{url:row.url,value:row.value}:{}});
+    }
+  }
+  due():Promise<{source:JobRef;text:string}[]>{return this.call('due')}
+  reconcile(){return this.call('reconcile')}
+  suggest(epoch:number,idea:Data){return this.call('suggest',{epoch,idea})}
+  decode(source:Origin,mime:string,data:string){return this.call('decode',{source,mime,data})}
+  delivery(send:DeliveryIO['send']):DeliveryIO {
+    const pending=new WeakMap<Source,object>();
+    return {send,grant:()=>this.grant(),resolve:source=>this.call('resolve',{source}),
+      claim:async(source,index,part,target)=>{
+        const packet={worker:randomBytes(32).toString('hex'),command:command({v:1,source,op:'output',item:`part:${index}`,
+          revision:0,args:{part,topic:target.topic}})};
+        const claim=await this.call('claim',packet);
+        if(claim!=='claimed')return result(claim);
+        pending.set(source,packet);return 'claimed';
+      },
+      submit:async source=>await this.call('submit',pending.get(source))===true,
+      settle:async(source,_,outcome)=>{await this.call('settle',{...pending.get(source),outcome});pending.delete(source)},
+    };
+  }
+}

@@ -1,0 +1,78 @@
+import {test,expect} from 'bun:test';
+import {Bridge} from './bridge.ts';
+
+const origin={account:'test',forum:'-100111',actor:'11',message:'23',update:'24',topic:'general',epoch:1};
+const turn={origin,sessionKey:'agent:hestia:telegram:group:-100111:topic:1'};
+
+test('tool cannot choose identity, pass a job, overwrite policy or select a binary',async()=>{
+  const bridge=new Bridge(async()=>{throw Error('unexpected RPC')});
+  for(const key of ['actor','update','epoch','source','helper','sessionKey','item','path','topic','capability']) {
+    expect(await bridge.invoke(turn,'reminder.list',{[key]:'11'})).toEqual({status:'denied',data:{}});
+  }
+  expect((await bridge.invoke({...turn},'reminder.list',{})).status).toBe('denied');
+  for(const op of ['configure','controls','settle','send','__proto__','exec'])
+    expect((await bridge.invoke(turn,op as never,{})).status).toBe('denied');
+});
+
+test('missing dependency blocks activation before publishing admission',async()=>{
+  const {start}=await import('./index.ts');
+  await expect(start({} as never,{} as never)).rejects.toThrow();
+  expect(Reflect.get(globalThis,Symbol.for('pantheon.telegram.admission'))).toBeUndefined();
+});
+
+test('Telegram adapter verifies all three identities and preserves explicit topic on outbound requests',async()=>{
+  const {Providers}=await import('./providers.ts');
+  const calls:any[]=[];
+  const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'}};
+  const fetcher=async(url:string,options:any)=>{
+    const body=JSON.parse(options.body);calls.push({url,body});
+    const value=url.endsWith('getChatMemberCount')?3:url.endsWith('getChatMember')?
+      {status:body.user_id===33?'administrator':'member',user:{id:body.user_id,is_bot:body.user_id===33}}:
+      {message_id:4,chat:{id:-100111},message_thread_id:34};
+    return Response.json({ok:true,result:value});
+  };
+  const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'abc',voice:'female'},fetcher);
+  expect((await p.check()).members.sort()).toEqual(['11','22','33']);
+  expect(await p.send({...settings,topic:'34'},{kind:'text',text:'чай'})).toEqual({sent:4});
+  expect(calls.at(-1).body).toEqual({chat_id:'-100111',message_thread_id:34,text:'чай'});
+  expect(await p.send({...settings,forum:'-100222',topic:'34'},{kind:'text',text:'чай'})).toBe('failed');
+});
+
+test('real service and Telegram adapters isolate credentials, files and voice, reject missing capabilities',async()=>{
+  const {Providers}=await import('./providers.ts');
+  const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'}};
+  const cap={search:true,historicalRates:true,transcription:true,watchValues:true,voices:[{id:'v',gender:'female',distinct:true}]};
+  const quote={date:'2026-01-03',currency:'USD',amount:'88',nominal:1,source:'test'};
+  const f=async(url:string,options:RequestInit)=>{
+    expect(options.redirect).toBe('error');
+    const auth=new Headers(options.headers).get('authorization');
+    const method=url.split('/').at(-1)!;
+    if(url.startsWith('https://example.org/v1/')){
+      expect(auth).toBe('Bearer token');
+      const data=JSON.parse(String(options.body));
+      if(method==='rate')expect(data).toEqual({currency:'USD',date:'2026-01-03'});
+      if(method==='speech')expect(data).toEqual({text:'чай',voice:'v'});
+      if(method==='search')expect(data).toEqual({query:'чай'});
+      return Response.json(({capabilities:cap,rate:quote,speech:{audio:btoa('OggSdata')},transcribe:{text:'чай'},search:{results:[1]}} as any)[method]);
+    }
+    expect(auth).toBeNull();
+    expect(url.startsWith('https://api.telegram.org/')).toBeTrue();
+    if(method==='f.jpg')return new Response('photo');
+    if(method==='sendVoice'){
+      const form=options.body as FormData;
+      expect(form.get('message_thread_id')).toBe('34');
+      expect(await (form.get('voice') as Blob).text()).toBe('OggSdata');
+    }
+    return Response.json({ok:true,result:({getMe:{id:33,can_read_all_group_messages:true},
+      getChat:{id:-100111,is_forum:true,type:'supergroup'},getFile:{file_id:'a',file_path:'photo/f.jpg'},
+      sendVoice:{chat:{id:-100111},message_thread_id:34,message_id:7},setMessageReaction:true} as any)[method]});
+  };
+  const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'token',voice:'v'},f);
+  expect(await p.ready()).toBeTrue();cap.voices[0].distinct=false;expect(await p.ready()).toBeFalse();
+  expect(await p.rate('USD',quote.date)).toEqual(quote);
+  expect(await p.search('чай')).toEqual([1]);
+  expect(await p.read('a')).toBe(btoa('photo'));
+  expect(await p.transcribe('YQ==')).toBe('чай');
+  expect(await p.send({...origin,topic:'34'},{kind:'voice',ref:'v'},await p.synthesize('чай'))).toEqual({sent:7});
+  expect(await p.send(origin,{kind:'reaction',emoji:'👍'})).toBe('sent');
+});

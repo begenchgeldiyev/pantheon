@@ -1,0 +1,120 @@
+import {openSync,closeSync,constants,fstatSync,readFileSync,realpathSync} from 'node:fs';
+import {homedir} from 'node:os';
+import {join} from 'node:path';
+import type {Settings} from './bridge.ts';
+import type {DeliveryIO,Part} from './outbound.ts';
+
+type Secrets={telegram:string;service:string;token:string;voice:string};
+const unavailable=():never=>{throw Error('Shared provider unavailable')};
+export function privateText(file:string){
+  if(realpathSync(file)!==file)return unavailable();
+  const fd=openSync(file,constants.O_NOFOLLOW|constants.O_NONBLOCK|constants.O_RDONLY);
+  try {
+    const stat=fstatSync(fd);
+    if(!stat.isFile()||stat.uid!==process.getuid!()||stat.nlink!==1||(stat.mode&0o777)!==0o600||stat.size>65536)return unavailable();
+    return readFileSync(fd,'utf8').trim();
+  } finally {closeSync(fd)}
+}
+
+async function bytes(response:Response,limit:number) {
+  if(!response.ok||!response.body)return unavailable();
+  const reader=response.body.getReader(),chunks:Buffer[]=[];
+  let length=0;
+  try {
+    for(;;){
+      const {done,value}=await reader.read();if(done)break;
+      length+=value.byteLength;
+      if(length>limit)return unavailable();
+      chunks.push(Buffer.from(value));
+    }
+  } finally {await reader.cancel()}
+  return Buffer.concat(chunks);
+}
+
+// Only the trusted service and Telegram origins are reachable. Search results,
+// page URLs, model arguments and upload names cannot change the destination.
+export class Providers {
+  readonly settings:Settings;
+  private secrets:Secrets;
+  private request:(url:string,options:RequestInit)=>Promise<Response>;
+  constructor(settings:Settings,secrets:Secrets,request=fetch){
+    if(!/^https:\/\/[a-z0-9.-]+$/.test(secrets.service)||!secrets.token||!secrets.voice||
+       !secrets.telegram.startsWith(settings.bot+':')||!settings.topics.general||!Object.keys(settings.terms).length)return unavailable();
+    this.settings=settings;this.secrets=secrets;this.request=request;
+  }
+  static load(){
+    const dir=join(homedir(),'.config/pantheon');
+    return new Providers(JSON.parse(privateText(join(dir,'hestia.json'))),JSON.parse(privateText(join(dir,'hestia.providers'))));
+  }
+  private async post(url:string,body:object,auth=false){
+    const multipart=body instanceof FormData;
+    const response=await this.request(url,{method:'POST',signal:AbortSignal.timeout(30000),redirect:'error',
+      headers:{...(!multipart&&{'Content-Type':'application/json'}),...(auth&&{Authorization:`Bearer ${this.secrets.token}`})},
+      body:multipart?body:JSON.stringify(body)});
+    return JSON.parse((await bytes(response,auth?12*1024**2:1024**2)).toString());
+  }
+  private async telegram(method:string,body:object){
+    const reply=await this.post(`https://api.telegram.org/bot${this.secrets.telegram}/${method}`,body);
+    if(reply.ok!==true)return unavailable();
+    return reply.result;
+  }
+  private service(name:string,body:object){return this.post(`${this.secrets.service}/v1/${name}`,body,true)}
+  async ready(){
+    const [bot,chat,cap]=await Promise.all([this.telegram('getMe',{}),
+      this.telegram('getChat',{chat_id:this.settings.forum}),this.service('capabilities',{})]);
+    return String(bot.id)===this.settings.bot && bot.can_read_all_group_messages===true &&
+      String(chat.id)===this.settings.forum && chat.type==='supergroup' && chat.is_forum===true &&
+      cap.search===true && cap.historicalRates===true && cap.transcription===true && cap.watchValues===true &&
+      cap.voices?.some((v:any)=>v.id===this.secrets.voice&&v.gender==='female'&&v.distinct===true)===true;
+  }
+  async check(){
+    const {pair,bot,forum:chat_id}=this.settings;
+    const count=await this.telegram('getChatMemberCount',{chat_id});
+    const members:string[]=[];
+    if(count===3)for(const id of [...pair,bot]){
+      const row=await this.telegram('getChatMember',{chat_id,user_id:Number(id)});
+      if(String(row.user?.id)===id && row.user.is_bot===(id===bot) &&
+          (id===bot?row.status==='administrator':['member','administrator','creator'].includes(row.status)))members.push(id);
+      else break;
+    }
+    return {count,members};
+  }
+  async read(file_id:string){
+    const file=await this.telegram('getFile',{file_id});
+    if(file.file_id!==file_id || !/^[\w-]+\/[\w-]+\.[a-z0-9]+$/i.test(file.file_path) || file.file_size>32*1024**2)return unavailable();
+    const response=await this.request(`https://api.telegram.org/file/bot${this.secrets.telegram}/${file.file_path}`,
+      {redirect:'error',signal:AbortSignal.timeout(30000)});
+    return (await bytes(response,32*1024**2)).toString('base64');
+  }
+  async search(query:string):Promise<unknown[]>{return (await this.service('search',{query})).results}
+  rate(currency:string,date:string):Promise<unknown>{return this.service('rate',{currency,date})}
+  async transcribe(audio:string):Promise<string>{
+    const {text}=await this.service('transcribe',{audio});
+    return typeof text==='string' && text.length<=32000?text:unavailable();
+  }
+  async synthesize(text:string){
+    const {audio}=await this.service('speech',{text,voice:this.secrets.voice});
+    const file=Buffer.from(audio,'base64');
+    return file.subarray(0,4).toString()==='OggS'?file:unavailable();
+  }
+  async send(target:Parameters<DeliveryIO['send']>[0],part:Part,voice?:Buffer):ReturnType<DeliveryIO['send']>{
+    const {account,forum,topic}=target;
+    if(account!==this.settings.account||forum!==this.settings.forum)return 'failed';
+    const body={chat_id:forum,...(topic!=='general'&&{message_thread_id:Number(topic)})};
+    if(part.kind==='reaction') {
+      if(!target.message)return 'failed';
+      return await this.telegram('setMessageReaction',{chat_id:forum,message_id:Number(target.message),
+        reaction:[{type:'emoji',emoji:part.emoji}]})===true?'sent':'unknown';
+    }
+    let response;
+    if(part.kind==='voice'){
+      if(!voice)return 'failed';
+      const form=new FormData();
+      for(const [k,v] of Object.entries(body))form.set(k,String(v));
+      form.set('voice',new Blob([new Uint8Array(voice)],{type:'audio/ogg'}),'answer.ogg');
+      response=await this.telegram('sendVoice',form);
+    } else response=await this.telegram('sendMessage',{...body,text:part.text});
+    return String(response?.chat?.id)===forum && Number.isSafeInteger(response.message_id) && response.message_id>0 &&
+      String(response.message_thread_id??1)===(topic==='general'?'1':topic)?{sent:response.message_id}:'unknown';
+  }
+}

@@ -13,9 +13,9 @@ import tarfile
 import tempfile
 
 if __package__:
-    from .native_images import ARCHIVE_SHA256, VERSION, patch_openclaw
+    from .native_images import ARCHIVE_SHA256, HELPERS, VERSION, patch_openclaw
 else:
-    from native_images import ARCHIVE_SHA256, VERSION, patch_openclaw
+    from native_images import ARCHIVE_SHA256, HELPERS, VERSION, patch_openclaw
 
 
 PINS_FILE = Path(__file__).with_name("releases.json")
@@ -102,6 +102,11 @@ def stage(artifacts: Path, destination: Path, *, gateway_only: bool = False) -> 
             if os.path.lexists(package / marker):
                 raise ValueError(f"incomplete OpenClaw package lifecycle: {marker}")
         patch_openclaw(package)
+        for name, source in HELPERS.items():
+            path = package / 'dist' / name
+            if (not path.is_file() or path.resolve() != path or path.stat().st_mode & 0o022 or
+                    path.read_bytes() != Path(__file__).with_name(source).read_bytes()):
+                raise ValueError('incomplete or writable gateway boundary')
         if gateway_only:
             (bundle / "releases.json").write_text(json.dumps(pins, indent=2) + "\n")
         else:

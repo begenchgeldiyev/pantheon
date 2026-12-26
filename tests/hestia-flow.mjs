@@ -1,0 +1,247 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {execFileSync,spawnSync} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+
+const scope={account:'test',forum:'-100111'};
+const settings={...scope,pair:['11','22'],bot:'33',topics:{general:'General',34:'Еда'},terms:{tomsk:'Томск'}};
+const now=()=>Math.floor(Date.now()/1000);
+function update(id,text,actor=11,topic=34) {
+  return {update_id:id+40,message:{message_id:id,date:now(),from:{id:actor,is_bot:false},text,
+    chat:{id:-100111,type:'supergroup',is_forum:true},...(topic===1?{}:{message_thread_id:topic,is_topic_message:true})}};
+}
+async function fixture(t) {
+  const home=mkdtempSync(join(tmpdir(),'hestia-flow-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  for(const path of ['.config/pantheon','.local/state/pantheon/hestia','.local/state/pantheon/hermes-calendar'])
+    mkdirSync(join(home,path),{recursive:true,mode:0o700});
+  const key=randomBytes(32).toString('hex');
+  writeFileSync(join(home,'.config/pantheon/hestia.key'),key,{mode:0o600});
+  for(const mode of ['hestia','hermes-calendar','hestia-plugin'])
+    execFileSync('bash',['bin/install-pantheon-helpers',mode,join(home,mode)]);
+  const binary=join(home,'hestia/pantheon-hestia');
+  const load=name=>import(pathToFileURL(join(home,'hestia-plugin',name+'.ts')));
+  const {Bridge,helper}=await load('bridge');
+  const rpc=helper(home,key,process.env.PATH);
+  const bridge=new Bridge(rpc);
+  await bridge.setup(settings);
+  const observe=()=>bridge.check(async()=>({count:3,members:['11','22','33']}));
+  await observe();
+  return {bridge,home,binary,rpc,load,observe};
+}
+
+test('all operations wired: installed helper, authenticated turns, replay, scoped effects and job receipts',async t=>{
+  const {bridge:b,home,binary,load,observe}=await fixture(t);
+  const raw=spawnSync(binary,[],{env:{HOME:home,PATH:process.env.PATH},input:JSON.stringify({action:'controls',paused:true,calendarEnabled:false})});
+  assert.notEqual(raw.status,0);
+  const turn=await b.admit('test',update(1,'Люблю чай'));
+  assert.equal(turn.origin.actor,'11');
+  assert.equal(await b.admit('test',update(1,'повтор')),null);
+  assert.equal((await b.invoke({...turn},'memory.add',{})).status,'denied');
+  const call=(op,args={})=>b.invoke(turn,op,args);
+  const fact=await call('memory.add',{subject:'11',kind:'preference',value:'чай'});
+  assert.equal(fact.status,'ok');
+  const other=await b.admit('test',update(2,'Что купить?',22,1));
+  assert.equal((await b.invoke(other,'context',{})).data.facts[0].value,'чай');
+  assert.equal((await b.invoke(other,'memory.forget',fact.data)).status,'ok');
+  assert.deepEqual((await call('context')).data.facts,[]);
+  const expense={date:'2026-12-24',currency:'RUB',amount:'27.81',purpose:'чай',category:'напитки',completed:true,payer:'22'};
+  const saved=await call('budget.add',expense);
+  assert.equal(saved.status,'ok');
+  assert.deepEqual(await call('budget.add',expense),saved);
+  assert.equal((await call('budget.totals')).data.kopecks,2781);
+  const query=await b.invoke(other,'budget.list',{});
+  assert.equal(query.data.items[0].ref,saved.data.ref);
+  assert.equal(query.data.items[0].purpose,'чай');
+  assert.equal((await call('budget.delete',saved.data)).status,'denied'); // extra pending field
+  const reminder=await call('reminder.create',{text:'Купить чай',at:now()+120});
+  assert.equal((await call('reminder.list')).data.items[0].ref,reminder.data.ref);
+  assert.equal((await call('reminder.cancel',reminder.data)).status,'ok');
+  assert.equal((await call('calendar.create',{title:'подмена'})).status,'denied');
+  const sent=[];
+  const io=b.delivery(async(target,part)=>{sent.push({target,part});return 'sent'});
+  const {deliver}=await load('outbound');
+  for(let i=0;i<2;i++)assert.equal((await deliver(turn.origin,[{kind:'text',text:'ок'}],io)).status,'ok');
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].target.topic,'34');
+  assert.equal(await b.controls({paused:true,calendarEnabled:false}),true);
+  assert.equal((await call('context')).status,'denied');
+  await b.controls({paused:false,calendarEnabled:true});await observe();
+  assert.equal((await call('context')).status,'denied');
+  assert.equal(await b.admit('test',update(4,'гость',44)),null);
+});
+
+test('booking and cancellation require a fresh exact proposal and an original confirmation',async t=>{
+  const {bridge:b,home}=await fixture(t);
+  // Keep the installed Hermes authority, mapping and conditional operations;
+  // only the Google transport is replaced, in the disposable provider process.
+  writeFileSync(join(home,'.config/pantheon/hermes-calendar.id'),'fixture',{mode:0o600});
+  writeFileSync(join(home,'hermes-calendar/pantheon-hermes-calendar'),`#!/usr/bin/python3
+import sys,json
+sys.dont_write_bytecode=True
+from pathlib import Path
+from pantheon_ops import hermes_calendar as adapter
+def fake(method,path,headers,data):
+    store=Path.home()/'events'
+    if '?' in path: return {'items':[]}
+    if method=='GET':return json.loads(store.read_text())
+    row=data if method=='POST' else json.loads(store.read_text())
+    if method!='POST':assert headers['If-Match']==row['etag']
+    row.update(data or {'status':'cancelled'})
+    row['etag']=row.get('etag','')+'v'
+    store.write_text(json.dumps(row))
+    return row
+adapter._google=fake
+adapter.main()
+`);
+  const args={title:'Кино',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk',kind:'cinema'};
+  const admit=async(id,text,actor=11,topic=34,extra={})=>{
+    const u=update(id,text,actor,topic);Object.assign(u.message,extra);return b.admit('test',u);
+  };
+  const first=await admit(101,'Добавь в календарь',11,34,{document:{file_id:'a'}});
+  const sent=[];const io=b.delivery(async(target,part)=>{sent.push(part.text);return {sent:Number(target.message)+1}});
+  assert.equal((await b.plan(first,'calendar.create',args,io)).status,'clarify');
+  assert.match(sent[0],/Кино/);
+  for(const [id,topic,extra] of [[102,1,{}],[103,34,{quote:{text:'да'}}]]) {
+    const turn=await admit(id,'да',22,topic,extra);
+    assert.notEqual((await b.plan(turn,'calendar.create',args,io)).status,'ok');
+  }
+  const yes=await admit(104,'да',22);
+  const created=await b.plan(yes,'calendar.create',args,io);
+  assert.equal(created.status,'ok');
+  const elsewhere=await admit(108,'Когда кино?',22,45);
+  const plans=await b.invoke(elsewhere,'calendar.list',{});
+  assert.equal(plans.data.items[0].ref,created.data.ref);
+  assert.equal(plans.data.items[0].title,'Кино');
+  assert.doesNotMatch(JSON.stringify(plans),/etag|provider|capability/);
+  assert.equal((await b.invoke(yes,'reminder.list',{})).data.items.length,1);
+  const cancel=await admit(105,'Отмени кино');
+  assert.equal((await b.plan(cancel,'calendar.cancel',created.data,io)).status,'clarify');
+  assert.match(sent.at(-1),/Точно отменяем/);
+  assert.notEqual((await b.plan(await admit(106,'да',22),'calendar.cancel',created.data,io)).status,'ok');
+  assert.equal((await b.plan(await admit(107,'да'),'calendar.cancel',created.data,io)).status,'ok');
+  assert.deepEqual((await b.invoke(yes,'reminder.list',{})).data.items,[]);
+});
+
+test('only a new answer after the Telegram question can authorize a still-current booking',async t=>{
+  const {bridge:b}=await fixture(t);
+  const args={title:'Кино',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk',kind:'cinema'};
+  const ask=async id=>{
+    const u=update(id,'Билеты');u.message.document={file_id:'a'};
+    const turn=await b.admit('test',u);
+    const io=b.delivery(async()=>({sent:id+2}));
+    assert.equal((await b.plan(turn,'calendar.create',args,io)).status,'clarify');
+    return io;
+  };
+  const io=await ask(310);
+  const late=await b.admit('test',update(311,'да',22));
+  assert.equal((await b.plan(late,'calendar.create',args,io)).status,'clarify');
+  const current=await b.admit('test',update(313,'да',22));
+  assert.deepEqual((await b.invoke(current,'context',{})).data.proposal,{op:'calendar.create',args});
+  await b.admit('test',update(314,'Нет, другое кино!'));
+  assert.equal((await b.plan(current,'calendar.create',args,io)).status,'clarify');
+  await ask(320);
+  await b.admit('test',update(323,'Нет, другое кино!'));
+  const stale=await b.admit('test',update(324,'да',22));
+  assert.equal((await b.plan(stale,'calendar.create',args,io)).status,'clarify');
+});
+
+test('watch poll, queued job and atomic submission survive a transport timeout',async t=>{
+  const {bridge:b,load}=await fixture(t);
+  const turn=await b.admit('test',update(5,'Следи за билетами'));
+  const criteria={kind:'flights',subjects:['tomsk']};
+  const provider={search:async q=>{
+    assert.equal(q,'авиабилеты Томск');
+    return [{title:'Томск',snippet:'цена',url:'https://example.org/ticket',value:100}];
+  }};
+  assert.equal((await b.search(turn,criteria,provider)).data.sources[0].title,'Томск');
+  const watch=await b.invoke(turn,'watch.start',{criteria,threshold:150,deadline:now()+5000,once:false});
+  assert.equal(watch.status,'ok');
+  assert.equal((await b.invoke(turn,'watch.list',{})).data.items[0].ref,watch.data.ref);
+  await b.poll(provider);
+  const [job]=await b.due();
+  assert.match(job.text,/example.org/);
+  let calls=0;
+  const io=b.delivery(async target=>{calls++;assert.equal(target.topic,'34');throw Error('timeout')});
+  const {deliver}=await load('outbound');
+  const send=()=>deliver(job.source,[{kind:'text',text:job.text}],io);
+  assert.equal((await send()).status,'unknown');
+  assert.equal((await send()).status,'unknown');
+  assert.equal(calls,1);
+  assert.deepEqual(await b.due(),[]);
+});
+
+test('one gateway binds the run before tools, routes media and voice and rejects an expired run',async t=>{
+  const {bridge,load,home}=await fixture(t);
+  const {start}=await load('index');
+  const sent=[],requests=[];
+  let gateway;
+  const provider={settings,check:async()=>({count:3,members:['11','22','33']}),ready:async()=>true,
+    read:async()=>Buffer.from('билет').toString('base64'),search:async()=>[],rate:async()=>null,
+    transcribe:async()=>'',synthesize:async()=>Buffer.from('voice'),send:async(target,part,voice)=>{
+      sent.push({target,part,voice});return 'sent';
+    }};
+  const agent={run:async request=>{requests.push(request);return {runId:request.idempotencyKey,sessionKey:request.sessionKey}}};
+  const root=process.env.PANTHEON_FIXTURE_PACKAGE;
+  const native=name=>import(join(root,'dist',name+'.mjs'));
+  const config={agents:{entries:{main:{default:true},hestia:{workspace:join(tmpdir(),'hestia'),tools:{allow:['hestia']}}}},
+    bindings:[{agentId:'hestia',match:{channel:'telegram',accountId:'test',peer:{kind:'group',id:scope.forum}}}],
+    plugins:{allow:['pantheon-hestia'],load:{paths:[join(home,'hestia-plugin')]},
+      entries:{'pantheon-hestia':{enabled:true,hooks:{allowConversationAccess:true}}}}};
+  if(root){
+    const {O:setConfig,t:clear}=await native('runtime-snapshot-CHOx-IX-');
+    setConfig(config);t.after(clear);
+    const {a:loadPlugins}=await native('loader-runtime-load-D8FR_AcM');
+    const registry=await loadPlugins({config,onlyPluginIds:['pantheon-hestia'],throwOnLoadError:true});
+    assert.ok(registry.services.some(s=>s.pluginId==='pantheon-hestia'),JSON.stringify(registry.diagnostics));
+    assert.ok(registry.typedHooks.some(h=>h.hookName==='agent_end'),JSON.stringify(registry.diagnostics));
+    (await native('hook-runner-global-YRRt-fIR')).o(registry);
+  }
+  gateway=await start(agent,provider,bridge);
+  t.after(()=>gateway.stop());
+  const incoming=root?(await native('pantheon-telegram-boundary')).admitTelegram.bind(null,config):globalThis[Symbol.for('pantheon.telegram.admission')];
+  const input=update(201,'Ответь голосом');
+  input.message.document={mime_type:'text/plain',file_id:'fixture'};
+  assert.equal(await incoming('test',input),false);
+  await gateway.idle();
+  assert.equal(requests.length,1);
+  const [{sessionKey,idempotencyKey:runId,deliver}]=requests;
+  assert.equal(deliver,false);
+  assert.equal(sessionKey,'agent:hestia:telegram:group:-100111:topic:34');
+  const ctx={sessionKey,runId,agentId:'hestia'};
+  const body={input:[{role:'user',content:[{type:'input_text',text:'turn'}]}]};
+  await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,body);
+  assert.match(JSON.stringify(body),/билет/);
+  assert.doesNotMatch(requests[0].message,/билет/);
+  assert.equal(gateway.tool({...ctx,runId:'wrong'}),undefined);
+  let tool=gateway.tool(ctx);
+  if(root){
+    const {t:preflight}=await native('agent-request-preflight-OoV30CtG');
+    const admitted=await preflight({request:requests[0],context:{getRuntimeConfig:()=>config},io:{emitAcceptance:assert.fail}});
+    assert.equal(admitted.runId,runId);
+    const {n:resolveTools}=await native('openclaw-plugin-tools-Bn4p-oTI');
+    const tools=await resolveTools({options:{config,runId,agentSessionKey:sessionKey,pluginToolAllowlist:['hestia']},resolvedConfig:config});
+    const real=tools.find(t=>t.name==='hestia');
+    assert.ok(real,JSON.stringify(tools.map(t=>t.name)));
+    tool=(await native('agent-tools.before-tool-call.wrapper-DYnQlrMz')).s(real,{...ctx,config});
+  }
+  const call=async input=>JSON.parse((await tool.execute('test',input)).content[0].text);
+  assert.equal((await call({op:'context',args:{actor:'22'}})).status,'denied');
+  assert.equal((await call({op:'context',args:{}})).status,'ok');
+  const event={success:true,runId,messages:[{role:'assistant',content:[{type:'text',text:'Привет'}]}]};
+  await gateway.end(event,{...ctx,sessionKey:'agent:zeus:main'});
+  assert.equal(sent.length,0);
+  if(root)await (await native('agent-end-side-effects-C7EoUA4j')).t({event,ctx});
+  else await gateway.end(event,ctx);
+  assert.equal(sent[0].target.topic,'34');
+  assert.equal(sent[0].voice.toString(),'voice');
+  assert.equal((await call({op:'context',args:{}})).status,'denied');
+  await gateway.end(event,ctx);
+  assert.equal(sent.length,1);
+  gateway.stop();
+  assert.equal(globalThis[Symbol.for('pantheon.telegram.admission')],undefined);
+});

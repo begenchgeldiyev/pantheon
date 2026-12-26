@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import sqlite3
 import stat
@@ -273,6 +274,9 @@ class GatewayOnlyRuntimeTest(unittest.TestCase):
             self.assertEqual(package, self.staged_package)
             self.assertFalse(self.bundle.exists())
             (package / "patched").touch()
+            (package / 'dist').mkdir()
+            for name, source in runtime.HELPERS.items():
+                shutil.copyfile(Path(runtime.__file__).with_name(source), package/'dist'/name)
 
         with patch.object(runtime, "patch_openclaw", side_effect=patch_staged) as patch_openclaw:
             runtime.stage(self.artifacts, self.bundle, gateway_only=True)
@@ -285,6 +289,12 @@ class GatewayOnlyRuntimeTest(unittest.TestCase):
         self.assertEqual(json.loads((self.bundle / "releases.json").read_text()),
                          {name: self.pins[name] for name in ("node", "openclaw")})
         self.assertEqual(json.loads(self.pin_file.read_text()), self.pins)
+
+    def test_gateway_only_refuses_missing_shared_boundary(self):
+        with patch.object(runtime, 'patch_openclaw'):
+            with self.assertRaisesRegex(ValueError, 'gateway boundary'):
+                runtime.stage(self.artifacts, self.bundle, gateway_only=True)
+        self.assertFalse(self.bundle.exists())
 
     def test_patch_failure_discards_unpublished_bundle(self):
         def fail_after_partial_patch(package):

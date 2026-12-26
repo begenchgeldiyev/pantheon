@@ -122,6 +122,25 @@ print(json.dumps(value))
     assert json.loads(result.stdout) == {'ask': 'target'}
     install('dialogue-plugin', root/'dialogue-plugin')
     assert sorted(p.name for p in (root/'dialogue-plugin').iterdir()) == sorted(dialogue_files)
+    shared = ['__init__.py', 'hestia_access.py', 'hestia_calendar.py', 'hestia_memory.py', 'hestia_state.py']
+    hestia = shared + ['hestia_bridge.py','hestia_budget.py','hestia_jobs.py','hestia_media.py','hestia_watches.py']
+    package = ['package.json','openclaw.plugin.json'] + [name+'.ts' for name in
+        'index bridge providers plans contracts admission context agreements media outbound rates research scheduler'.split()]
+    for mode, names in [('hestia',hestia), ('hermes-calendar',shared+['hermes_calendar.py']), ('hestia-plugin',package)]:
+        dest=root/mode
+        binary='pantheon-'+mode
+        manifest=names if mode=='hestia-plugin' else [binary]+['pantheon_ops/'+n for n in names]
+        for name in manifest:
+            path=pathlib.Path('plugins/pantheon-hestia' if mode=='hestia-plugin' else 'bin')/name
+            (source/path).parent.mkdir(exist_ok=True,parents=True)
+            if (repo/path).exists(): shutil.copy2(repo/path,source/path)
+        install(mode,dest)
+        assert sorted(str(p.relative_to(dest)) for p in dest.rglob('*') if p.is_file())==sorted(manifest)
+        for name in manifest:
+            assert stat.S_IMODE((dest/name).stat().st_mode)==(0o755 if name==binary else 0o644)
+        marker=dest/manifest[0]; marker.write_text('existing')
+        install(mode,dest,code=2)
+        assert marker.read_text()=='existing'
     assert not native_log.exists(), 'implicit activation/native command'
     assert not list(root.rglob('__pycache__')), 'unexpected runtime artifacts'
 print('OK: passive server/laptop/plugin packaging; installed imports; no activation')

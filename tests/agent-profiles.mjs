@@ -31,12 +31,21 @@ test('quota failover returns to primary; invalid routes, permissions and generat
   assert.equal(first.model,p.route);
   assert.deepEqual(first.fallbacksOverride,[]);
   const observed=[];
-  const options=profileOptions(first,'hestia',models[0],{onResponse:r=>observed.push(r.status)});
+  const hook=Symbol.for('pantheon.hestia.payload');
+  globalThis[hook]=async()=>true;
+  t.after(()=>delete globalThis[hook]);
+  const options=profileOptions({...first,runId:'shared-run'},'hestia',models[0],{onResponse:r=>observed.push(r.status)});
   await options.onResponse({status:429},models[0]); // No verified payload yet.
   await options.onPayload({model:p.route,reasoning:{effort:'high'}},models[0]);
   await options.onResponse({status:429},models[1]);
   await options.onResponse({status:401},models[0]);
   await options.onResponse({status:503},models[0]); // May mean no authorized proxy account.
+  const native={...first,sessionKey:'agent:hestia:telegram:group:-100111:topic:34',runId:'shared-run'};
+  const payload=()=>profileOptions(native,'hestia',models[0],{}).onPayload({model:p.route,reasoning:{effort:'high'},input:[]},models[0]);
+  delete globalThis[hook];
+  await assert.rejects(payload());
+  globalThis[hook]=async(ctx,body)=>{assert.equal(ctx.runId,'shared-run');body.input.push({role:'user'});return true};
+  try {assert.deepEqual((await payload()).input,[{role:'user'}])} finally {delete globalThis[hook]}
   assert.equal(run().model,p.route);
   await options.onResponse({status:504},models[0]);
   assert.deepEqual(observed,[429,429,401,503,504]);

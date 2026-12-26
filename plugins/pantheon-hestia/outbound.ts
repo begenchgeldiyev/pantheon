@@ -12,7 +12,7 @@ export type DeliveryIO = {
   claim:(source:Source,index:number,part:Part,target:Target)=>Promise<'claimed'|Result>;
   submit:(source:Source,index:number,part:Part,target:Target)=>Promise<boolean>;
   settle:(source:Source,index:number,outcome:Result)=>Promise<void>;
-  send:(target:Target,part:Part)=>Promise<'sent'|'failed'|'unknown'>;
+  send:(target:Target,part:Part)=>Promise<'sent'|'failed'|'unknown'|{sent:number}>;
 };
 
 function validPart(part:Part) {
@@ -54,11 +54,13 @@ export async function deliver(source:Source, parts:Part[], io:DeliveryIO):Promis
   try {
     const target = await destination(fixed,io);
     if (!target) return denied;
+    let messageId:number|undefined;
     for (const [index,part] of batch.entries()) {
       const claim = await io.claim(fixed,index,part,target);
       if (claim !== 'claimed') {
         if (claim.status !== 'ok') return claim;
         if (claim.data.sent !== 1) return unknown;
+        if(typeof claim.data.messageId==='number')messageId=claim.data.messageId;
         continue;
       }
       if ((await destination(fixed,io))?.topic !== target.topic) {
@@ -71,12 +73,13 @@ export async function deliver(source:Source, parts:Part[], io:DeliveryIO):Promis
         return denied;
       }
       const status = await io.send(target,part);
-      const outcome:Result = status === 'sent' ? {status:'ok',data:{sent:1}} :
+      messageId=typeof status==='object' && Number.isSafeInteger(status.sent) && status.sent>0?status.sent:undefined;
+      const outcome:Result = status === 'sent' || messageId ? {status:'ok',data:{sent:1,...(messageId && {messageId})}} :
         status === 'failed' ? {status:'failed',data:{}} : unknown;
       await io.settle(fixed,index,outcome);
       if (outcome.status !== 'ok') return outcome;
     }
-    return {status:'ok',data:{sent:batch.length}};
+    return {status:'ok',data:{sent:batch.length,...(batch.length===1 && messageId && {messageId})}};
   } catch {
     // The durable submitted state already fences retries after a transport exception.
     return unknown;

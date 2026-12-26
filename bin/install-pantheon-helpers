@@ -1,12 +1,27 @@
 #!/bin/bash
 # Passive production-file copy only. All destinations must be explicit.
 set -euo pipefail
-usage() { echo 'usage: install-pantheon-helpers server|laptop|portfolio-monitor ABS_BIN_DIR ABS_USER_UNIT_DIR | dialogue ABS_BIN_DIR | plugin|portfolio-plugin|dialogue-plugin ABS_PACKAGE_DIR' >&2; exit 2; }
+usage() { echo 'usage: install-pantheon-helpers server|laptop|portfolio-monitor ABS_BIN_DIR ABS_USER_UNIT_DIR | dialogue|hestia|hermes-calendar ABS_BIN_DIR | plugin|portfolio-plugin|dialogue-plugin|hestia-plugin ABS_PACKAGE_DIR' >&2; exit 2; }
 [ "$#" -ge 2 ] || usage
 MODE="$1"; DEST="$2"; UNITS="${3:-}"
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 EXEC=(); MODULES=(); DATA=(); UNIT_FILES=()
 case "$MODE" in
+  hestia|hermes-calendar)
+    [ "$#" -eq 2 ] || usage
+    MODULES=(__init__.py hestia_state.py hestia_access.py hestia_memory.py hestia_calendar.py)
+    EXEC=("bin/pantheon-$MODE")
+    if [ "$MODE" = hestia ]; then
+      MODULES+=(hestia_bridge.py hestia_budget.py hestia_jobs.py hestia_media.py hestia_watches.py)
+    else
+      MODULES+=(hermes_calendar.py)
+    fi
+    ;;
+  hestia-plugin)
+    [ "$#" -eq 2 ] || usage
+    DATA=(plugins/pantheon-hestia/{index,bridge,plans,providers,admission,agreements,context,contracts,media,outbound,rates,research,scheduler}.ts
+          plugins/pantheon-hestia/{package,openclaw.plugin}.json)
+    ;;
   server)
     [ "$#" -eq 3 ] || usage
     EXEC=(bin/install-remind-wrappers bin/standup-intake bin/pantheon-state bin/pantheon-status bin/pantheon-check)
@@ -56,7 +71,11 @@ for f in "${MODULES[@]}"; do INPUTS+=("bin/pantheon_ops/$f"); done
 for f in "${INPUTS[@]}"; do
   [ -f "$ROOT/$f" ] && [ -r "$ROOT/$f" ] || { echo "install-pantheon-helpers: missing input: $f" >&2; exit 2; }
 done
-install -d -m 755 "$DEST"
+case "$MODE" in
+  hestia|hermes-calendar|hestia-plugin)
+    [[ $(realpath -m -- "$DEST") = "$DEST" ]] && mkdir -m 755 -- "$DEST" || exit 2;;
+  *) install -d -m 755 "$DEST";;
+esac
 for f in "${EXEC[@]}" "${DATA[@]}"; do
   case "$f" in
     bin/remind-impl/*) target="$DEST/remind-impl/$(basename "$f")";;

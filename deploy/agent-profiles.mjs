@@ -184,6 +184,13 @@ export function profileOptions(attempt, agentId, model, options) {
       body.tools = [];
       delete body.tool_choice;
     }
+    if (agentId === 'hestia') {
+      const bind = globalThis[Symbol.for('pantheon.hestia.payload')];
+      const {runId, sessionKey} = attempt;
+      if (!runId || !sessionKey || typeof bind !== 'function' ||
+          await bind({agentId,runId,sessionKey},body)!==true) return unavailable();
+      verifyAttempt(profile, model, body);
+    }
     verified = true;
     return body;
   } };

@@ -19,6 +19,6 @@ jobs:
       - name: Install fixture prerequisites (hosted runner only)
         run: |
           sudo apt-get update
-          sudo apt-get install -y jq bsdextrautils restic
+          sudo apt-get install -y jq bsdextrautils restic bubblewrap python3-pil poppler-utils ffmpeg
       - name: Local fixtures only (no native runtime or activation)
         run: bin/check-fixtures

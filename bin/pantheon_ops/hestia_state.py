@@ -185,11 +185,18 @@ def receipt(db, cmd):
 
 
 def claim(db: Store, cmd: dict) -> str:
-    key, fingerprint = _keys(cmd)
     with write(db):
-        inserted = db.execute('''INSERT INTO receipts(identity,fingerprint,worker,phase)
-            VALUES(?,?,?,'claimed') ON CONFLICT(identity) DO NOTHING''', (key, fingerprint, db.worker))
-        return 'claimed' if inserted.rowcount else receipt(db, cmd)['status']
+        return claim_in_transaction(db, cmd)
+
+
+def claim_in_transaction(db: Store, cmd: dict) -> str:
+    """For local mutations that commit the claim, data and outcome together."""
+    if not db.in_transaction:
+        raise ValueError('no transaction')
+    key, fingerprint = _keys(cmd)
+    inserted = db.execute('''INSERT INTO receipts(identity,fingerprint,worker,phase)
+        VALUES(?,?,?,'claimed') ON CONFLICT(identity) DO NOTHING''', (key, fingerprint, db.worker))
+    return 'claimed' if inserted.rowcount else receipt(db, cmd)['status']
 
 
 def submit(db: Store, cmd: dict) -> None:

@@ -155,6 +155,30 @@ Read the actual ordered images independently. The pinned processor decodes each 
    reconciliation; never replay the write. In a useful owner-facing result,
    distinguish verified, failed and unknown items.
 
+### Shared calendar endpoint (passive)
+
+`pantheon-hermes-calendar` is separate from the owner conversation and
+`pantheon-calendar`. Only the trusted shared helper invokes it, with a single
+bounded JSON request on stdin. The request must match an outstanding submission
+in the shared store, including its private capability, original participant,
+scope, epoch, item, arguments and revision. Never expose the capability, request
+envelope or executable as a model tool. A second call reconciles by readback.
+
+For a separately authorized deployment, the Hermes integration must supply the
+same Google calendar ID in `~/.config/pantheon/hermes-calendar.id` and rotate
+its Google OAuth access token in `~/.config/pantheon/hermes-calendar.token`
+(private files, mode 0600). The adapter uses the Google Calendar v3 events API
+for private request markers and conditional updates. A generic MCP acceptance
+is insufficient. Verify the calendar identity, token renewal, paginated reads,
+conditional writes, cancellation tombstones and readback with an authorized
+test identity before launch. Missing capabilities block activation.
+
+The two private 0700 directories under `~/.local/state/pantheon/` are `hestia`
+and `hermes-calendar`. Only the latter stores remote IDs, ETags and write
+markers. Capture and restore both consistently. Keep affected reminders fenced
+when a conditional write or readback is uncertain. An external edit requires
+operator reconciliation. Never retry by changing the item ID.
+
 ## Telegram shortcuts
 
 For later activation, review the plugin package, the account allowlist and the

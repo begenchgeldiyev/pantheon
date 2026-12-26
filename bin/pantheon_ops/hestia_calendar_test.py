@@ -1,0 +1,218 @@
+from contextlib import closing
+from pathlib import Path
+import tempfile
+import unittest
+
+import hestia_access as access
+import hestia_memory as memory
+from hestia_state import open_store
+from hestia_calendar import calendar, event
+import hestia_calendar
+from hermes_calendar import execute
+import hermes_calendar
+
+
+class Provider:
+    def __init__(self):
+        self.events = {'private':dict(id='private',start=100,end=200,title='PRIVATE',etag='secret')}
+        self.writes = []
+        self.timeout = False
+        self.observed = lambda: None
+
+    def occupied(self, start, end):
+        self.observed()
+        return [e for e in self.events.values() if e['start'] < end and start < e['end'] and not e.get('cancelled')]
+
+    def read(self, key):
+        return self.events.get(key)
+
+    def write(self, op, key, etag, marker, fields):
+        old = self.events.get(key,{})
+        if old.get('etag') != etag:
+            raise RuntimeError('private conflict')
+        self.writes.append(op)
+        self.events[key] = dict(old,**fields,id=key,etag=str(len(self.writes)),marker=marker,cancelled=op=='cancel')
+        if self.timeout:
+            raise TimeoutError('PRIVATE')
+
+
+class CalendarTest(unittest.TestCase):
+    def store(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        return self.enterContext(closing(open_store(path)))
+
+    def setUp(self):
+        self.db,self.private,self.provider = self.store(),self.store(),Provider()
+        self.scope = dict(account='fixture',forum='-100111')
+        access.configure(self.db,self.scope,pair=['123','456'],bot='789')
+        access.observe(self.db,self.scope,dict(kind='snapshot',count=3,members=['123','456','789'],
+                                             ticket=access.begin_check(self.db,self.scope)))
+        self.origin = dict(self.scope,actor='123',message='12',update='21',topic='34',epoch=1)
+        memory.topic(self.db,self.scope,'34',21,name='Еда',opened=True)
+        self.create = self.cmd('create',12,0,start=300,end=400,title='Кино',zone='Asia/Tomsk',kind='cinema')
+
+    def cmd(self, op, msg, revision, **args):
+        return dict(v=1,source=dict(self.origin,message=str(msg)),op='calendar.'+op,item='plan',revision=revision,args=args)
+
+    def hermes(self, request):
+        return execute(self.private,request,self.provider,authority=self.db)
+
+    def call(self, cmd):
+        return calendar(self.db,cmd,self.hermes)
+
+    def test_no_direct_calendar_authority(self):
+        for request in [self.create,dict(command=self.create,reconcile=False)]:
+            self.assertEqual(execute(self.private,request,self.provider,authority=self.db)['status'],'denied')
+        self.assertEqual(self.provider.writes,[])
+
+    def test_uncertain_move_cannot_be_submitted_again(self):
+        ref=self.call(self.create)['data']['ref']
+        move=self.cmd('move',13,1,ref=ref,start=310,end=410,zone='Asia/Tomsk')
+        def drop(*args):
+            self.provider.writes.append('move')
+            raise TimeoutError()
+        self.provider.write=drop
+        for _ in range(2):
+            self.assertEqual(self.call(move)['status'],'unknown')
+        self.assertTrue(event(self.db,self.scope,ref)['fenced'])
+        self.assertEqual(self.provider.writes,['create','move'])
+
+    def test_busy_projection(self):
+        result = self.call(self.cmd('busy',11,0,start=50,end=250))
+        self.assertEqual(result,{'status':'ok','data':{'busy':[[100,200]]}})
+        self.assertNotIn('PRIVATE','\n'.join(self.db.iterdump()))
+        self.assertEqual(self.call(self.cmd('busy',13,0,start=120,end=150))['data'],{'busy':[[120,150]]})
+        self.assertEqual(self.provider.writes,[])
+
+    def test_write_timeout_readback(self):
+        self.provider.timeout = True
+        self.assertEqual(self.call(self.create),{'status':'unknown','data':{}})
+        created = self.call(self.create)
+        self.assertEqual(created['status'],'ok')
+        self.assertEqual(self.call(self.create),created)
+        ref = created['data']['ref']
+        self.assertEqual(set(created['data']),{'ref','revision'})
+        self.assertNotIn(ref,self.provider.events)
+        move = self.cmd('move',13,1,ref=ref,start=310,end=410,zone='Asia/Tomsk')
+        move['source']['actor']='456'
+        self.assertEqual(self.call(move)['status'],'unknown')
+        self.assertTrue(event(self.db,self.scope,ref)['fenced'])
+        self.assertEqual(self.call(self.cmd('cancel',14,1,ref=ref))['status'],'conflict')
+        self.assertEqual(self.call(move)['data'],{'ref':ref,'revision':2})
+        saved = event(self.db,self.scope,ref)
+        self.assertFalse(saved['fenced'])
+        self.assertEqual((saved['start'],saved['title'],saved['kind']),(310,'Кино','cinema'))
+        self.assertEqual(self.provider.writes,['create','move'])
+
+    def test_foreign_event_refused(self):
+        self.assertEqual(self.call(self.cmd('cancel',13,1,ref='private'))['status'],'denied')
+        self.assertEqual(self.call(dict(self.create,args=dict(self.create['args'],calendar='private')))['status'],'denied')
+        self.assertEqual(self.call(dict(self.create,args=dict(self.create['args'],start=150)))['status'],'clarify')
+        self.assertEqual(self.provider.writes,[])
+
+    def test_cancel_revision(self):
+        ref = self.call(self.create)['data']['ref']
+        cancel = self.cmd('cancel',13,1,ref=ref)
+        self.assertEqual(self.call(dict(cancel,revision=2))['status'],'conflict')
+        self.assertEqual(self.call(cancel)['data'],{'ref':ref,'revision':2})
+        self.assertEqual(self.call(cancel)['status'],'ok')
+        self.assertEqual(self.call(self.cmd('cancel',14,2,ref=ref))['status'],'conflict')
+        self.assertEqual(self.provider.writes,['create','cancel'])
+
+    def test_external_change(self):
+        ref = self.call(self.create)['data']['ref']
+        next(e for k,e in self.provider.events.items() if k!='private')['etag']='external'
+        self.assertEqual(self.call(self.cmd('cancel',13,1,ref=ref))['status'],'conflict')
+        self.assertTrue(event(self.db,self.scope,ref)['fenced'])
+        self.assertEqual(self.provider.writes,['create'])
+
+    def test_revoke_after_conflict_check(self):
+        self.provider.observed=lambda: access.controls(self.db,self.scope,owner_paused=False,calendar_enabled=False)
+        self.assertEqual(self.call(self.create)['status'],'denied')
+        self.assertEqual(self.call(self.cmd('busy',14,0,start=1,end=500))['status'],'denied')
+        self.assertEqual(self.provider.writes,[])
+
+    def test_google_adapter_fixed_calendar_pagination_and_conditional_writes(self):
+        calls=[]
+        def transport(method,path,headers,body):
+            calls.append((method,path,headers,body))
+            if method=='GET' and 'pageToken=' not in path:
+                return {'items':[],'nextPageToken':'second'}
+            return {'items':[dict(id='secret',etag='etag',summary='PRIVATE',
+                start={'dateTime':'1970-01-01T00:01:40Z'},end={'dateTime':'1970-01-01T00:03:20Z'})]}
+        provider=hermes_calendar.GoogleCalendar('owner@example.org',transport)
+        self.provider=provider
+        self.assertEqual(self.call(self.cmd('busy',11,0,start=50,end=250))['data'],{'busy':[[100,200]]})
+        self.assertEqual(len(calls),2)
+        fields=dict(start=300,end=400,zone='Asia/Tomsk')
+        provider.write('create','abc',None,'marker',dict(fields,title='Кино'))
+        provider.write('move','abc','etag','move',fields)
+        provider.write('cancel','abc','etag2','cancel',{})
+        self.assertTrue(all(path.startswith('/calendar/v3/calendars/owner%40example.org/events') for _,path,_,_ in calls))
+        self.assertEqual(calls[2][3]['id'],'abc')
+        self.assertEqual(calls[3][0],'PATCH')
+        self.assertEqual(calls[3][2]['If-Match'],'etag')
+        self.assertNotIn('summary',calls[3][3])
+        self.assertEqual(calls[4][2]['If-Match'],'etag2')
+
+    def test_restore_readback_does_not_repeat_a_timed_out_create(self):
+        self.provider.timeout=True
+        self.assertEqual(self.call(self.create)['status'],'unknown')
+        outcome=self.call(dict(self.create,source=dict(self.origin,update='91')))
+        self.assertEqual(outcome['status'],'ok')
+        self.assertEqual(self.provider.writes,['create'])
+
+    def test_incomplete_page_does_not_claim_a_free_slot(self):
+        self.provider=hermes_calendar.GoogleCalendar('owner@example.org',lambda *args:{'error':'PRIVATE'})
+        self.assertEqual(self.call(self.cmd('busy',11,0,start=50,end=250)),dict(status='unknown',data={}))
+
+    def test_calendar_binding_cannot_change_between_calls(self):
+        calls=[]
+        def transport(method,path,headers,body):
+            calls.append(path)
+            return {'items':[]}
+        self.provider=hermes_calendar.GoogleCalendar('owner@example.org',transport)
+        self.assertEqual(self.call(self.cmd('busy',11,0,start=50,end=250))['status'],'ok')
+        self.provider=hermes_calendar.GoogleCalendar('other@example.org',transport)
+        self.assertEqual(self.call(self.cmd('busy',12,0,start=50,end=250))['status'],'denied')
+        self.assertEqual(len(calls),1)
+
+    def test_reconcile_after_lost_response_and_pause(self):
+        ref=self.call(self.create)['data']['ref']
+        move=self.cmd('move',13,1,ref=ref,start=310,end=410,zone='Asia/Tomsk')
+        self.provider.timeout=True
+        self.assertEqual(self.call(move)['status'],'unknown')
+        for paused in [True,False]:
+            access.controls(self.db,self.scope,owner_paused=paused,calendar_enabled=True)
+            self.assertEqual(self.call(move)['status'],'denied')
+        self.assertTrue(event(self.db,self.scope,ref)['fenced'])
+        current=access.current(self.db,self.scope)
+        self.assertEqual(hestia_calendar.reconcile(self.db,self.scope,current['epoch'],self.hermes),1)
+        self.assertEqual(event(self.db,self.scope,ref)['revision'],2)
+        self.assertEqual(self.provider.writes,['create','move'])
+
+    def test_reconcile_after_crash_before_hermes_must_not_write(self):
+        self.assertEqual(calendar(self.db,self.create,lambda _:None)['status'],'unknown')
+        self.assertEqual(hestia_calendar.reconcile(self.db,self.scope,1,self.hermes),0)
+        self.assertEqual(self.provider.writes,[])
+
+    def test_overlap_between_check_and_write(self):
+        nested=[]
+        def intercept():
+            self.provider.observed=lambda:None
+            other=dict(self.create,source=dict(self.origin,message='18',actor='456'))
+            nested.append(self.call(other)['status'])
+        self.provider.observed=intercept
+        self.assertEqual(self.call(self.create)['status'],'ok')
+        self.assertEqual(nested,['clarify'])
+        self.assertEqual(self.provider.writes,['create'])
+
+    def test_lost_read_before_submission_releases_fence(self):
+        ref=self.call(self.create)['data']['ref']
+        move=self.cmd('move',13,1,ref=ref,start=310,end=410,zone='Asia/Tomsk')
+        def unavailable():
+            raise TimeoutError('PRIVATE')
+        self.provider.observed=unavailable
+        self.assertEqual(self.call(move),dict(status='failed',data={}))
+        self.assertFalse(event(self.db,self.scope,ref)['fenced'])
+        self.assertEqual(self.provider.writes,['create'])

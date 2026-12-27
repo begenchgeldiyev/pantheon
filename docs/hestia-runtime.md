@@ -46,6 +46,15 @@ on the exact staged bundle before connecting it to production services.
 | Images and recovery | `tests/native-image-input.mjs` and `tests/native-image-rpc.mjs` cover projection, native attachments, provenance, authority, persistence and history. `tests/hestia-runtime.mjs` additionally checks queue pressure, missing attachments and restart through the session store: a lost photo fails before enqueue and ordinary text resumes once. Gateway login and the enqueue sink are synthetic. |
 | Profiles and proxy | `tests/agent-profiles.mjs`, `tests/household-flow.mjs`, `tests/image-context.mjs`, `tests/proxy-route.mjs` and `tests/proxy-authority.py` check pinned routes, stale generations, provider projection, proxy verification and readback using synthetic credentials. |
 
+The isolated research replay also requires `deploy/zeus-research.mjs`, the
+pinned search runtime, output normalizer, hosted Ollama provider, stream and
+guarded-fetch modules in `deploy/native_images.py`. The async check is scoped
+to the research request and runs after DNS, immediately before dispatch.
+`tests/zeus-fixture.mjs` replaces remote lookup I/O and provides a loopback
+Responses server. `hestia-flow.mjs` uses the real admission and registered tool,
+substituting Hestia's turn facade, Telegram sink and specialized service.
+See [provider and catalogue inputs](hestia.md#one-time-public-questions).
+
 Native modifying hooks alone are insufficient: exceptions may be swallowed.
 The staged guard requires explicit approval for shared outbound payloads even
 with an empty hook registry. The batch replay checks absent, throwing and
@@ -81,6 +90,7 @@ node --experimental-transform-types --test --test-concurrency=2 tests/{hestia-ru
 python3 tests/proxy-authority.py
 node tests/native-image-input.mjs regression --patched
 node tests/native-image-input.mjs safety --patched
+node --experimental-transform-types --test tests/hestia-flow.mjs
 ```
 
 The reference comparison uses the October bundle and matching manifest, without

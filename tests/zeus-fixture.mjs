@@ -67,12 +67,13 @@ export async function researchFixture(t,config){
     delete process.env.PANTHEON_RESEARCH_KEY;delete process.env.CLIPROXY_API_KEY;rmSync(dir,{recursive:true});});
   const {admitTelegram}=await load('pantheon-telegram-boundary');
   f.ask=async()=>{
+    const previous=globalThis[gate];
     const {accountId,peer}=config.bindings[0].match;
     let research;
     globalThis[gate]=async(a,u,r)=>{research=r;return false;};
     try{await admitTelegram(f.cfg,accountId,{message:{chat:{id:Number(peer.id)},text:'forum-canary'}});
       return await research('информация Музей',{sourcesFor,citedAnswer,current:async()=>f.allowed,signal:f.controller.signal});}
-    finally{delete globalThis[gate];}
+    finally{if(previous)globalThis[gate]=previous;else delete globalThis[gate];}
   };
   return f;
 }

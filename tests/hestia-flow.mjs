@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {researchFixture} from './zeus-fixture.mjs';
 
 const scope={account:'test',forum:'-100111'};
 const flight={kind:'flights',subjects:['tomsk']};
@@ -366,7 +367,7 @@ test('observation failures, legacy numbers and replaced rules never produce aler
   await b.poll({observe:async()=>{count++;}});assert.equal(count,3);
 });
 
-test('one gateway binds the run before tools, routes media and voice and rejects an expired run',async t=>{
+async function stagedGateway(t,research=false){
   const {bridge,load,home}=await fixture(t);
   const {start}=await load('index');
   const sent=[],requests=[];
@@ -380,10 +381,12 @@ test('one gateway binds the run before tools, routes media and voice and rejects
   let bound=true,tracking;
   const root=process.env.PANTHEON_FIXTURE_PACKAGE;
   const native=name=>import(join(root,'dist',name+'.mjs'));
-  const config={agents:{entries:{main:{default:true},hestia:{workspace:join(tmpdir(),'hestia'),tools:{allow:['hestia']}}}},
+  let config={agents:{entries:{main:{default:true},zeus:{},hestia:{workspace:join(tmpdir(),'hestia'),tools:{allow:['hestia']}}}},
     bindings:[{agentId:'hestia',match:{channel:'telegram',accountId:'test',peer:{kind:'group',id:scope.forum}}}],
     plugins:{allow:['pantheon-hestia'],load:{paths:[join(home,'hestia-plugin')]},
       entries:{'pantheon-hestia':{enabled:true,hooks:{allowConversationAccess:true}}}}};
+  const search=research?await researchFixture(t,config):undefined;
+  if(search)config=search.cfg;
   if(root){
     const {O:setConfig,t:clear}=await native('runtime-snapshot-CHOx-IX-');
     setConfig(config);t.after(clear);
@@ -411,6 +414,61 @@ test('one gateway binds the run before tools, routes media and voice and rejects
   gateway=await start(agent,provider,bridge);
   t.after(()=>gateway.stop());
   const incoming=root?(await native('pantheon-telegram-boundary')).admitTelegram.bind(null,config):globalThis[Symbol.for('pantheon.telegram.admission')];
+  async function toolFor(ctx){
+    if(!root)return gateway.tool(ctx);
+    assert.equal(tracking,'plugin_subagent');
+    const {n:resolveTools}=await native('openclaw-plugin-tools-Bn4p-oTI');
+    const tools=await resolveTools({options:{config,runId:ctx.runId,agentSessionKey:ctx.sessionKey,pluginToolAllowlist:['hestia']},resolvedConfig:config});
+    const real=tools.find(t=>t.name==='hestia');
+    assert.ok(real,JSON.stringify(tools.map(t=>t.name)));
+    return (await native('agent-tools.before-tool-call.wrapper-DYnQlrMz')).s(real,{...ctx,config});
+  }
+  return {gateway,bridge,search,requests,provider,sent,load,native,root,incoming,toolFor,unbind:()=>{bound=false;}};
+}
+
+test('staged research and watch isolation',async t=>{
+  assert.ok(process.env.PANTHEON_FIXTURE_PACKAGE,'requires the patched offline package');
+  const {gateway,bridge,search,requests,provider,sent,load,native,incoming,toolFor,unbind}=await stagedGateway(t,true);
+  const snapshot=readFileSync(process.env.PANTHEON_PROFILE_FILE,'utf8');
+  await incoming('test',update(801,'forum-canary',22));await gateway.idle();
+  assert.equal(requests.length,1);
+  const [{sessionKey,idempotencyKey:runId}]=requests;
+  const ctx={sessionKey,runId,agentId:'hestia'};
+  assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:'forum-canary'}]}));
+  const tool=await toolFor(ctx);
+  const call=async(op,args)=>JSON.parse((await tool.execute('test',{op,args})).content[0].text);
+  const found=await call('search',flight);
+  assert.equal(found.status,'ok');assert.equal(found.data.answer,'В 10');
+  assert.equal((await call('watch.start',{criteria:flight})).status,'denied');
+  assert.deepEqual(search.queries,['авиабилеты Томск']);assert.equal(search.bodies.length,1);
+  assert.doesNotMatch(JSON.stringify(search.bodies),/owner-canary|forum-canary|sessionKey|agent:hestia/);
+  const event={success:true,runId,messages:[{role:'assistant',content:'В 10'}]};
+  await (await native('agent-end-side-effects-C7EoUA4j')).t({event,ctx});
+  assert.match(sent[0].part.text,/https:\/\/example.org\/museum/);
+  const turn=await bridge.admit('test',update(802,'Следи за билетами',11,1));
+  assert.equal((await bridge.invoke(turn,'watch.list',{})).data.items.length,0);
+  assert.equal((await bridge.invoke(turn,'watch.start',{criteria:flight,threshold:150,once:false,deadline:now()+1200})).status,'ok');
+  const {Providers}=await load('providers');
+  const adapter=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'abc',voice:'fixture'},async(url,init)=>{
+    assert.equal(url,'https://example.org/v1/observe');assert.deepEqual(JSON.parse(init.body),{criteria:flight,rule});
+    return Response.json({rule,asOf:now(),available:true,value:100,proof:'price',url:'https://example.org/ticket'});
+  });
+  const {tick}=await load('scheduler');
+  await tick(now()+10,{...bridge.delivery(provider.send),scope,due:async()=>{await bridge.poll(adapter);return bridge.due();}});
+  assert.deepEqual(sent.map(s=>s.target.topic),['34','general']);assert.match(sent[1].part.text,/100 ₽/);
+  assert.equal(search.queries.length,1);
+  const {O:set}=await native('runtime-snapshot-CHOx-IX-');
+  set({...search.cfg,bindings:[]});
+  assert.equal(await search.ask(),null,'a missing live binding must fail closed');
+  assert.equal(search.queries.length,1);
+  set(search.cfg);
+  unbind();await incoming('test',update(803,'Ещё вопрос'));await gateway.idle();
+  assert.equal(requests.length,1);assert.equal(sent.length,2);
+  assert.equal(readFileSync(process.env.PANTHEON_PROFILE_FILE,'utf8'),snapshot);
+});
+
+test('one gateway binds the run before tools, routes media and voice and rejects an expired run',async t=>{
+  const {gateway,requests,sent,native,root,incoming,toolFor,unbind}=await stagedGateway(t);
   const input=update(201,'Ответь голосом');
   input.message.document={mime_type:'text/plain',file_id:'fixture'};
   assert.equal(await incoming('test',input),false);
@@ -425,15 +483,7 @@ test('one gateway binds the run before tools, routes media and voice and rejects
   assert.match(JSON.stringify(body),/билет/);
   assert.doesNotMatch(requests[0].message,/билет/);
   assert.equal(gateway.tool({...ctx,runId:'wrong'}),undefined);
-  let tool=gateway.tool(ctx);
-  if(root){
-    assert.equal(tracking,'plugin_subagent');
-    const {n:resolveTools}=await native('openclaw-plugin-tools-Bn4p-oTI');
-    const tools=await resolveTools({options:{config,runId,agentSessionKey:sessionKey,pluginToolAllowlist:['hestia']},resolvedConfig:config});
-    const real=tools.find(t=>t.name==='hestia');
-    assert.ok(real,JSON.stringify(tools.map(t=>t.name)));
-    tool=(await native('agent-tools.before-tool-call.wrapper-DYnQlrMz')).s(real,{...ctx,config});
-  }
+  const tool=await toolFor(ctx);
   const call=async input=>JSON.parse((await tool.execute('test',input)).content[0].text);
   assert.equal((await call({op:'context',args:{actor:'22'}})).status,'denied');
   assert.equal((await call({op:'context',args:{}})).status,'ok');
@@ -448,7 +498,7 @@ test('one gateway binds the run before tools, routes media and voice and rejects
   await gateway.end(event,ctx);
   assert.equal(sent.length,1);
   if(root){
-    bound=false;
+    unbind();
     assert.equal(await incoming('test',update(202,'Ещё вопрос')),false);
     await gateway.idle();
     assert.equal(requests.length,1,'an unbound gateway cannot accept another turn');

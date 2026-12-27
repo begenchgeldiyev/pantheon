@@ -1,7 +1,8 @@
 # Hestia: one forum, one release
 
 **Hold activation.** The [specification](superpowers/specs/2026-12-26-hestia-design.md)
-and [gateway boundary](adr/0012-shared-agent-boundary.md) require one reviewed
+and [gateway boundary](adr/0012-shared-agent-boundary.md), as amended for
+[public research](adr/0013-hestia-public-research.md), require one reviewed
 switch and separate owner authorization. An offline pass is evidence about the
 code, not about a Telegram account, a provider subscription or delivery.
 
@@ -61,7 +62,7 @@ inputs, prompts, logs and recovery manifests. Under `$HOME/.config/pantheon`:
 
 | File | Required private inputs |
 | --- | --- |
-| `hestia.json` | `account`, `forum`, `pair` (owner first), `bot`, `topics` (General keyed `general`, numeric strings otherwise), `terms` (vetted public search key → phrase, no personal data). |
+| `hestia.json` | `account`, `forum`, `pair` (owner first), `bot`, `topics` (General keyed `general`, numeric strings otherwise), `terms` (vetted public search key → phrase, no personal data), `watchRules` (below). |
 | `hestia.providers` | `telegram` (same bot token), `service` (fixed HTTPS origin), `token` (service bearer), `voice` (verified distinct female voice ID). |
 | `hestia.key` | Independent, randomly generated 32-byte helper key encoded as 64 lowercase hex characters. |
 | `hermes-calendar.id`, `hermes-calendar.token` | Fixed explicit Google Calendar ID, not `primary`, and current bearer for the Hermes endpoint. Arrange private renewal and test rotation before activation. Only Hermes makes provider calls. |
@@ -75,10 +76,57 @@ JSON POST contract under `/v1/` is:
 
 | Endpoint | Input → output |
 | --- | --- |
-| `capabilities` | `{}` → `search`, `historicalRates`, `transcription`, `watchValues` true and `voices` containing the configured `id`, `gender: female`, `distinct: true`. |
-| `search` | `query` from public catalogue → `results` with `title`, HTTPS `url`, `snippet`, and integer `value` for watches. |
+| `capabilities` | `{}` → `historicalRates`, `transcription` true, `observations` listing `flights`, `concert`, `hotel`, `series` and `voices` containing the configured `id`, `gender: female`, `distinct: true`. |
+| `observe` | `{criteria,rule}` → a single observation (below), or `{}`. Never send threshold, schedule, original message, lease or identity. |
 | `rate` | ISO `currency` and purchase `date` → same pair, positive integer `nominal`, decimal string `amount` in RUB and short `source`. Missing quotes stay pending. |
 | `transcribe` / `speech` | Base64 WAV `audio` → `text`; `text` and `voice` → base64 Ogg `audio`. |
+
+### One-time public questions
+
+Only public phrases from `terms` may leave in a query. Review every phrase and
+key, including combinations, for names of participants, private locations,
+booking references, URLs and personal schedules. Criteria are `kind`, one to six
+ordered `subjects` keys and optional `month` (`YYYY-MM`). The one-shot gateway
+uses the verified Zeus profile and a fixed, tool-free context. It has no personal
+session, history, file access or direct delivery. Only Hestia cites the resulting
+HTTPS links in the originating topic. Verification failure while authorized:
+`Не удалось проверить информацию по источникам.` A revoked turn stays silent.
+
+The only transport exercised here is the bundled `ollama` search provider with
+its hosted endpoint `https://ollama.com/api/web_search`, explicitly selected in
+`tools.web.search.provider`, dedicated `PANTHEON_RESEARCH_KEY` and a pinned
+loopback Responses proxy (`CLIPROXY_API_KEY`). This is an offline candidate.
+Verify eligibility, cost, privacy, credentials and unchanged owner behavior
+before considering a change to global settings. Any other provider needs a
+reviewed single-send transport and disconnected replay first. Redirects, retries,
+missing evidence and challenge pages cannot select another route.
+
+### Specialized observations
+
+`watchRules` is a private array of `{criteria,rule}`. Require exactly one match,
+including order and month. Review the public comparison keys and explicit unit
+with the participants. Example using synthetic data:
+
+```json
+{"criteria":{"kind":"hotel","subjects":["sample"],"month":"2027-01"},
+ "rule":{"subject":"sample","unit":"night","currency":"RUB","party":2,
+         "terms":"standard-refundable","host":"example.org","maxAge":3600}}
+```
+
+`subject` and `terms` are stable public keys (1–80 word characters or hyphens).
+Flight, concert and hotel prices are whole RUB for `party` people; units are
+`flight`, `ticket`, `night` or `stay`. A nightly minimum cannot price a stay.
+For `episode`, use `currency:null`, `party:0`, `threshold:null` and an increasing
+released episode ordinal. The service must verify identity, conditions and
+availability and return `{rule,url,asOf,available:true,value,proof}`. Use
+`proof:"price"` for positive prices, `"free"` only for confirmed free entry to
+a concert, `"released"` with `releasedAt <= asOf` only for an actual release.
+Use integer UTC seconds, a public HTTPS URL on the exact host (≤240 characters)
+and `0 <= now - asOf < maxAge`. Incomparable or unavailable data back off and
+preserve the baseline. Price alerts expire by source freshness. A one-shot watch
+may refresh an expired, unsubmitted alert on its next poll. It stops atomically
+at submission, even if the transport result is unknown. Polls never use Zeus;
+search never falls back to this adapter. Test each outage independently.
 
 Check behavior, not just the capability advertisement. Test authorized calendar
 availability, conditional move/cancel, readback after a lost response, calendar
@@ -140,6 +188,9 @@ topic gets a separate queued notice with local time and zone. It expires after
    outgoing transports and scheduler. Drain writers and capture current state.
 2. With the consumer stopped, switch the matched bundle, plugins, routes and
    controls together. Preserve the latest receipts, pending work and revocations.
+   Restore the matching public catalogue, private rules, provider credentials and
+   both stores together with the reviewed bundle. Reject pre-release watch tables
+   without `rule` and `observation`; never invent a baseline from old search hits.
    Never start an older worker against an incompatible schema. A pre-Hestia
    rollback removes the forum route together with the agent and keeps its state
    sealed; verify the forum cannot fall through to a personal agent.
@@ -160,7 +211,7 @@ with a verified Node 24.24.0 archive, OpenClaw 2026.12.20, CLIProxyAPI 8.1.23,
 the media dependencies above, `restic`, Bun and the normal fixture prerequisites.
 Run the staged suites there, then the following with a fresh writable temporary
 directory. Set `PANTHEON_FIXTURE_PACKAGE` to the **patched disposable package**
-for the native path; omitting it only exercises the adapter with a synthetic agent.
+for the native path; the combined research case requires it.
 
 ```bash
 node --experimental-transform-types --test tests/hestia-flow.mjs
@@ -172,12 +223,14 @@ git diff --check
 The flow uses the installed helpers, synthetic forum updates and a local Google
 transport substitute. The native case exercises OpenClaw subagent dispatch,
 loss of gateway binding, preflight, the registered tool, policy wrapper and end
-hook. It substitutes the turn facade and model execution. Recovery includes a
+hook. It substitutes the Hestia turn facade and model execution. Zeus uses the
+native search provider with synthetic DNS/HTTP, a loopback Responses server and
+synthetic profiles. The observation service and Telegram sink are inert. Recovery includes a
 local encrypted restic round trip; a skipped restic case is not a pass.
 Rehearse rollback privately against the exact retained bundle and off-host
 snapshot before switching.
 
-Recorded disconnected run (Node 24.24.0, OpenClaw 2026.12.20, CLIProxyAPI
+Historical pre-amendment disconnected run (Node 24.24.0, OpenClaw 2026.12.20, CLIProxyAPI
 8.1.23): both rehearsal configurations validated, 71 staged tests passed
 including 15 forum flows, the isolated proxy authority check passed, and the
 patched image suites passed 62 regression and 12 safety cases. All 12 fixture
@@ -185,15 +238,21 @@ lanes passed, including 21 recovery tests with the encrypted restore enabled.
 The recorded run used synthetic identities, temporary homes and no external
 network. Repeat it against the release candidate after any relevant change.
 
+The disconnected research rehearsal on the same pinned versions passed both
+configurations, 59 native integration cases and 20 forum flows, the proxy
+authority check, 62 regression and 12 safety cases, and all 12 fixture lanes.
+The 22 recovery cases included encrypted restore. A negative control replacing
+the restricted lookup with success after binding loss failed as expected.
+
 | Spec | Candidate / offline evidence | Independent external evidence and remaining gate |
 | --- | --- | --- |
 | §1 Routing | `deploy/hestia.py`, `hestia_config_test.py`, `hestia-runtime.mjs`: General, future topics and original routes | Existing bot and old group previously observed; new numeric forum, pair, bot membership, unmentioned updates and actual topic permissions unverified. |
-| §2 Privacy | OpenClaw 2026.12.20 guard, `hestia-flow.mjs`, `household-flow.mjs`: stale grants, both directions, denied administration | Confirm membership visibility, configured effective permissions and private paths on final host. |
+| §2 Privacy | OpenClaw guard, `hestia-flow.mjs`, `household-flow.mjs`: stale grants, both directions, denied administration, turn-bound evidence | Confirm membership visibility, effective permissions and private paths. Exercise an authorized synthetic restricted Zeus question concurrently with an unrelated owner DM; independently verify isolation, excerpts and links. |
 | §3 Conversation | Persona source, `context.test.ts`, memory tests, shared lookup, isolated topic sessions | Review manually rendered persona, topic names and real model behavior with authorized synthetic prompts. |
 | §4 Calendar | Hermes Google v3 adapter, `hestia_calendar_test.py`, delayed confirmation and conditional move/readback | Verify separate identity, token renewal, fixed calendar, busy projection, ETags, cancellation readback and time zones. |
 | §5 Reminders | `hestia_jobs_test.py`, pause/digest, restart between move and reminder | Verify single active timer, correct destinations and actual send permissions. |
 | §6 Media | `hestia_media_test.py`, `bridge.test.ts`, staged projection and multipart voice | Verify sandbox, native codecs, sample quality, transcription and distinct female voice. |
-| §7 Research | `research.test.ts`, `hestia_watches_test.py`, poll and timeout receipts | Verify vetted catalogue, live sources and reliable watch values. |
+| §7 Research | `research.test.ts`, `hestia_watches_test.py`, `hestia-flow.mjs`: disjoint routes, freshness and timeout receipts | Check the catalogue, actual provider terms and quotas, timestamp, availability, party, currency, unit and source links with fresh authorized samples for flight, ticket, hotel and a released episode. |
 | §8 Budget | `hestia_budget_test.py`, cross-topic purchase query; historical and manual rates | Verify dated quote coverage and real receipt recognition with non-sensitive samples. |
 | §9 Models | CLIProxyAPI 8.1.23, `agent-profiles.mjs`, loopback Responses and dialogue controls | Confirm authorized Astra and reserve generations, capabilities, quota behavior and owner control path. |
 | §10 Operations | Node 24.24.0, `hestia_recovery_test.py`, two stores, rejected drift and no replay | Retain exact build and matching inventory; verify off-host backup, restore, rollback, final reviews and explicit operator approval. |

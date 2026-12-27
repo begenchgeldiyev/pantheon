@@ -1,6 +1,7 @@
 import {openSync,closeSync,constants,fstatSync,readFileSync,realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
+import {request as httpsRequest} from 'node:https';
 import type {Settings} from './bridge.ts';
 import type {DeliveryIO,Part} from './outbound.ts';
 import type {PublicCriteria} from './research.ts';
@@ -10,7 +11,8 @@ export type Rule={subject:string;unit:'flight'|'ticket'|'night'|'stay'|'episode'
 export type Observation={rule:Rule;url:string;asOf:number;available:true;value:number;
   proof:'price'|'free'|'released';releasedAt?:number};
 
-type Secrets={telegram:string;service:string;token:string;voice:string};
+type Secrets={telegram:string;service:string;token:string;voice:string;ca?:string};
+const loopback='https://127.0.0.1:8443';
 function unavailable():never{throw Error('Shared provider unavailable')}
 export function privateText(file:string){
   if(realpathSync(file)!==file)return unavailable();
@@ -37,6 +39,35 @@ async function bytes(response:Response,limit:number) {
   return Buffer.concat(chunks);
 }
 
+// Dedicated trust root and no shared agent, proxy dispatcher or redirects.
+async function localService(name:string,body:object,ca:string,token:string){
+  const data=Buffer.from(JSON.stringify(body));
+  if(data.length>32*1024**2+128)return unavailable();
+  return new Promise<unknown>((resolve,reject)=>{
+    const fail=()=>reject(Error('Shared provider unavailable'));
+    const req=httpsRequest(`${loopback}/v1/${name}`,{agent:false,ca,rejectUnauthorized:true,
+      method:'POST',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json',
+        'Content-Length':data.length,Authorization:`Bearer ${token}`}},res=>{
+      const chunks:Buffer[]=[];
+      let size=0;
+      res.on('error',fail);
+      res.on('aborted',fail);
+      if(res.statusCode!==200){res.destroy();fail();return;}
+      res.on('data',(chunk:Buffer)=>{
+        size+=chunk.length;
+        if(size>12*1024**2){res.destroy();fail();return;}
+        chunks.push(chunk);
+      });
+      res.on('end',()=>{
+        try{resolve(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))));}
+        catch{fail();}
+      });
+    });
+    req.on('error',fail);
+    req.end(data);
+  });
+}
+
 // Only the trusted service and Telegram origins are reachable. Search results,
 // page URLs, model arguments and upload names cannot change the destination.
 export class Providers {
@@ -44,13 +75,18 @@ export class Providers {
   private secrets:Secrets;
   private request:(url:string,options:RequestInit)=>Promise<Response>;
   constructor(settings:Settings,secrets:Secrets,request=fetch){
-    if(!/^https:\/\/[a-z0-9.-]+$/.test(secrets.service)||!secrets.token||!secrets.voice||
+    const valid=secrets.service===loopback?
+      typeof secrets.ca==='string'&&secrets.ca.startsWith('-----BEGIN CERTIFICATE-----')&&/^[a-f0-9]{64}$/.test(secrets.token):
+      secrets.ca===undefined&&/^https:\/\/[a-z0-9.-]+$/.test(secrets.service);
+    if(!valid||!secrets.token||!secrets.voice||
        !secrets.telegram.startsWith(settings.bot+':')||!settings.topics.general||!Object.keys(settings.terms).length)unavailable();
-    this.settings=settings;this.secrets=secrets;this.request=request;
+    this.settings=settings;this.secrets={...secrets};this.request=request;
   }
   static load(){
     const dir=join(homedir(),'.config/pantheon');
-    return new Providers(JSON.parse(privateText(join(dir,'hestia.json'))),JSON.parse(privateText(join(dir,'hestia.providers'))));
+    const secrets=JSON.parse(privateText(join(dir,'hestia.providers')));
+    if(secrets.service===loopback)secrets.ca=privateText(join(dir,'hestia-service-ca.pem'));
+    return new Providers(JSON.parse(privateText(join(dir,'hestia.json'))),secrets);
   }
   private async post(url:string,body:object,auth=false){
     const multipart=body instanceof FormData;
@@ -64,7 +100,11 @@ export class Providers {
     if(reply.ok!==true)return unavailable();
     return reply.result;
   }
-  private service(name:string,body:object){return this.post(`${this.secrets.service}/v1/${name}`,body,true)}
+  private async service(name:string,body:object){
+    const {service,ca,token}=this.secrets;
+    if(service===loopback)return await localService(name,body,ca!,token) as Record<string,any>;
+    return this.post(`${service}/v1/${name}`,body,true);
+  }
   async ready(){
     const [bot,chat,cap]=await Promise.all([this.telegram('getMe',{}),
       this.telegram('getChat',{chat_id:this.settings.forum}),this.service('capabilities',{})]);

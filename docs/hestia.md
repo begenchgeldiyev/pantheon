@@ -90,6 +90,17 @@ Its HTTPS JSON POST contract under `/v1/` is:
 | `rate` | ISO `currency` and purchase `date` → same pair, positive integer `nominal`, decimal string `amount` in RUB and short `source`. Missing quotes stay pending. |
 | `transcribe` / `speech` | Base64 WAV `audio` → `text`; `text` and `voice` → base64 Ogg `audio`. |
 
+For the local adapter set `service` to exactly `https://127.0.0.1:8443`,
+`voice` to `jane/good`, and install the issuing CA's public PEM as
+`$HOME/.config/pantheon/hestia-service-ca.pem` (0600). Issue the server
+certificate for the **IP SAN** `127.0.0.1`. Keep the signing key offline.
+Only this client trusts that CA. Rotate the leaf before expiry. To rotate the
+CA, stage both public roots in that file, reload the client during a reviewed
+window, switch the server key and chain, verify a capabilities call, then
+remove the old root and reload. Never disable verification. The local adapter
+accepts WAV below the upstream upload limit (24 MiB); at 16 kHz mono PCM16
+this can be shorter than the decoder's 900-second maximum.
+
 ### One-time public questions
 
 Only public phrases from `terms` may leave in a query. Review every phrase and

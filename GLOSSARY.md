@@ -18,7 +18,7 @@ Hermes or Seneca as seen from Zeus's routing role: a target he hands work to. Ze
 _Avoid_: subagent, worker, child agent
 
 **Shared agent**:
-An agent, such as Hestia, that serves both participants as equals while keeping its memory separate from the household's. It can request specific calendar help from Hermes without sharing conversation histories.
+An agent, such as Hestia, that serves both participants as equals while keeping its memory separate from the household's. It can request public research from Zeus and specific calendar help from Hermes without sharing conversation histories.
 _Avoid_: group Zeus
 
 **Participant**:
@@ -37,8 +37,12 @@ _Avoid_: group transcript, household memory
 A calendar event created through the shared agent for both participants. An event created elsewhere remains outside this category even if both participants attend.
 _Avoid_: any event attended by both participants
 
+**Public research**:
+A one-time request from Hestia to Zeus for public facts and their sources. Hestia alone answers the participants.
+_Avoid_: hand-off, shared watch
+
 **Shared watch**:
-A standing request from either participant to check public information for a change that matters to them. Either participant can end it.
+A standing request from either participant for Hestia to check a specialized source for a change that matters to them. Either participant can end it.
 _Avoid_: shared reminder, portfolio monitor
 
 **Shared budget**:

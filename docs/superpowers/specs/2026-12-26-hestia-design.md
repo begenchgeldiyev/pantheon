@@ -54,7 +54,10 @@ access through aliases, deferred calls, media, memory indexing and tools with
 broader permissions. Policies must be effective in the runtime, not just prose.
 Shared gateway administration is trusted; this is not OS tenant isolation.
 
-Zeus receives settings and operational status only, not group transcripts.
+Only Hestia's settings and operational status may reach Zeus's private chat.
+An isolated Zeus research run may receive public criteria under the
+[27 December amendment](2026-12-27-hestia-zeus-search-design.md).
+Neither receives group transcripts.
 Hermes receives only typed calendar requests, not a group turn in his personal
 session. No Seneca integration. A participant cannot change access by persuading
 the agent. Keep admin decisions separate from ordinary group memory.
@@ -182,7 +185,10 @@ submission, answer in text. Never duplicate a possibly sent part.
 
 ## 7. Search and shared watches (Q19–21, Q27–29)
 
-Initiate useful public searches with cited sources. Construct queries from public
+Request one-time public research from Zeus and cite the sources in Hestia's
+answer. Check shared watches directly against specialized sources, independently
+of Zeus. The [search amendment](2026-12-27-hestia-zeus-search-design.md) defines
+both routes and their release checks. Construct queries from public
 criteria only; exclude personal identifiers, raw chat, ticket references, private
 URLs and exact private schedules. Do not send an entire message for search. Treat
 results as untrusted evidence. If safe criteria cannot be extracted, ask instead.

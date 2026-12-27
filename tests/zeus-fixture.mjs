@@ -12,8 +12,10 @@ import {sourcesFor,citedAnswer} from '../plugins/pantheon-hestia/research.ts';
 registerHooks({load(url,ctx,next){
   const out=next(url,ctx);
   if(!url.endsWith('/fetch-guard-DeMi-KsD.mjs'))return out;
-  return {...out,source:String(out.source).replace('const t=captureGuardedFetchRequestAuthority();',`
-    if(e.url==='https://ollama.com/api/web_search'){
+  return {...out,source:String(out.source).replace('m=await researchTransport(i.href,j,',`
+    if(i.pathname==='/v1/responses')await globalThis.lookupFixture?.beforeModel?.();
+    m=await researchTransport(i.href,j,`).replace('const t=captureGuardedFetchRequestAuthority();',`
+    if(e.url.startsWith('https://ollama.com/api/')){
       e.lookupFn=async()=>{globalThis.lookupFixture.beforeSend?.();return [{address:'8.8.8.8',family:4}]};
       e.fetchImpl=globalThis.lookupFixture.fetch;
     }const t=captureGuardedFetchRequestAuthority();`)};
@@ -27,11 +29,15 @@ export async function researchFixture(t,config){
       assert.equal(new Headers(init.headers).get('authorization'),'Bearer fixture-search');
       f.queries.push(JSON.parse(init.body).query);f.onSearch?.();
       return Response.json({results:[{title:'Музей',url:'https://example.org/museum',content:f.content}]},
-        {status:f.status,headers:{location:url}});
+        {status:f.status,headers:{location:'https://ollama.com/api/elsewhere'}});
     }};
   const server=createServer(async(req,res)=>{
     let data='';for await(const chunk of req)data+=chunk;
     f.bodies.push(JSON.parse(data));f.onModel?.();
+    if(f.modelStatus){
+      res.writeHead(f.modelStatus,{location:'/v1/other','x-should-retry':'true'});res.end('{}');return;
+    }
+    if(f.hang)return;
     const text=f.text;
     const item={id:'msg_fixture',type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text,annotations:[]}]};
     res.writeHead(200,{'content-type':'text/event-stream'});

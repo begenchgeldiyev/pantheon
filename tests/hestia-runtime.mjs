@@ -578,6 +578,24 @@ test('challenge, revoked generation and hidden tools',async t=>{
   assert.equal(f.bodies.length,10);
 });
 
+test('model transport rejects delayed sends, redirects, retries and pending timeout',{timeout:15000},async t=>{
+  const f=await researchFixture(t,shared);
+  const ready=Promise.withResolvers(),release=Promise.withResolvers();
+  f.beforeModel=async()=>{ready.resolve();await release.promise;};
+  const delayed=f.ask();await ready.promise;
+  f.allowed=false;release.resolve();assert.equal(await delayed,null);
+  assert.deepEqual(f.bodies,[]);
+  f.beforeModel=null;f.allowed=true;
+  for(const status of [307,503]){
+    f.modelStatus=status;
+    assert.equal(await f.ask(),null);
+    assert.equal(f.bodies.splice(0).length,1);
+  }
+  f.modelStatus=null;f.hang=true;
+  f.onModel=()=>setTimeout(()=>f.controller.abort(),50);
+  assert.equal(await f.ask(),null);assert.equal(f.bodies.length,1);
+});
+
 test('profile: only a provider response changes the next shared turn, never a local error',async t=>{
   const {t:fallback}=await load('model-fallback-runner-B5UxepzI');
   const {o:FailoverError}=await load('error-CmGjnyNm');

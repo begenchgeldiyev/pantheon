@@ -1,6 +1,7 @@
 import {execFile} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {join} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import {active,admit,membershipChange} from './admission.ts';
 import {command,result,type Access,type Data,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
 import {topicContext} from './context.ts';
@@ -8,11 +9,12 @@ import {Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
-import {searchPublic,publicQuery,citedAnswer,sourcesFor,type PublicCriteria,type Research} from './research.ts';
+import {publicQuery,citedAnswer,sourcesFor,type PublicCriteria,type Research} from './research.ts';
+import type {Providers,Rule} from './providers.ts';
 
-export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>};
+export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
+  watchRules:{criteria:PublicCriteria;rule:Rule}[]};
 type RPC=(request:Record<string,unknown>)=>Promise<any>;
-type Search={search:(query:string)=>Promise<unknown[]>};
 type Source=Origin|JobRef;
 const denied:Result={status:'denied',data:{}};
 const now=()=>Math.floor(Date.now()/1000);
@@ -151,7 +153,12 @@ export class Bridge {
   }
   close(turn:TrustedTurn){this.turns.delete(turn)}
   async current(turn:TrustedTurn){return this.turns.has(turn)&&!!await this.call('resolve',{source:turn.origin})&&this.turns.has(turn)}
-  private async execute(turn:TrustedTurn,op:string,input:Data):Promise<Result>{
+  private rule(criteria:PublicCriteria){
+    if(!publicQuery(criteria,new Map(Object.entries(this.settings.terms))))return;
+    const matches=this.settings.watchRules.filter(row=>isDeepStrictEqual(row.criteria,criteria));
+    if(matches.length===1)return matches[0].rule;
+  }
+  private async execute(turn:TrustedTurn,op:string,input:Data,rule?:Rule):Promise<Result>{
     if(!this.turns.has(turn)||!input || Object.getPrototypeOf(input)!==Object.prototype ||
        Object.keys(input).some(k=>reserved.includes(k)))return denied;
     const {revision=0,...args}=structuredClone(input);
@@ -162,7 +169,7 @@ export class Bridge {
     const quote=(op==='budget.add'||op==='budget.correct')&&!args.rate?
       await this.rate(args.currency as string,args.date as string):undefined;
     if(!this.turns.has(turn))return denied;
-    const outcome=result(await this.call('invoke',{command:cmd,quote}));
+    const outcome=result(await this.call('invoke',{command:cmd,quote,rule}));
     if(op==='context' && outcome.status==='ok') {
       const {facts}=topicContext(turn.origin,outcome.data.facts as Parameters<typeof topicContext>[1]);
       return {status:'ok',data:{facts,...this.plans.context(turn.origin)}};
@@ -175,8 +182,10 @@ export class Bridge {
       if(op==='watch.start') {
         const msg=this.turns.get(ctx)!;
         if(msg.quote || !/^(?:гестия[, ]+)?(?:следи|отслеживай|проверяй|сообщи когда|уведоми)\s/iu.test(msg.text?.trim()??''))return denied;
-        const criteria=args.criteria as PublicCriteria;
-        if(!criteria.subjects.every(id=>Object.hasOwn(this.settings.terms,id)))return denied;
+        if('rule' in args||msg.reply_to_message||msg.document||msg.video||msg.photo)return denied;
+        const rule=this.rule(args.criteria as PublicCriteria);
+        if(!rule)return {status:'clarify',data:{}};
+        return await this.execute(ctx,op,args,rule);
       }
       return await this.execute(ctx,op,args);
     } catch {return {status:'unknown',data:{}}}
@@ -206,13 +215,19 @@ export class Bridge {
     if(!await this.current(turn))return denied;
     return evidence&&!signal.aborted?{status:'ok',data:evidence}:{status:'failed',data:{}};
   }
-  async poll(provider:Search){
-    for(const {criteria,source} of await this.call('polls')){
-      let raw:any[]=[];
-      const sources=await searchPublic(criteria,{allowed:()=>this.call('pollCurrent',{source}),
-        publicTerms:new Map(Object.entries(this.settings.terms)),search:async q=>raw=await provider.search(q)}).catch(()=>[]);
-      const row=sources.length?raw.find(r=>r?.url===sources[0].url):undefined;
-      await this.call('report',{source,observation:row?{url:row.url,value:row.value}:{}});
+  async poll(provider:Pick<Providers,'observe'>){
+    for(const {criteria,source,rule} of await this.call('polls')){
+      try {
+        let observation:unknown={};
+        if(rule&&isDeepStrictEqual(this.rule(criteria),rule)&&await this.call('pollCurrent',{source})===true){
+          try {
+            const raw=await provider.observe(criteria,rule);
+            if(raw&&typeof raw==='object'&&'rule' in raw&&isDeepStrictEqual(raw.rule,rule)&&
+                Buffer.byteLength(JSON.stringify(raw))<=8192)observation=raw;
+          } catch { /* Missing evidence backs off without replacing a reliable quote. */ }
+        }
+        if(await this.call('pollCurrent',{source})===true)await this.call('report',{source,observation});
+      } catch { /* An unresolved lease can expire independently of later polls. */ }
     }
   }
   due():Promise<{source:JobRef;text:string}[]>{return this.call('due')}

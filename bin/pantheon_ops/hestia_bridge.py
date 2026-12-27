@@ -119,7 +119,7 @@ def invoke(db, scope, request, now):
     if op.startswith('reminder.'):
         return jobs.manual(db, cmd, now)
     if op.startswith('watch.'):
-        return watches.manage(db, cmd, now)
+        return watches.manage(db, cmd, now, rule=request.get('rule'))
     if op == 'budget.totals':
         return calendar.result('ok', **budget.totals(db, scope, args))
     if op.startswith('budget.'):

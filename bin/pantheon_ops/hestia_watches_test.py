@@ -25,6 +25,7 @@ class WatchTest(unittest.TestCase):
                       args=dict(criteria=self.criteria,threshold=50000,deadline=900000,cadence=3600,once=False))
         self.obs=dict(value=49000,url='https://example.org/flights')
         self.rule=dict(subject='tomsk-colombo',unit='flight',currency='RUB',party=2,terms='economy',host='example.org',maxAge=7200)
+        self.obs.update(rule=self.rule,available=True,proof='price',asOf=100)
 
     def test_comparable_observation(self):
         rule=self.rule
@@ -49,13 +50,47 @@ class WatchTest(unittest.TestCase):
             self.assertFalse(watches.comparable(dict(released,**patch),episode,released,101))
 
     def start(self):
-        return watches.manage(self.db,self.cmd,100)['data']
+        return watches.manage(self.db,self.cmd,100,rule=self.rule)['data']
 
     def poll(self,now):
         rows=watches.polls(self.db,self.scope,now)
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0]['criteria'],self.criteria)
+        self.assertEqual(rows[0]['rule'],self.rule)
         return rows[0]['source']
+
+    def test_no_rebase_on_bad_quote(self):
+        self.start()
+        watches.observe_watch(self.db,self.poll(100),dict(self.obs,value=60000),101)
+        before=self.db.execute('SELECT observation FROM watches').fetchone()
+        wrong=dict(self.obs,rule=dict(self.rule,party=1),asOf=3701)
+        watches.observe_watch(self.db,self.poll(3701),wrong,3702)
+        self.assertEqual(self.db.execute('SELECT last_value,queued,failures FROM watches').fetchone(),(60000,None,1))
+        self.assertEqual(self.db.execute('SELECT observation FROM watches').fetchone(),before)
+        old=self.poll(11000)
+        self.assertEqual(watches.observe_watch(self.db,old,dict(self.obs,asOf=11000),11120)['status'],'denied')
+        fresh=self.poll(11120)
+        memory.topic(self.db,self.scope,'34',22,name='Еда',opened=False)
+        self.assertEqual(watches.observe_watch(self.db,fresh,dict(self.obs,asOf=11120),11121)['status'],'denied')
+
+    def test_free_concert_and_price_expiry(self):
+        self.criteria.update(kind='concert')
+        self.rule.update(unit='ticket',maxAge=60)
+        self.start()
+        result=watches.observe_watch(self.db,self.poll(100),dict(self.obs,value=0,proof='free'),101)
+        self.assertTrue(result['data']['queued'])
+        self.assertIn('бесплатно',jobs.due(self.db,self.scope,102)[0]['text'])
+        self.assertEqual(jobs.due(self.db,self.scope,160),[])
+
+    def test_released_series(self):
+        self.criteria.update(kind='series')
+        self.rule.update(unit='episode',currency=None,party=0)
+        self.cmd['args']['threshold']=None
+        self.start()
+        for at,value,queued in [(100,3,False),(3701,4,True)]:
+            obs=dict(self.obs,proof='released',releasedAt=at,asOf=at,value=value)
+            self.assertEqual(watches.observe_watch(self.db,self.poll(at),obs,at+1)['data']['queued'],queued)
+        self.assertIn('серия 4',jobs.due(self.db,self.scope,3703)[0]['text'])
 
     def test_first_threshold_once(self):
         ref=self.start()
@@ -96,7 +131,7 @@ class WatchTest(unittest.TestCase):
         watches.observe_watch(self.db,self.poll(3701),self.obs,3702)
         self.assertEqual(jobs.due(self.db,self.scope,3703),[])
         for at,price in [(7400,55000),(11100,49000),(14800,48000)]:
-            watches.observe_watch(self.db,self.poll(at),dict(self.obs,value=price),at+1)
+            watches.observe_watch(self.db,self.poll(at),dict(self.obs,value=price,asOf=at),at+1)
         updated,=jobs.due(self.db,self.scope,14802)
         self.assertIn('48000',updated['text'])
         self.assertNotIn('49000',updated['text'])

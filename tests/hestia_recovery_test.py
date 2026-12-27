@@ -49,7 +49,8 @@ class Recovery(unittest.TestCase):
             self.assertEqual(budget.record_purchase(db,purchase)['status'],'ok')
             watch = self.cmd('watch.start',criteria=dict(kind='concert',subjects=['tomsk']),threshold=None,
                              once=False,deadline=20000)
-            self.assertEqual(watches.manage(db,watch,100)['status'],'ok')
+            self.rule=dict(subject='tomsk',unit='ticket',party=2,currency='RUB',terms='standard',host='example.org',maxAge=300)
+            self.assertEqual(watches.manage(db,watch,100,rule=self.rule)['status'],'ok')
             self.assertEqual(jobs.manual(db,self.cmd('reminder.create',at=200,text='чай'),100)['status'],'ok')
             job, = jobs.due(db,self.scope,201)
             source = job['source']
@@ -170,6 +171,23 @@ class Recovery(unittest.TestCase):
                 shutil.copytree(self.snapshot,copy)
                 with closing(state.open_store(copy/'pantheon/hestia')) as db:
                     self.assertEqual(db.execute(sql,params).rowcount,1)
+                with self.assertRaises(ValueError):
+                    inventory(copy)
+
+    def test_watch_comparison_evidence_is_required(self):
+        with closing(state.open_store(self.shared)) as db:
+            self.assertEqual(watches.polls(db,self.scope,210),[])
+            access.controls(db,self.scope,owner_paused=False,calendar_enabled=False)
+            poll,=watches.polls(db,self.scope,210)
+            observation=dict(rule=self.rule,value=100,proof='price',available=True,asOf=210,url='https://example.org/ticket')
+            self.assertEqual(watches.observe_watch(db,poll['source'],observation,211)['status'],'ok')
+        inventory(self.snapshot)
+        for sql in ["UPDATE watches SET rule='{}'",'UPDATE watches SET observation=NULL','ALTER TABLE watches DROP COLUMN observation']:
+            with self.subTest(sql=sql), tempfile.TemporaryDirectory() as temp:
+                copy=Path(temp)/'capture'
+                shutil.copytree(self.snapshot,copy)
+                with closing(state.open_store(copy/'pantheon/hestia')) as db:
+                    db.execute(sql)
                 with self.assertRaises(ValueError):
                     inventory(copy)
 

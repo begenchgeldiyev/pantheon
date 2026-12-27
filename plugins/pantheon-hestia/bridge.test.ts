@@ -23,7 +23,7 @@ test('missing dependency blocks activation before publishing admission',async()=
 test('Telegram adapter verifies all three identities and preserves explicit topic on outbound requests',async()=>{
   const {Providers}=await import('./providers.ts');
   const calls:any[]=[];
-  const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'}};
+  const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'},watchRules:[]};
   const fetcher=async(url:string,options:any)=>{
     const body=JSON.parse(options.body);calls.push({url,body});
     const value=url.endsWith('getChatMemberCount')?3:url.endsWith('getChatMember')?
@@ -55,8 +55,8 @@ test('only public watch fields leave',async()=>{
 
 test('real service and Telegram adapters isolate credentials, files and voice, reject missing capabilities',async()=>{
   const {Providers}=await import('./providers.ts');
-  const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'}};
-  const cap={search:true,historicalRates:true,transcription:true,watchValues:true,voices:[{id:'v',gender:'female',distinct:true}]};
+  const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'},watchRules:[]};
+  const cap={search:true,historicalRates:true,transcription:true,watchValues:true,observations:[] as string[],voices:[{id:'v',gender:'female',distinct:true}]};
   const quote={date:'2026-01-03',currency:'USD',amount:'88',nominal:1,source:'test'};
   const f=async(url:string,options:RequestInit)=>{
     expect(options.redirect).toBe('error');
@@ -67,8 +67,7 @@ test('real service and Telegram adapters isolate credentials, files and voice, r
       const data=JSON.parse(String(options.body));
       if(method==='rate')expect(data).toEqual({currency:'USD',date:'2026-01-03'});
       if(method==='speech')expect(data).toEqual({text:'чай',voice:'v'});
-      if(method==='search')expect(data).toEqual({query:'чай'});
-      return Response.json(({capabilities:cap,rate:quote,speech:{audio:btoa('OggSdata')},transcribe:{text:'чай'},search:{results:[1]}} as any)[method]);
+      return Response.json(({capabilities:cap,rate:quote,speech:{audio:btoa('OggSdata')},transcribe:{text:'чай'}} as any)[method]);
     }
     expect(auth).toBeNull();
     expect(url.startsWith('https://api.telegram.org/')).toBeTrue();
@@ -83,9 +82,10 @@ test('real service and Telegram adapters isolate credentials, files and voice, r
       sendVoice:{chat:{id:-100111},message_thread_id:34,message_id:7},setMessageReaction:true} as any)[method]});
   };
   const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'token',voice:'v'},f);
+  expect(await p.ready()).toBeFalse();cap.observations.push('flights','hotel','concert');
+  expect(await p.ready()).toBeFalse();cap.observations.push('series');
   expect(await p.ready()).toBeTrue();cap.voices[0].distinct=false;expect(await p.ready()).toBeFalse();
   expect(await p.rate('USD',quote.date)).toEqual(quote);
-  expect(await p.search('чай')).toEqual([1]);
   expect(await p.read('a')).toBe(btoa('photo'));
   expect(await p.transcribe('YQ==')).toBe('чай');
   expect(await p.send({...origin,topic:'34'},{kind:'voice',ref:'v'},await p.synthesize('чай'))).toEqual({sent:7});

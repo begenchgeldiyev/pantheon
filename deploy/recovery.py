@@ -154,6 +154,8 @@ def shared_tables(root: Path, files: dict) -> dict:
                     counts[name] = {table:db.execute(f'SELECT count(*) FROM {schema}.{table}').fetchone()[0]
                                     for table in [*required,'recovery_records']}
                     hestia_state.verify_records(db,schema,required)
+                if not {'rule','observation'} <= {r[1] for r in db.execute('PRAGMA main.table_info(watches)')}:
+                    raise ValueError('incompatible watch evidence schema')
                 if counts[SHARED]['forum_access'] != 1 or counts[HERMES]['fixed_calendar'] != 1:
                     raise ValueError('missing shared authority')
                 # Hermes may have committed the *next* revision before the shared

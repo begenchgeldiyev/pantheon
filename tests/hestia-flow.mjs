@@ -8,7 +8,9 @@ import {randomBytes} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 
 const scope={account:'test',forum:'-100111'};
-const settings={...scope,pair:['11','22'],bot:'33',topics:{general:'General',34:'Еда'},terms:{tomsk:'Томск'}};
+const flight={kind:'flights',subjects:['tomsk']};
+const rule={subject:'tomsk',unit:'flight',currency:'RUB',party:2,terms:'economy',host:'example.org',maxAge:300};
+const settings={...scope,pair:['11','22'],bot:'33',topics:{general:'General',34:'Еда'},terms:{tomsk:'Томск'},watchRules:[{criteria:flight,rule}]};
 const now=()=>Math.floor(Date.now()/1000);
 function update(id,text,actor=11,topic=34) {
   return {update_id:id+40,message:{message_id:id,date:now(),from:{id:actor,is_bot:false},text,
@@ -312,19 +314,24 @@ test('proactive research respects both silence tokens',async t=>{
   assert.deepEqual(sent,[]);
 });
 
-test('watch poll, queued job and atomic submission survive a transport timeout',async t=>{
+test('identical terms use disjoint routes; atomic submission survives transport timeout',async t=>{
   const {bridge:b,load}=await fixture(t);
   const turn=await b.admit('test',update(5,'Следи за билетами'));
   const criteria={kind:'flights',subjects:['tomsk']};
-  const provider={search:async q=>{
-    assert.equal(q,'авиабилеты Томск');
-    return [{title:'Томск',snippet:'цена',url:'https://example.org/ticket',value:100}];
+  const paths=[];
+  const provider={observe:async(...args)=>{
+    paths.push('observe');assert.deepEqual(args,[criteria,rule]);
+    return {rule,url:'https://example.org/ticket',available:true,value:100,asOf:now(),proof:'price'};
   }};
-  assert.equal((await b.search(turn,criteria,async(q,g)=>evidence(g),new AbortController().signal)).data.sources[0].title,'Музей');
+  assert.equal((await b.search(turn,criteria,async q=>{paths.push('zeus');throw Error('offline');},new AbortController().signal)).status,'failed');
+  const args={criteria,threshold:150,deadline:now()+5000,once:false};
+  assert.equal((await b.invoke(turn,'watch.start',{...args,rule})).status,'denied');
+  assert.equal((await b.invoke(turn,'watch.start',{...args,criteria:{...flight,month:'2027-01'}})).status,'clarify');
   const watch=await b.invoke(turn,'watch.start',{criteria,threshold:150,deadline:now()+5000,once:false});
   assert.equal(watch.status,'ok');
   assert.equal((await b.invoke(turn,'watch.list',{})).data.items[0].ref,watch.data.ref);
   await b.poll(provider);
+  assert.deepEqual(paths,['zeus','observe']);
   const [job]=await b.due();
   assert.match(job.text,/example.org/);
   let calls=0;
@@ -335,6 +342,28 @@ test('watch poll, queued job and atomic submission survive a transport timeout',
   assert.equal((await send()).status,'unknown');
   assert.equal(calls,1);
   assert.deepEqual(await b.due(),[]);
+  await b.setup(settings);await b.poll(provider);assert.deepEqual(await b.due(),[]);
+  assert.deepEqual(paths,['zeus','observe']);
+});
+
+test('observation failures, legacy numbers and replaced rules never produce alerts',async t=>{
+  const {bridge:b}=await fixture(t);
+  const args={criteria:flight,threshold:150,deadline:now()+5000,once:false};
+  for(const id of [41,42,43]){
+    const turn=await b.admit('test',update(id,'Следи за билетами'));
+    assert.equal((await b.invoke(turn,'watch.start',args)).status,'ok');
+  }
+  let count=0;
+  await b.poll({observe:async()=>{
+    if(++count===1)throw Error('timeout');
+    if(count===2)return {results:[{value:1}]};
+    return {value:1,rule:{...rule,party:1},available:true,asOf:now(),proof:'price',url:'https://example.org/'};
+  }});
+  assert.equal(count,3);assert.deepEqual(await b.due(),[]);
+  const turn=await b.admit('test',update(44,'Следи за билетами'));
+  assert.equal((await b.invoke(turn,'watch.start',args)).status,'ok');
+  await b.setup({...settings,watchRules:[{criteria:flight,rule:{...rule,party:1}}]});
+  await b.poll({observe:async()=>{count++;}});assert.equal(count,3);
 });
 
 test('one gateway binds the run before tools, routes media and voice and rejects an expired run',async t=>{
@@ -343,7 +372,7 @@ test('one gateway binds the run before tools, routes media and voice and rejects
   const sent=[],requests=[];
   let gateway;
   const provider={settings,check:async()=>({count:3,members:['11','22','33']}),ready:async()=>true,
-    read:async()=>Buffer.from('билет').toString('base64'),search:async()=>[],rate:async()=>null,
+    read:async()=>Buffer.from('билет').toString('base64'),observe:async()=>({}),rate:async()=>null,
     transcribe:async()=>'',synthesize:async()=>Buffer.from('voice'),send:async(target,part,voice)=>{
       sent.push({target,part,voice});return 'sent';
     }};

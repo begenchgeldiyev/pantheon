@@ -75,14 +75,20 @@ def _init(db):
     db.execute('''CREATE TABLE IF NOT EXISTS watches(
         account TEXT,forum TEXT,ref TEXT,topic TEXT,revision INTEGER,criteria TEXT,threshold INTEGER,
         deadline INTEGER,cadence INTEGER,once_only INTEGER,next_at INTEGER,lease INTEGER,stopped INTEGER,
-        last_value INTEGER,announced TEXT,failures INTEGER,actor TEXT,message TEXT,queued TEXT,
+        last_value INTEGER,announced TEXT,failures INTEGER,actor TEXT,message TEXT,queued TEXT,rule TEXT NOT NULL,observation TEXT,
         PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
+    if not {'rule','observation'} <= {r[1] for r in db.execute('PRAGMA table_info(watches)')}:
+        raise ValueError('incompatible watch store')
     db.execute('''CREATE TABLE IF NOT EXISTS initiatives(
         account TEXT,forum TEXT,subject TEXT,occasion TEXT,at INTEGER,
         PRIMARY KEY(account,forum,subject,occasion)) WITHOUT ROWID''')
 
 
-def _start(db,key,src,args,now):
+def _json(value):
+    return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False)
+
+
+def _start(db,key,src,args,now,rule):
     fields={'criteria','threshold','deadline','once'}
     if set(args) not in [fields,fields|{'cadence'}]:
         return DENIED
@@ -90,7 +96,8 @@ def _start(db,key,src,args,now):
     if type(criteria) is not dict or set(criteria) not in [{'kind','subjects'},{'kind','subjects','month'}]:
         return DENIED
     subjects=criteria['subjects']
-    if (criteria['kind'] not in DEFAULT or not isinstance(subjects,list) or not 1<=len(subjects)<=6 or
+    if (not valid_rule(criteria['kind'],rule) or not isinstance(subjects,list) or not 1<=len(subjects)<=6 or
+            len(set(subjects))!=len(subjects) or
             any(not isinstance(s,str) or not re.fullmatch('[a-z][a-z0-9_-]{0,63}',s) for s in subjects) or
             ('month' in criteria and not re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])',criteria['month']))):
         return DENIED
@@ -98,16 +105,16 @@ def _start(db,key,src,args,now):
     threshold=args['threshold']
     if (type(cadence) is not int or not 300<=cadence<=2592000 or type(args['once']) is not bool or
             type(args['deadline']) is not int or args['deadline']<=now or
-            (threshold is not None and (type(threshold) is not int or threshold<=0))):
+            (threshold is not None and (criteria['kind']=='series' or not _integer(threshold) or threshold<=0))):
         return DENIED
     ref=uuid4().hex
-    state.change(db,'watches','INSERT INTO watches VALUES(?,?,?,?,1,?,?,?,?,?,?,NULL,0,NULL,NULL,0,?,?,NULL)',
-               (*key,ref,src['topic'],json.dumps(criteria),threshold,args['deadline'],cadence,args['once'],now,
-                src['actor'],src['message']))
+    state.change(db,'watches','INSERT INTO watches VALUES(?,?,?,?,1,?,?,?,?,?,?,NULL,0,NULL,NULL,0,?,?,NULL,?,NULL)',
+               (*key,ref,src['topic'],_json(criteria),threshold,args['deadline'],cadence,args['once'],now,
+                src['actor'],src['message'],_json(rule)))
     return dict(status='ok',data=dict(ref=ref,revision=1))
 
 
-def manage(db,cmd,now):
+def manage(db,cmd,now,*,rule:dict|None=None):
     try:
         src=state.command(cmd)['source']
         key=access._scope(src)
@@ -121,7 +128,7 @@ def manage(db,cmd,now):
                 return state.receipt(db,cmd)
             outcome=DENIED
             if op=='watch.start' and not rev:
-                outcome=_start(db,key,src,args,now)
+                outcome=_start(db,key,src,args,now,rule)
             elif op in ('watch.change','watch.stop'):
                 stop=op=='watch.stop'
                 state._fields(args,'ref' if stop else 'ref cadence')
@@ -152,28 +159,28 @@ def polls(db,scope,now):
         grant=memory._active(db,key)
         if not grant:
             return []
-        rows=db.execute('SELECT ref,topic,revision,criteria FROM watches WHERE '+KEY+
+        rows=db.execute('SELECT ref,topic,revision,criteria,rule FROM watches WHERE '+KEY+
                         ' AND next_at<=? AND stopped=0 AND deadline>? AND (lease IS NULL OR lease<=?)',
                         (*key,now,now,now-120)).fetchall()
         ready=[]
-        for ref,topic,rev,criteria in rows:
+        for ref,topic,rev,criteria,rule in rows:
             if jobs._open(db,key,topic):
                 state.change(db,'watches','UPDATE watches SET lease=? WHERE '+KEY+' AND ref=?',(now,*key,ref))
-                ready.append(dict(criteria=json.loads(criteria),source=dict(scope=scope,job=ref,revision=rev,
+                ready.append(dict(criteria=json.loads(criteria),rule=json.loads(rule),source=dict(scope=scope,job=ref,revision=rev,
                                   occurrence=now,epoch=grant['epoch'])))
         return ready
 
 
-def _reliable(observation):
-    try:
-        url=observation['url']
-        parts=urlsplit(url)
-        return (type(observation['value']) is int and 0<=observation['value']<=state.MAX_INT and
-                isinstance(url,str) and len(url)<=240 and parts.scheme=='https' and parts.netloc==parts.hostname and
-                re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}',parts.hostname) and not re.search(r'\s',url) and
-                not parts.hostname.endswith(('.internal','.local','.localhost','.home','.lan')))
-    except (ValueError,TypeError,KeyError):
-        return False
+def _alert(rule,observation):
+    value=observation['value']
+    unit=rule['unit']
+    if unit=='episode':
+        detail=f'вышла серия {value}'
+    else:
+        label={'flight':'перелёт','ticket':'билет','stay':'всё проживание','night':'ночь'}[unit]
+        price=f'{value} ₽' if value else 'бесплатно'
+        detail=f"{label}, {rule['party']} чел.: {price}"
+    return f"{rule['subject']} — {detail} — {observation['url']}"
 
 
 def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
@@ -183,13 +190,14 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
         grant=memory._active(db,key)
         where=KEY+' AND ref=? AND revision=? AND lease=? AND deadline>? AND stopped=0'
         params=(*key,ref['job'],ref['revision'],ref['occurrence'],now)
-        row=db.execute('SELECT topic,threshold,cadence,once_only,last_value,announced,failures,deadline,queued FROM watches WHERE '+where,params).fetchone()
+        row=db.execute('SELECT topic,threshold,cadence,once_only,last_value,announced,failures,deadline,queued,rule,observation FROM watches WHERE '+where,params).fetchone()
         if not grant or grant['epoch']!=ref['epoch'] or not row or not 0<=now-ref['occurrence']<120:
             return DENIED
-        topic,threshold,cadence,once,last,announced,errors,deadline,queued=row
+        topic,threshold,cadence,once,last,announced,errors,deadline,queued,saved,previous=row
         if not jobs._open(db,key,topic):
             return DENIED
-        if not _reliable(observation) or (threshold is not None and not observation['value']):
+        rule=json.loads(saved)
+        if not comparable(observation,rule,json.loads(previous) if previous else None,now):
             delay=cadence*2**min(5,errors+1)
             state.change(db,'watches','UPDATE watches SET next_at=?,lease=NULL,failures=failures+1 WHERE '+where,(now+delay,*params))
             return dict(status='failed',data={})
@@ -206,12 +214,14 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
         if last!=value:
             state.change(db,'reminders','UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan))
         if notify:
-            body=f"Обновление: {value} — {observation['url']}"
-            jobs._insert(db,key,topic,now,min(deadline,now+cadence),body,plan)
+            expires=min(deadline,now+cadence)
+            if rule['unit']!='episode':
+                expires=min(expires,observation['asOf']+rule['maxAge'])
+            jobs._insert(db,key,topic,now,expires,_alert(rule,observation),plan)
         elif threshold is not None and value>threshold:
             announced=None
-        state.change(db,'watches','UPDATE watches SET last_value=?,announced=?,queued=?,next_at=?,lease=NULL,failures=0,stopped=? WHERE '+where,
-                   (value,announced,change if notify else None,now+cadence,bool(once and notify),*params))
+        state.change(db,'watches','UPDATE watches SET observation=?,last_value=?,announced=?,queued=?,next_at=?,lease=NULL,failures=0,stopped=? WHERE '+where,
+                   (_json(observation),value,announced,change if notify else None,now+cadence,bool(once and notify),*params))
         return dict(status='ok',data=dict(queued=notify))
 
 

@@ -7,8 +7,6 @@ export type Guard={current:()=>Promise<boolean>;signal:AbortSignal;sourcesFor:ty
 export type Research=(query:string,guard:Guard)=>Promise<Evidence|null>;
 const challenge=/captcha|bots use duckduckgo|verify (?:that )?you(?: are|['’]re) (?:a )?human|checking your browser|unusual traffic|подтвердите, что вы не робот/i;
 export const containsLink=(text:string)=>/(?:[a-z][\w+.-]*:\/|www\.|[\p{L}\d-]+\.[\p{L}]{2,}|\b(?:\d+\.){3}\d+|@|[\u0000-\u0008\u202a-\u202e])/iu.test(text.normalize('NFKC'));
-export type SearchIO={allowed:()=>Promise<boolean>;publicTerms:ReadonlyMap<string,string>;
-  search:(query:string)=>Promise<unknown[]>};
 
 function cited(row:unknown):Source|null {
   if (!row || typeof row!=='object') return null;
@@ -67,12 +65,4 @@ export function citedAnswer(raw:unknown,sources:Source[]):Evidence|null {
      !Array.isArray(citations)||!citations.length||citations.length>3||new Set(citations).size!==citations.length||
      !Array.from(citations).every(i=>Number.isSafeInteger(i)&&i>=0&&i<sources.length))return null;
   return {answer:answer.trim(),sources:citations.map(i=>sources[i]),untrusted:true};
-}
-
-export async function searchPublic(criteria:PublicCriteria,io:SearchIO):Promise<Source[]> {
-  const query=publicQuery(criteria,io.publicTerms);
-  if(!query)return [];
-  if (await io.allowed()!==true) return [];
-  const rows=await io.search(query);
-  return await io.allowed()===true?sourcesFor(rows):[];
 }

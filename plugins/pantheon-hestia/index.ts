@@ -239,8 +239,10 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
         else parts.push({kind:'text',text:url});
       }
-      await deliver(turn.origin,parts,bridge.delivery((target,part)=>find(ctx)!==run?Promise.resolve('failed'):
-        provider.send(target,part,part.kind==='voice'?audio:undefined)));
+      await deliver(turn.origin,parts,bridge.delivery(async(target,part)=>{
+        if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return 'failed';
+        return provider.send(target,part,part.kind==='voice'?audio:undefined);
+      }));
     } finally {finish(ctx.runId!)}
   }
   const hooks=new Map<symbol,unknown>([[admission,ingress],[outbound,async()=>false],[payload,project],

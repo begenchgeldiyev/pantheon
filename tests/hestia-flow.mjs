@@ -488,8 +488,25 @@ test('staged research and watch isolation',async t=>{
   await late.end('В 10');
   assert.equal(sent.length,2,'binding loss after synthesis must also suppress the final reply');
   set(search.cfg);
-  unbind();await incoming('test',update(804,'Ещё вопрос'));await gateway.idle();
-  assert.equal(requests.length,4);assert.equal(sent.length,2);
+  const speaking=await begin(update(804,'Ответь голосом'));
+  assert.equal((await speaking.call('search',flight)).status,'ok');
+  const started=Promise.withResolvers(),speech=Promise.withResolvers();
+  provider.synthesize=async()=>{started.resolve();await speech.promise;return Buffer.from('voice');};
+  const ending=speaking.end('В 10');await started.promise;
+  search.rotate();speech.resolve();await ending;
+  assert.equal(sent.length,2,'a profile revision during speech synthesis must suppress every part');
+  writeFileSync(process.env.PANTHEON_PROFILE_FILE,snapshot,{mode:0o600});
+  const partial=await begin(update(805,'Ответь голосом'));
+  assert.equal((await partial.call('search',flight)).status,'ok');
+  provider.synthesize=async()=>Buffer.from('voice');
+  const send=provider.send;
+  provider.send=async(...args)=>{const result=await send(...args);set({...search.cfg,bindings:[]});return result;};
+  await partial.end('В 10');
+  assert.equal(sent.length,3,'revocation between parts allows only the already-started send');
+  assert.equal(sent[2].part.kind,'voice');
+  set(search.cfg);
+  unbind();await incoming('test',update(806,'Ещё вопрос'));await gateway.idle();
+  assert.equal(requests.length,6);assert.equal(sent.length,3);
   assert.equal(readFileSync(process.env.PANTHEON_PROFILE_FILE,'utf8'),snapshot);
 });
 

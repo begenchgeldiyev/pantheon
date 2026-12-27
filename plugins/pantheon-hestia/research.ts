@@ -2,6 +2,9 @@ const kinds={flights:'авиабилеты',concert:'билеты на конц�
   film:'кино',food:'рестораны',travel:'путешествия',general:'информация'};
 export type PublicCriteria={kind:keyof typeof kinds;subjects:string[];month?:string};
 export type Source={title:string;url:string;snippet:string;untrusted:true};
+export type Evidence={answer:string;sources:Source[];untrusted:true};
+const challenge=/captcha|bots use duckduckgo|verify (?:that )?you(?: are|'re) human|unusual traffic|подтвердите, что вы не робот/i;
+export const containsLink=(text:string)=>/(?:[a-z][\w+.-]*:\/|www\.|[\p{L}\d-]+\.[\p{L}]{2,}|\b(?:\d+\.){3}\d+|@|[\u0000-\u0008\u202a-\u202e])/iu.test(text.normalize('NFKC'));
 export type SearchIO={allowed:()=>Promise<boolean>;publicTerms:ReadonlyMap<string,string>;
   search:(query:string)=>Promise<unknown[]>};
 
@@ -9,32 +12,65 @@ function cited(row:unknown):Source|null {
   if (!row || typeof row!=='object') return null;
   const {title,url,snippet}=row as Record<string,unknown>;
   if (typeof title!=='string' || !title.trim() || typeof url!=='string' || url.length>2048 ||
-      typeof snippet!=='string' || !snippet.trim()) return null;
+      typeof snippet!=='string' || !snippet.trim() || challenge.test(title+' '+snippet) ||
+      !/^https:\/\/[a-z\d.-]+(?:[/?#]|$)/i.test(url) || /[\s\\]/.test(url)) return null;
   try {
     const u=new URL(url);
     if (u.protocol!=='https:' || u.username || u.password || u.port ||
-        !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(u.hostname) || /\.(local|internal|localhost|lan|home)$/.test(u.hostname)) return null;
+        !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(u.hostname) ||
+        /\.(local|internal|localhost|lan|home|home\.arpa|onion|intranet)$/.test(u.hostname) ||
+        /\/\/|[\\\x00-\x1f]|%(?:25|2f|5c)|[?&](?:url|next|redirect\w*|target|dest)=/i.test(decodeURIComponent(url.slice(8)))) return null;
     return {title:title.slice(0,200),url:u.href,snippet:snippet.slice(0,800),untrusted:true};
   } catch {return null;}
 }
 
 // Only the vetted public catalog supplies text. Neither model input nor a
 // search result can add a term, a booking reference or a URL to this catalog.
-export async function searchPublic(criteria:PublicCriteria,io:SearchIO):Promise<Source[]> {
+export function publicQuery(criteria:PublicCriteria,publicTerms:ReadonlyMap<string,string>):string|null {
   if (!criteria || Object.getPrototypeOf(criteria)!==Object.prototype ||
       Object.keys(criteria).some(k=>!['kind','subjects','month'].includes(k)) ||
       typeof criteria.kind!=='string' || !Object.hasOwn(kinds,criteria.kind) ||
       !Array.isArray(criteria.subjects) || !criteria.subjects.length || criteria.subjects.length>6 ||
-      (criteria.month!==undefined && (typeof criteria.month!=='string' || !/^20\d\d-(0[1-9]|1[0-2])$/.test(criteria.month)))) return [];
+      (criteria.month!==undefined && (typeof criteria.month!=='string' || !/^20\d\d-(0[1-9]|1[0-2])$/.test(criteria.month)))) return null;
   const terms=[kinds[criteria.kind]];
+  const seen=new Set<string>();
   for (const id of criteria.subjects) {
-    const term=io.publicTerms.get(id);
-    if (typeof id!=='string' || !term || term.length>80 || /[:@/\r\n]/.test(term)) return [];
+    const term=publicTerms.get(id);
+    if (typeof id!=='string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(id) || typeof term!=='string' || !term.trim() ||
+        term.length>80 || /[:/\r\n]/.test(term) || containsLink(term)) return null;
+    const normalized=term.normalize('NFKC').trim().toLowerCase();
+    if(seen.has(normalized))return null;
+    seen.add(normalized);
     terms.push(term);
   }
   if (criteria.month) terms.push(criteria.month);
+  return terms.join(' ');
+}
+
+export function sourcesFor(rows:unknown):Source[]{
+  if(!Array.isArray(rows))return [];
+  const sources=new Map<string,Source>();
+  for(const row of rows.slice(0,20)){
+    const source=cited(row);
+    if(source&&!sources.has(source.url))sources.set(source.url,source);
+    if(sources.size===8)break;
+  }
+  return [...sources.values()];
+}
+
+export function citedAnswer(raw:unknown,sources:Source[]):Evidence|null {
+  if(!raw||Object.getPrototypeOf(raw)!==Object.prototype||Object.keys(raw).length!==2)return null;
+  const {answer,citations}=raw as Record<string,unknown>;
+  if(typeof answer!=='string'||!answer.trim()||answer.length>800||containsLink(answer)||challenge.test(answer)||
+     !Array.isArray(citations)||!citations.length||citations.length>3||new Set(citations).size!==citations.length||
+     !Array.from(citations).every(i=>Number.isSafeInteger(i)&&i>=0&&i<sources.length))return null;
+  return {answer:answer.trim(),sources:citations.map(i=>sources[i]),untrusted:true};
+}
+
+export async function searchPublic(criteria:PublicCriteria,io:SearchIO):Promise<Source[]> {
+  const query=publicQuery(criteria,io.publicTerms);
+  if(!query)return [];
   if (await io.allowed()!==true) return [];
-  const rows=await io.search(terms.join(' '));
-  if (!Array.isArray(rows) || await io.allowed()!==true) return [];
-  return rows.slice(0,20).map(cited).filter((s):s is Source=>!!s).slice(0,8);
+  const rows=await io.search(query);
+  return await io.allowed()===true?sourcesFor(rows):[];
 }

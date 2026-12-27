@@ -126,7 +126,9 @@ print(json.dumps(value))
     hestia = shared + ['hestia_bridge.py','hestia_budget.py','hestia_jobs.py','hestia_media.py','hestia_watches.py']
     package = ['package.json','openclaw.plugin.json'] + [name+'.ts' for name in
         'index bridge providers plans contracts admission context agreements media outbound rates research scheduler'.split()]
-    for mode, names in [('hestia',hestia), ('hermes-calendar',shared+['hermes_calendar.py']), ('hestia-plugin',package)]:
+    providers=[n for n in shared if n!='hestia_calendar.py']+['hestia_service.py','hestia_sources.py','hestia_jobs.py','hestia_watches.py']
+    for mode, names in [('hestia',hestia), ('hermes-calendar',shared+['hermes_calendar.py']), ('hestia-plugin',package),
+                        ('hestia-service',providers)]:
         dest=root/mode
         binary='pantheon-'+mode
         manifest=names if mode=='hestia-plugin' else [binary]+['pantheon_ops/'+n for n in names]
@@ -134,12 +136,21 @@ print(json.dumps(value))
             path=pathlib.Path('plugins/pantheon-hestia' if mode=='hestia-plugin' else 'bin')/name
             (source/path).parent.mkdir(exist_ok=True,parents=True)
             if (repo/path).exists(): shutil.copy2(repo/path,source/path)
-        install(mode,dest)
+        unitdir=None
+        if mode=='hestia-service':
+            unitdir=root/'service-units'
+            unit='server/pantheon-hestia-service.service'
+            if (repo/unit).exists():shutil.copy2(repo/unit,source/unit)
+            install(mode,dest,code=2)
+        install(mode,dest,unitdir)
+        if unitdir:
+            assert [p.name for p in unitdir.iterdir()]==['pantheon-hestia-service.service']
+            run(dest/binary,root/'missing-config',code=1)
         assert sorted(str(p.relative_to(dest)) for p in dest.rglob('*') if p.is_file())==sorted(manifest)
         for name in manifest:
             assert stat.S_IMODE((dest/name).stat().st_mode)==(0o755 if name==binary else 0o644)
         marker=dest/manifest[0]; marker.write_text('existing')
-        install(mode,dest,code=2)
+        install(mode,dest,unitdir,code=2)
         assert marker.read_text()=='existing'
     assert not native_log.exists(), 'implicit activation/native command'
     assert not list(root.rglob('__pycache__')), 'unexpected runtime artifacts'

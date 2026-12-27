@@ -32,6 +32,7 @@ Stage to new paths on an isolated host, using the reviewed checkout:
 bin/install-pantheon-helpers hestia "$stage/hestia"
 bin/install-pantheon-helpers hermes-calendar "$stage/hermes-calendar"
 bin/install-pantheon-helpers hestia-plugin "$stage/hestia-plugin"
+bin/install-pantheon-helpers hestia-service "$stage/hestia-service" "$stage/system-units"
 ```
 
 The final helper roots are `$HOME/hestia` and `$HOME/hermes-calendar` for the
@@ -71,8 +72,16 @@ inputs, prompts, logs and recovery manifests. Under `$HOME/.config/pantheon`:
 Provide Python 3.12 with Pillow and IANA tzdata, working nested offline `bwrap`,
 Poppler tools (`pdfinfo`, `pdftotext`, `pdftoppm`), `ffmpeg` and `ffprobe` in
 the helper PATH `/usr/bin:/bin`. Verify actual sample formats and voice separately.
-The private provider is an external dependency, **not shipped here**. Its HTTPS
-JSON POST contract under `/v1/` is:
+The passive provider package runs separately as `pantheon-provider`. Stage its
+root-controlled executable tree at `/opt/pantheon/hestia-service` and its unit
+in the system unit directory. The private directory `/etc/pantheon/provider`
+belongs to that non-login account (0700); keep `service.json`, `key.pem` and
+`cert.pem` there (0600). Use a new random 32-byte lowercase hex `token` for
+the service bearer. `groq`, `yandex`, `serpapi` and `timepad` are explicit
+API credentials. `catalog` is an array of the exact approved `{criteria,rule}`
+pairs plus a `source` field in each object. Omit unverified rules. Missing keys
+or rows remove those observation capabilities. No Telegram token belongs here.
+Its HTTPS JSON POST contract under `/v1/` is:
 
 | Endpoint | Input → output |
 | --- | --- |
@@ -132,6 +141,18 @@ preserve the baseline. Price alerts expire by source freshness. A one-shot watch
 may refresh an expired, unsubmitted alert on its next poll. It stops atomically
 at submission, even if the transport result is unknown. Polls never use Zeus;
 search never falls back to this adapter. Test each outage independently.
+
+| Source | Catalogue restrictions for the local service |
+| --- | --- |
+| TVmaze | `show` (numeric ID), `www.tvmaze.com`, `regular`, no month. Check aired regular episodes in season order; missing numbers suspend the sample. |
+| Timepad | `event`, `ticket` (numeric IDs), independently verified `currency: RUB`, organizer's exact `*.timepad.ru` hostname. Pin one public ticket category per rule, with an open sale window and sufficient stock. Without currency verification omit the row. |
+| SerpApi Google Flights | `departure`, `arrival` (IATA airports), `date` (public sample day), `direct-economy`, `www.google.com`. One-way, nonstop economy offers for the requested adults; require a booking option. |
+| SerpApi Google Hotels | `name`, `property` (property token), `checkin`, `checkout`, `lowest`, `www.google.com`. Compare lowest listed price for the named property, adult party and exact unit, not a particular room or cancellation policy. |
+
+Use only public catalogue dates, never dates derived from private itineraries.
+Verify provider semantics, party totals, evidence URLs and quotas for each
+catalogue entry before enabling it. One flight every six hours and one hotel
+daily cost up to 155 uncached calls per 31 days, before any extra polls.
 
 Check behavior, not just the capability advertisement. Test authorized calendar
 availability, conditional move/cancel, readback after a lost response, calendar

@@ -1,12 +1,19 @@
 #!/bin/bash
 # Passive production-file copy only. All destinations must be explicit.
 set -euo pipefail
-usage() { echo 'usage: install-pantheon-helpers server|laptop|portfolio-monitor ABS_BIN_DIR ABS_USER_UNIT_DIR | dialogue|hestia|hermes-calendar ABS_BIN_DIR | plugin|portfolio-plugin|dialogue-plugin|hestia-plugin ABS_PACKAGE_DIR' >&2; exit 2; }
+usage() { echo 'usage: install-pantheon-helpers server|laptop|portfolio-monitor ABS_BIN_DIR ABS_USER_UNIT_DIR | hestia-service ABS_BIN_DIR ABS_SYSTEM_UNIT_DIR | dialogue|hestia|hermes-calendar ABS_BIN_DIR | plugin|portfolio-plugin|dialogue-plugin|hestia-plugin ABS_PACKAGE_DIR' >&2; exit 2; }
 [ "$#" -ge 2 ] || usage
 MODE="$1"; DEST="$2"; UNITS="${3:-}"
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 EXEC=(); MODULES=(); DATA=(); UNIT_FILES=()
 case "$MODE" in
+  hestia-service)
+    [ "$#" -eq 3 ] && [ -n "$UNITS" ] || usage
+    [[ $(realpath -m -- "$UNITS") = "$UNITS" && ! -e "$UNITS/pantheon-hestia-service.service" && ! -L "$UNITS/pantheon-hestia-service.service" ]] || exit 2
+    EXEC=(bin/pantheon-hestia-service)
+    MODULES=(__init__.py hestia_service.py hestia_sources.py hestia_watches.py hestia_jobs.py hestia_state.py hestia_access.py hestia_memory.py)
+    UNIT_FILES=(server/pantheon-hestia-service.service)
+    ;;
   hestia|hermes-calendar)
     [ "$#" -eq 2 ] || usage
     MODULES=(__init__.py hestia_state.py hestia_access.py hestia_memory.py hestia_calendar.py)
@@ -72,7 +79,7 @@ for f in "${INPUTS[@]}"; do
   [ -f "$ROOT/$f" ] && [ -r "$ROOT/$f" ] || { echo "install-pantheon-helpers: missing input: $f" >&2; exit 2; }
 done
 case "$MODE" in
-  hestia|hermes-calendar|hestia-plugin)
+  hestia|hermes-calendar|hestia-plugin|hestia-service)
     [[ $(realpath -m -- "$DEST") = "$DEST" ]] && mkdir -m 755 -- "$DEST" || exit 2;;
   *) install -d -m 755 "$DEST";;
 esac

@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+from pathlib import Path
+import sys
+
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from pantheon_ops.hestia_service import main
+
+    sys.exit(main())

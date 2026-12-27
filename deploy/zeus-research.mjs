@@ -27,7 +27,8 @@ const instruction='Ты Зевс. Ответь по-русски только п
   'Верни только JSON {"answer":"краткий ответ без ссылок","citations":[0]} с 1–3 номерами источников от нуля. Если доказательств нет, верни null.';
 
 export function zeusResearch(cfg,live){
-  return async(query,guard)=>{
+  let current=()=>{try{return live()!==null;}catch{return false;}};
+  return Object.assign(async(query,guard)=>{
     try{
       const {pinRun,profileOptions}=await import('./pantheon-agent-profiles.mjs');
       const run=pinRun({agentId:'zeus'},cfg);
@@ -38,11 +39,14 @@ export function zeusResearch(cfg,live){
       const apiKey=process.env.CLIPROXY_API_KEY;
       if(!key||!apiKey||!/^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/.test(baseUrl)||cfg.tools?.web?.search?.provider!=='ollama')return null;
       const {signal}=guard;
+      current=()=>{try{
+        const active=live();
+        return active?.tools?.web?.search?.provider==='ollama'&&active.models?.providers?.[p.provider]?.baseUrl===baseUrl&&
+          isDeepStrictEqual(pinRun({agentId:'zeus'},active).pantheonProfile,p);
+      }catch{return false;}};
       const assertCurrent=()=>{
         signal.throwIfAborted();
-        const active=live();
-        if(active?.tools?.web?.search?.provider!=='ollama'||active.models?.providers?.[p.provider]?.baseUrl!==baseUrl||
-          !isDeepStrictEqual(pinRun({agentId:'zeus'},active).pantheonProfile,p))throw Error('Research revoked');
+        if(!current())throw Error('Research revoked');
       };
       const check=async()=>{
         if(await guard.current()!==true)throw Error('Research denied');
@@ -77,5 +81,5 @@ export function zeusResearch(cfg,live){
       if(answer.stopReason!=='stop'||final?.type!=='text'||answer.content.slice(0,-1).some(part=>part.type!=='thinking'))return null;
       return guard.citedAnswer(JSON.parse(final.text),sources);
     }catch{return null;}
-  };
+  },{current:()=>current()});
 }

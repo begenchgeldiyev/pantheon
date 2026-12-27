@@ -152,7 +152,13 @@ export class Bridge {
     return true;
   }
   close(turn:TrustedTurn){this.turns.delete(turn)}
-  async current(turn:TrustedTurn){return this.turns.has(turn)&&!!await this.call('resolve',{source:turn.origin})&&this.turns.has(turn)}
+  async current(turn:TrustedTurn,research?:Research){
+    try {
+      if(!this.turns.has(turn)||research?.current && await research.current()!==true)return false;
+      return !!await this.call('resolve',{source:turn.origin})&&this.turns.has(turn)&&
+        (!research?.current||await research.current()===true);
+    } catch {return false;}
+  }
   private rule(criteria:PublicCriteria){
     if(!publicQuery(criteria,new Map(Object.entries(this.settings.terms))))return;
     const matches=this.settings.watchRules.filter(row=>isDeepStrictEqual(row.criteria,criteria));
@@ -199,10 +205,10 @@ export class Bridge {
     return this.execute(turn,op,args);
   }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
-    if(!await this.current(turn))return denied;
+    if(!await this.current(turn,research))return denied;
     const query=publicQuery(criteria,new Map(Object.entries(this.settings.terms)));
     if(!query)return {status:'clarify',data:{}};
-    const current=async()=>!signal.aborted&&await this.current(turn)&&!signal.aborted;
+    const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted;
     let evidence=null;
     if(research&&!signal.aborted){
       const deadline=Promise.withResolvers<null>();
@@ -212,7 +218,7 @@ export class Bridge {
       catch { /* No fallback, even for a transient provider failure. */ }
       finally {signal.removeEventListener('abort',cancel)}
     }
-    if(!await this.current(turn))return denied;
+    if(!await this.current(turn,research))return denied;
     return evidence&&!signal.aborted?{status:'ok',data:evidence}:{status:'failed',data:{}};
   }
   async poll(provider:Pick<Providers,'observe'>,dispatch?:()=>Promise<void>){

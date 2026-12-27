@@ -52,7 +52,7 @@ async function mediaFor(entries:Entry[],bridge:Bridge,provider:Providers){
     retention:604800,now:seconds(),
     authorized:async(origin,expires)=>{
       const entry=entries.find(e=>e.turn.origin.message===origin.message);
-      return !!entry && await bridge.current(entry.turn) && seconds()<expires;
+      return !!entry && await bridge.current(entry.turn,entry.research) && seconds()<expires;
     },
     read:async item=>{
       const entry=entries.find(e=>e.turn.origin.message===item.ref)!;
@@ -118,13 +118,13 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const entry=entries[0],{turn,msg}=entry;
     const id=randomUUID();
     try {
-      if(stopped||!await bridge.current(turn))return;
+      if(stopped||!await bridge.current(turn,entry.research))return;
       const media=upload(msg)?await mediaFor(entries,bridge,provider):undefined;
       if(media?.clarify){
         await deliver(turn.origin,[{kind:'text',text:'Не получилось разобрать вложение. Напишешь главное текстом?'}],io);
         return;
       }
-      if(!await bridge.current(turn)||stopped)return;
+      if(!await bridge.current(turn,entry.research)||stopped)return;
       const originalVoice=!!msg.voice && !!media && bridge.bindVoice(turn,media);
       const timer=setTimeout(()=>finish(id),600000);timer.unref();
       runs.set(id,{entry,media,timer,ready:false});
@@ -162,9 +162,9 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   async function project(ctx:Context,body:any){
     const run=find(ctx);
     if(!run||!Array.isArray(body.input))return false;
-    const {entry:{turn},media}=run;
+    const {entry,media}=run,{turn}=entry;
     const facts=await bridge.invoke(turn,'context',{});
-    if(facts.status!=='ok'||!await bridge.current(turn)||find(ctx)!==run)return false;
+    if(facts.status!=='ok'||!await bridge.current(turn,entry.research)||find(ctx)!==run)return false;
     const blocks:any[]=[{type:'input_text',text:JSON.stringify({sharedFacts:facts.data.facts,proposal:facts.data.proposal})}];
     for(const item of media?.items??[]){
       if(seconds()>=item.expires)return false;
@@ -185,7 +185,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   async function act(ctx:Context,run:Run,input:any):Promise<Result>{
     const {turn,msg}=run.entry;
     if(!run.ready||!input||Object.keys(input).some(k=>!['op','args'].includes(k))||!ops.includes(input.op)||
-        !input.args||Object.getPrototypeOf(input.args)!==Object.prototype||!await bridge.current(turn)||
+        !input.args||Object.getPrototypeOf(input.args)!==Object.prototype||!await bridge.current(turn,run.entry.research)||
         find(ctx)!==run||run.lookup||run.evidence||run.failed)return denied;
     const {op,args}=input;
     if(op==='reaction')return deliver(turn.origin,[{kind:'reaction',emoji:args.emoji}],io);
@@ -222,7 +222,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     if(!run||event.runId && event.runId!==ctx.runId)return;
     const {turn,msg}=run.entry;
     try {
-      if(!run.ready||run.lookup||!await bridge.current(turn)||find(ctx)!==run)return;
+      if(!run.ready||run.lookup||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return;
       if(!event.success&&!run.failed)return;
       let text=run.failed?'Не удалось проверить информацию по источникам.':answer(event.messages);
       if(run.evidence && (containsLink(text)||text.length>3000))
@@ -231,7 +231,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       const voice=!!msg.voice||/ответь голосом|голосовое сообщение/iu.test(msg.text??'');
       let audio:Buffer|undefined;
       const parts=await voiceReply(voice,text,voice&&(run.evidence||/https?:|\n|\d/.test(text))?text:'',async value=>{
-        if(!await bridge.current(turn)||find(ctx)!==run)throw Error('Closed turn');
+        if(!await bridge.current(turn,run.entry.research)||find(ctx)!==run)throw Error('Closed turn');
         audio=await provider.synthesize(value);return randomUUID();
       });
       for(const {url} of run.evidence?.sources??[]){

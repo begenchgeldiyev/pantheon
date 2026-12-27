@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { researchFixture } from './zeus-fixture.mjs';
 
 const root = process.env.PANTHEON_FIXTURE_PACKAGE;
 const dist = join(root, 'dist');
@@ -79,7 +80,8 @@ test('pre-buffer admission: neither polling nor webhook stores denied media; a p
   const denied = {update_id:41, message:{...message, photo:[{file_id:'fixture'}]}};
   const change = {update_id:42, chat_member:{chat, new_chat_member:{user:{id:789}, status:'member'}}};
   const unrelated = {update_id:43, message:{...message, chat:{type:'private', id:123}}};
-  globalThis[gate] = async (account, update) => {
+  globalThis[gate] = async (account, update, research) => {
+    assert.equal(typeof research,'function');
     observed.push([account, update]);
     return update.message?.chat.type === 'private';
   };
@@ -532,6 +534,48 @@ test('media: the original Telegram instruction survives normalization for a phot
   const pattern = new RegExp(schema.properties.telegramInstructionId.pattern);
   assert.ok(pattern.test('734'));
   for (const bad of ['0','-1','1.2','2e4',' 123']) assert.ok(!pattern.test(bad));
+});
+
+test('Zeus research has no ambient session',async t=>{
+  const f=await researchFixture(t,shared);
+  const answer=await f.ask();
+  assert.equal(answer?.answer,'В 10');
+  assert.equal(answer.sources[0].snippet,f.content);
+  assert.deepEqual(f.queries,['информация Музей']);
+  assert.equal(f.bodies.length,1);
+  const [body]=f.bodies;
+  assert.equal(body.model,'pantheon-zeus');
+  assert.equal(body.store,false);
+  assert.deepEqual(body.tools??[],[]);
+  assert.doesNotMatch(JSON.stringify(body),/owner-canary|forum-canary|previous_response_id|sessionKey|workspace/);
+  assert.match(JSON.stringify(body),/Музей/);
+});
+
+test('challenge, revoked generation and hidden tools',async t=>{
+  const f=await researchFixture(t,shared);
+  const ask=()=>f.ask().then(result=>assert.equal(result,null));
+  f.cfg.tools.web.search.provider='other'; await ask();
+  f.cfg.tools.web.search.provider='ollama';
+  delete process.env.PANTHEON_RESEARCH_KEY;await ask();
+  process.env.PANTHEON_RESEARCH_KEY='fixture-search';
+  f.beforeSend=()=>{f.allowed=false;};await ask();
+  assert.deepEqual(f.queries,[]);
+  f.beforeSend=null; f.allowed=true;
+  f.status=302;await ask();assert.equal(f.queries.length,1);
+  f.status=503;await ask();assert.equal(f.queries.length,2);
+  f.status=200;f.content='Verify you are a human';await ask();
+  f.content='В 10';f.onSearch=()=>{f.allowed=false;};await ask();
+  f.onSearch=null;f.allowed=true;
+  assert.deepEqual(f.bodies,[]);
+  for(const name of ['message','dispatch_action','memory','calendar','shell','settings']){
+    f.text=JSON.stringify({name,arguments:{}});await ask();
+  }
+  f.text='malformed';await ask();
+  f.text='{"answer":"В 10","citations":[0]}';
+  f.onModel=()=>{f.allowed=false;};await ask();f.allowed=true;
+  f.onModel=()=>f.rotate();await ask();
+  f.onModel=()=>f.controller.abort();await ask();
+  assert.equal(f.bodies.length,10);
 });
 
 test('profile: only a provider response changes the next shared turn, never a local error',async t=>{

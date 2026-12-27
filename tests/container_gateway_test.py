@@ -39,6 +39,7 @@ class ContainerDefinitionTest(unittest.TestCase):
         runtime_sources = {part for line in runtime.splitlines() if line.startswith("COPY ")
                            for part in line.split()[1:-1]}
         from deploy.native_images import HELPERS
+        self.assertEqual(HELPERS.get('pantheon-zeus-research.mjs'), 'zeus-research.mjs')
         self.assertTrue({'deploy/native_images.py', 'deploy/telegram-boundary.mjs',
                          *(f'deploy/{name}' for name in HELPERS.values())} <= runtime_sources)
         self.assertIn("install -d -o 1000 -g 1000 -m 0700 /build /build/artifacts", runtime)

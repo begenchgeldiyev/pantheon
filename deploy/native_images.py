@@ -12,6 +12,7 @@ HELPERS = {
     'pantheon-photo-context.mjs': 'photo-context.mjs',
     'pantheon-telegram-boundary.mjs': 'telegram-boundary.mjs',
     'pantheon-hestia-runtime.mjs': 'hestia-runtime.mjs',
+    'pantheon-zeus-research.mjs': 'zeus-research.mjs',
 }
 VERSION = '2026.12.20'
 ARCHIVE_SHA256 = '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a'
@@ -42,6 +43,18 @@ def _checkpoint(prefix):
 
 
 PATCHES = {
+    'runtime-1BDd5pSx.mjs': ('80efbf4a1239a5aa05504c63883c70a10ef5a3bc5769465cb3b56970ca3127d4',),
+    'web-search-output-BCyHGR6n.mjs': ('b6e94a0339810199a614fc650e22a72ffaf584393a12e02b201a30f9119479a6',),
+    'stream-0WvGwhev.mjs': ('767421352a31fafc26d950bd50c098d6574b2b09131c34f3f19323f7395ff022',),
+    'web-search-provider.runtime-BC180aRi.mjs': ('c5a00f14b02d652e6787a5400efa10460cc76779c12ee40024a6a2079abe1139',),
+    'fetch-guard-DeMi-KsD.mjs': (
+        '6c62516fa30aa83f7f7eae555edb1f4b1f049bb36d561fc548193c7a832af67d',
+        _before('async function fetchWithSsrFGuard(e){',
+                'import {researchTransport} from "./pantheon-zeus-research.mjs";'),
+        ('m=await r.initiate(()=>{const n=e.beforeRequest?.();',
+         'm=await researchTransport(i.href,j,()=>r.initiate(()=>{const n=e.beforeRequest?.();'),
+        ('c.fetchImpl(i.toString(),j))})}catch', 'c.fetchImpl(i.toString(),j))}))}catch'),
+    ),
     'tool-metadata-CJE5oUB-.mjs': ('6951b831f4c020def014a21998728f361841e94e94e493f9910b3abaadd4c145',),
     'internal-hooks-CiEqVvOa.mjs': ('08ad50dbd2b9ab13c5ab0a9a97cf54d0c531f9c4baaaa1a9316a6d486e16e15c',),
     'session-visibility-internal-DBJbqVoc.mjs': (

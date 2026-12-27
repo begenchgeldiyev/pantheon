@@ -30,6 +30,7 @@ deploy/**
 !deploy/photo-context.mjs
 !deploy/telegram-boundary.mjs
 !deploy/hestia-runtime.mjs
+!deploy/zeus-research.mjs
 !deploy/releases.json
 !deploy/container/
 deploy/container/**

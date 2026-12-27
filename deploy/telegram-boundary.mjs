@@ -1,6 +1,7 @@
 // This module runs in the staged gateway, before the ordinary plugin dispatch.
 import {a as snapshot} from './runtime-snapshot-CHOx-IX-.mjs';
 import {o as normalizeTarget, s as parseTarget} from './targets-CsXx-Ab0.mjs';
+import {zeusResearch} from './pantheon-zeus-research.mjs';
 
 function forums(config) {
   return (config.bindings ?? []).filter(b => b.agentId?.trim().toLowerCase() === 'hestia' &&
@@ -20,7 +21,15 @@ export async function admitTelegram(config, accountId, update) {
   if (!bindings.some(b => String(b.peer?.id) === String(chat.id))) return true;
   if (bindings.length !== 1 || bindings[0].accountId !== accountId || bindings[0].peer.kind !== 'group') return false;
   const admit = globalThis[Symbol.for('pantheon.telegram.admission')];
-  return typeof admit === 'function' && await admit(accountId, update) === true;
+  if(typeof admit !== 'function')return false;
+  const forum=String(chat.id);
+  const research=zeusResearch(config,()=>{
+    const live=snapshot();
+    const current=live && forums(live);
+    return current?.length===1 && current[0].accountId===accountId && current[0].peer?.kind==='group' &&
+      String(current[0].peer.id)===forum && globalThis[Symbol.for('pantheon.telegram.admission')]===admit ? live : null;
+  });
+  return await admit(accountId, update, research) === true;
 }
 
 export function protectedTurn(sessionKey) {

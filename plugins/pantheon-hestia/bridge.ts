@@ -8,7 +8,7 @@ import {Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
-import {searchPublic,type PublicCriteria} from './research.ts';
+import {searchPublic,publicQuery,citedAnswer,sourcesFor,type PublicCriteria,type Research} from './research.ts';
 
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>};
 type RPC=(request:Record<string,unknown>)=>Promise<any>;
@@ -189,10 +189,22 @@ export class Bridge {
     if(decision!=='allow')return {status:decision,data:{}};
     return this.execute(turn,op,args);
   }
-  async search(turn:TrustedTurn,criteria:PublicCriteria,provider:Search):Promise<Result>{
-    const sources=await searchPublic(criteria,{allowed:()=>this.current(turn),
-      publicTerms:new Map(Object.entries(this.settings.terms)),search:q=>provider.search(q)});
-    return sources.length?{status:'ok',data:{sources}}:{status:'clarify',data:{}};
+  async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
+    if(!await this.current(turn))return denied;
+    const query=publicQuery(criteria,new Map(Object.entries(this.settings.terms)));
+    if(!query)return {status:'clarify',data:{}};
+    const current=async()=>!signal.aborted&&await this.current(turn)&&!signal.aborted;
+    let evidence=null;
+    if(research&&!signal.aborted){
+      const deadline=Promise.withResolvers<null>();
+      const cancel=()=>deadline.resolve(null);
+      signal.addEventListener('abort',cancel,{once:true});
+      try {evidence=await Promise.race([research(query,{current,signal,citedAnswer,sourcesFor}),deadline.promise]);}
+      catch { /* No fallback, even for a transient provider failure. */ }
+      finally {signal.removeEventListener('abort',cancel)}
+    }
+    if(!await this.current(turn))return denied;
+    return evidence&&!signal.aborted?{status:'ok',data:evidence}:{status:'failed',data:{}};
   }
   async poll(provider:Search){
     for(const {criteria,source} of await this.call('polls')){

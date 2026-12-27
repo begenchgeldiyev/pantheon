@@ -3,6 +3,8 @@ const kinds={flights:'авиабилеты',concert:'билеты на конц�
 export type PublicCriteria={kind:keyof typeof kinds;subjects:string[];month?:string};
 export type Source={title:string;url:string;snippet:string;untrusted:true};
 export type Evidence={answer:string;sources:Source[];untrusted:true};
+export type Guard={current:()=>Promise<boolean>;signal:AbortSignal;sourcesFor:typeof sourcesFor;citedAnswer:typeof citedAnswer};
+export type Research=(query:string,guard:Guard)=>Promise<Evidence|null>;
 const challenge=/captcha|bots use duckduckgo|verify (?:that )?you(?: are|['’]re) (?:a )?human|checking your browser|unusual traffic|подтвердите, что вы не робот/i;
 export const containsLink=(text:string)=>/(?:[a-z][\w+.-]*:\/|www\.|[\p{L}\d-]+\.[\p{L}]{2,}|\b(?:\d+\.){3}\d+|@|[\u0000-\u0008\u202a-\u202e])/iu.test(text.normalize('NFKC'));
 export type SearchIO={allowed:()=>Promise<boolean>;publicTerms:ReadonlyMap<string,string>;

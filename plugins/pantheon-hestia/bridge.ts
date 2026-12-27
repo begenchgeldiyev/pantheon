@@ -215,7 +215,7 @@ export class Bridge {
     if(!await this.current(turn))return denied;
     return evidence&&!signal.aborted?{status:'ok',data:evidence}:{status:'failed',data:{}};
   }
-  async poll(provider:Pick<Providers,'observe'>){
+  async poll(provider:Pick<Providers,'observe'>,dispatch?:()=>Promise<void>){
     for(const {criteria,source,rule} of await this.call('polls')){
       try {
         let observation:unknown={};
@@ -226,7 +226,10 @@ export class Bridge {
                 Buffer.byteLength(JSON.stringify(raw))<=8192)observation=raw;
           } catch { /* Missing evidence backs off without replacing a reliable quote. */ }
         }
-        if(await this.call('pollCurrent',{source})===true)await this.call('report',{source,observation});
+        if(await this.call('pollCurrent',{source})===true){
+          const outcome=await this.call('report',{source,observation});
+          if(outcome.data?.queued)await dispatch?.();
+        }
       } catch { /* An unresolved lease can expire independently of later polls. */ }
     }
   }

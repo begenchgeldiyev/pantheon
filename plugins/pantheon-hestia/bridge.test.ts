@@ -53,6 +53,21 @@ test('only public watch fields leave',async()=>{
   expect(await p.observe(criteria,rule)).toEqual({available:false});
 });
 
+test('a short-lived alert is dispatched before waiting for subsequent observations',async()=>{
+  const criteria={kind:'flights' as const,subjects:['tomsk']};
+  const rule={subject:'tomsk',unit:'flight' as const,currency:'RUB' as const,party:2,terms:'regular',host:'example.org',maxAge:60};
+  const order:string[]=[];
+  const b=new Bridge(async({action,source})=>{
+    if(action==='polls')return [1,2,3].map(source=>({source,criteria,rule}));
+    if(action==='pollCurrent')return true;
+    if(action==='report')return {data:{queued:source===1}};
+  });
+  await b.setup({account:'test',forum:'-100111',bot:'33',pair:['11','22'],terms:{tomsk:'Томск'},topics:{general:'General'},watchRules:[{criteria,rule}]});
+  await b.poll({observe:async()=>{order.push('poll');if(order.length>1)throw Error('timeout');return {rule};}},
+    async()=>{order.push('dispatch');});
+  expect(order).toEqual(['poll','dispatch','poll','poll']);
+});
+
 test('real service and Telegram adapters isolate credentials, files and voice, reject missing capabilities',async()=>{
   const {Providers}=await import('./providers.ts');
   const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'},watchRules:[]};

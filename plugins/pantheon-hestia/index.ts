@@ -6,7 +6,7 @@ import {active} from './admission.ts';
 import {prepareMedia,voiceReply,type MediaContext} from './media.ts';
 import {deliver} from './outbound.ts';
 import {Providers,privateText} from './providers.ts';
-import {startScheduler} from './scheduler.ts';
+import {startScheduler,tick} from './scheduler.ts';
 import type {Data,Result,TrustedTurn} from './contracts.ts';
 import {containsLink,type Evidence,type PublicCriteria,type Research} from './research.ts';
 
@@ -246,9 +246,13 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   const hooks=new Map<symbol,unknown>([[admission,ingress],[outbound,async()=>false],[payload,project],
     [controls,(change:Parameters<Bridge['controls']>[0])=>bridge.controls(change)],[runtime,{tool,end}]]);
   for(const key of hooks.keys())if(Reflect.has(globalThis,key))throw Error('Shared hooks already active');
+  const flush=()=>tick(seconds(),{...io,scope:bridge.scope,due:()=>bridge.due()});
   const cancel=startScheduler({...io,scope:bridge.scope,due:async()=>{
     if(!active(await check())||stopped)return [];
-    await bridge.reconcile();await bridge.poll({observe:(criteria,rule)=>stopped?Promise.resolve({}):provider.observe(criteria,rule)});return bridge.due();
+    await bridge.reconcile();
+    await flush();
+    await bridge.poll({observe:(criteria,rule)=>stopped?Promise.resolve({}):provider.observe(criteria,rule)},flush);
+    return bridge.due();
   }});
   for(const [key,fn] of hooks)Reflect.set(globalThis,key,fn);
   return {tool,end,idle:()=>Promise.all(pending),stop(){

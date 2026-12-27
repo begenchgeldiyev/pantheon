@@ -190,10 +190,10 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
         grant=memory._active(db,key)
         where=KEY+' AND ref=? AND revision=? AND lease=? AND deadline>? AND stopped=0'
         params=(*key,ref['job'],ref['revision'],ref['occurrence'],now)
-        row=db.execute('SELECT topic,threshold,cadence,once_only,last_value,announced,failures,deadline,queued,rule,observation FROM watches WHERE '+where,params).fetchone()
+        row=db.execute('SELECT topic,threshold,cadence,last_value,announced,failures,deadline,queued,rule,observation FROM watches WHERE '+where,params).fetchone()
         if not grant or grant['epoch']!=ref['epoch'] or not row or not 0<=now-ref['occurrence']<120:
             return DENIED
-        topic,threshold,cadence,once,last,announced,errors,deadline,queued,saved,previous=row
+        topic,threshold,cadence,last,announced,errors,deadline,queued,saved,previous=row
         if not jobs._open(db,key,topic):
             return DENIED
         rule=json.loads(saved)
@@ -220,8 +220,8 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
             jobs._insert(db,key,topic,now,expires,_alert(rule,observation),plan)
         elif threshold is not None and value>threshold:
             announced=None
-        state.change(db,'watches','UPDATE watches SET observation=?,last_value=?,announced=?,queued=?,next_at=?,lease=NULL,failures=0,stopped=? WHERE '+where,
-                   (_json(observation),value,announced,change if notify else None,now+cadence,bool(once and notify),*params))
+        state.change(db,'watches','UPDATE watches SET observation=?,last_value=?,announced=?,queued=?,next_at=?,lease=NULL,failures=0 WHERE '+where,
+                   (_json(observation),value,announced,change if notify else None,now+cadence,*params))
         return dict(status='ok',data=dict(queued=notify))
 
 

@@ -13,6 +13,7 @@ from hestia_state import open_store
 class WatchTest(unittest.TestCase):
     def setUp(self):
         root=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root=root
         self.db=self.enterContext(closing(open_store(root)))
         self.scope=dict(account='fixture',forum='-100111')
         access.configure(self.db,self.scope,pair=['123','456'],bot='789')
@@ -155,12 +156,28 @@ class WatchTest(unittest.TestCase):
         watches.observe_watch(self.db,self.poll(7302),self.obs,7303)
         self.assertEqual(jobs.due(self.db,self.scope,7304),[])
 
+    def test_unsubmitted_once_refreshes_after_expiry_and_restart(self):
+        from hestia_state import write
+        self.cmd['args']['once']=True
+        self.rule.update(maxAge=60)
+        self.start()
+        watches.observe_watch(self.db,self.poll(100),self.obs,101)
+        self.db.close()
+        self.db=self.enterContext(closing(open_store(self.root)))
+        self.assertEqual(jobs.due(self.db,self.scope,161),[])
+        watches.observe_watch(self.db,self.poll(3701),dict(self.obs,asOf=3701),3702)
+        ready,=jobs.due(self.db,self.scope,3703)
+        with write(self.db):
+            self.assertTrue(jobs.submit(self.db,ready['source'],3703))
+        self.assertEqual(watches.polls(self.db,self.scope,7400),[])
+        self.assertEqual(self.db.execute('SELECT stopped,announced,queued FROM watches').fetchone(),(1,'threshold',None))
+
     def test_terminal_goal_can_be_stopped_before_transport(self):
         self.cmd['args']['once']=True
         ref=self.start()
         watches.observe_watch(self.db,self.poll(100),self.obs,101)
         ready,=jobs.due(self.db,self.scope,102)
-        self.assertEqual(watches.polls(self.db,self.scope,3800),[])
+        self.assertEqual(watches.polls(self.db,self.scope,102),[])
         stop=dict(self.cmd,op='watch.stop',revision=1,args=dict(ref=ref['ref']),source=dict(self.src,message='13'))
         self.assertEqual(watches.manage(self.db,stop,103)['status'],'ok')
         self.assertIsNone(jobs.resolve(self.db,ready['source'],104))

@@ -250,7 +250,7 @@ def submit(db,source,now):
     # Only submission, never queueing or expiry, records an announcement.
     for _,_,plan in batch[1]:
         if plan and plan.startswith('watch:'):
-            state.change(db,'watches','UPDATE watches SET announced=queued,queued=NULL WHERE '+KEY+' AND ref=?',
+            state.change(db,'watches','UPDATE watches SET announced=queued,queued=NULL,stopped=once_only WHERE '+KEY+' AND ref=?',
                          (*access._scope(source['scope']),plan[6:]))
     return True
 

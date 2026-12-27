@@ -100,7 +100,7 @@ def concert(fetch,source,rule,month,token):
     return dict(url=url,asOf=at,proof='price' if price else 'free',value=party*price)
 
 
-def travel(fetch,source,rule,token,now):
+def travel(fetch,source,rule,token,clock):
     flight=rule['unit']=='flight'
     party=rule['party']
     if flight:
@@ -110,16 +110,17 @@ def travel(fetch,source,rule,token,now):
     else:
         day=source['checkin']
         params=dict(engine='google_hotels',q=source['name'],check_in_date=day,check_out_date=source['checkout'])
-    check(date.fromisoformat(day)>datetime.fromtimestamp(now,timezone.utc).date())
+    check(date.fromisoformat(day)>datetime.fromtimestamp(clock(),timezone.utc).date())
     params.update(currency='RUB',adults=party)
     raw,stamp=fetch('serpapi.com','/search.json?'+urlencode(dict(params,api_key=token,no_cache='true',hl='en')))
+    received=clock()
     data=json.loads(raw)
     meta=data['search_metadata']
     echoed=data['search_parameters']
     check(meta['status']=='Success' and not data.get('error') and all(key(echoed[k])==key(v) for k,v in params.items())
           and not any(echoed.get(k) for k in ('children','infants_in_seat','infants_on_lap')))
     at=int(datetime.strptime(meta['processed_at'],'%Y-%m-%d %H:%M:%S UTC').replace(tzinfo=timezone.utc).timestamp())
-    check(at<=now)
+    check(at<=received)
     if flight:
         offers=[]
         for row in data.get('best_flights',[])+data.get('other_flights',[]):
@@ -133,7 +134,9 @@ def travel(fetch,source,rule,token,now):
         query=f"one way nonstop {source['departure']} to {source['arrival']} on {day} {party} adults economy"
         url='https://www.google.com/travel/flights?'+urlencode(dict(q=query,curr='RUB'))
     else:
-        room,=[r for r in data['properties'] if r['property_token']==source['property'] and r['name']==source['name']]
+        details=data.get('search_information',{}).get('hotels_results_state')=='Showing results for property details'
+        properties=[data] if details else data['properties']
+        room,=[r for r in properties if r['property_token']==source['property'] and r['name']==source['name']]
         check(any(p.get('source') for p in room['prices']))
         price=room['total_rate' if rule['unit']=='stay' else 'rate_per_night']['extracted_lowest']
         check(positive(price))
@@ -166,7 +169,7 @@ class Catalog:
             elif kind=='concert':
                 result=concert(fetch,source,rule,body['criteria'].get('month'),token)
             else:
-                result=travel(fetch,source,rule,token,clock())
+                result=travel(fetch,source,rule,token,clock)
             result.update(rule=rule,available=True)
             if comparable(result,rule,None,int(clock())):
                 return result

@@ -107,6 +107,32 @@ class ObservationTest(unittest.TestCase):
             with patch.dict(self.reply['search_parameters'],{key:bad}):self.assertEqual(poll(),{})
         self.reply['search_metadata']['processed_at']='2025-01-02 10:00:00 UTC';self.assertEqual(poll(),{})
 
+    def test_serp_processing_time_is_checked_at_receipt(self):
+        self.serp(engine='google_hotels',q='Hotel A',check_in_date='2025-02-01',check_out_date='2025-02-03')
+        self.reply['properties']=[dict(name='Hotel A',property_token='token',total_rate=dict(extracted_lowest=6500),
+                                       prices=[dict(source='hotel')])]
+        self.stamp=NOW+2
+        def poll(processed):
+            self.reply['search_metadata']['processed_at']='2025-01-02 '+processed+' UTC'
+            self.calls.clear()
+            self.api.clock=lambda: NOW+2 if self.calls else NOW
+            return self.api.call('observe',self.hotel)
+        self.assertEqual(poll('12:00:02').get('asOf'),NOW+2)
+        self.assertEqual(poll('12:00:03'),{})
+        self.assertEqual(poll('11:00:02'),{})
+
+    def test_single_property_details_require_exact_hotel_and_stay_offer(self):
+        self.serp(engine='google_hotels',q='Hotel A',check_in_date='2025-02-01',check_out_date='2025-02-03')
+        self.reply.update(search_information=dict(hotels_results_state='Showing results for property details'),
+                          name='Hotel A',property_token='token',prices=[dict(source='hotel')],
+                          total_rate=dict(extracted_lowest=6500),rate_per_night=dict(extracted_lowest=3200))
+        def poll():return self.api.call('observe',self.hotel)
+        self.assertEqual(poll().get('value'),6500)
+        for field,bad in [('property_token','other'),('name','Hotel B'),('prices',[]),('total_rate',{}),
+                          ('search_information',{}),('search_parameters',dict(self.reply['search_parameters'],adults=1))]:
+            with self.subTest(field=field),patch.dict(self.reply,{field:bad}):
+                self.assertEqual(poll(),{})
+
     def test_hotel_never_prices_a_stay_from_nightly_minimum(self):
         self.serp(engine='google_hotels',q='Hotel A',check_in_date='2025-02-01',check_out_date='2025-02-03')
         room=dict(name='Hotel A',property_token='token',rate_per_night=dict(extracted_lowest=3200),prices=[dict(source='hotel')])

@@ -291,6 +291,7 @@ test('only Hestia cites actual evidence',async t=>{
   await a.end('См. https://evil.org');
   assert.deepEqual(sent.map(s=>s.part.kind),['voice','text']);
   assert.match(sent[1].part.text,/example.org\/museum/);assert.doesNotMatch(sent[1].part.text,/evil/);
+  assert.match(sent[1].part.text,/В 10/);
   const b=await begin(update(722,'Проверь'),async()=>null);
   assert.equal((await b.call()).status,'failed');await b.end('NO_REPLY');
   assert.equal(sent[2].part.text,'Не удалось проверить информацию по источникам.');
@@ -299,6 +300,16 @@ test('only Hestia cites actual evidence',async t=>{
   assert.equal((await search({...turn},museum,new AbortController().signal)).status,'denied');
   assert.equal((await search(turn,{...museum,actor:11},new AbortController().signal)).status,'clarify');
   assert.equal((await search(turn,museum,AbortSignal.abort())).status,'failed');
+});
+
+test('proactive research respects both silence tokens',async t=>{
+  const {begin,sent}=await questions(t);
+  let id=730;
+  for(const token of ['NO_REPLY','REPLY_SKIP']){
+    const turn=await begin(update(++id,'Гуляем'),async(q,g)=>evidence(g));
+    assert.equal((await turn.call()).status,'ok');await turn.end(token);
+  }
+  assert.deepEqual(sent,[]);
 });
 
 test('watch poll, queued job and atomic submission survive a transport timeout',async t=>{

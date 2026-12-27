@@ -224,12 +224,12 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       if(!run.ready||run.lookup||!await bridge.current(turn)||find(ctx)!==run)return;
       if(!event.success&&!run.failed)return;
       let text=run.failed?'Не удалось проверить информацию по источникам.':answer(event.messages);
-      if(run.evidence && (containsLink(text)||!text||['NO_REPLY','REPLY_SKIP'].includes(text)||text.length>3000))
+      if(run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
       if(!text||['NO_REPLY','REPLY_SKIP'].includes(text))return;
       const voice=!!msg.voice||/ответь голосом|голосовое сообщение/iu.test(msg.text??'');
       let audio:Buffer|undefined;
-      const parts=await voiceReply(voice,text,voice&&!run.evidence&&/https?:|\n|\d/.test(text)?text:'',async value=>{
+      const parts=await voiceReply(voice,text,voice&&(run.evidence||/https?:|\n|\d/.test(text))?text:'',async value=>{
         if(!await bridge.current(turn)||find(ctx)!==run)throw Error('Closed turn');
         audio=await provider.synthesize(value);return randomUUID();
       });

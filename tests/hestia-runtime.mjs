@@ -549,6 +549,10 @@ test('Zeus research has no ambient session',async t=>{
   assert.deepEqual(body.tools??[],[]);
   assert.doesNotMatch(JSON.stringify(body),/owner-canary|forum-canary|previous_response_id|sessionKey|workspace/);
   assert.match(JSON.stringify(body),/Музей/);
+  f.prefix=[{type:'reasoning',id:'rs_fixture',summary:[{type:'summary_text',text:'private-canary'}]}];
+  assert.deepEqual(await f.ask(),answer,'only the final cited text is public');
+  f.prefix.push({type:'function_call',name:'message',arguments:'{}',id:'fc_fixture',call_id:'call_fixture',status:'completed'});
+  assert.equal(await f.ask(),null,'a tool call must invalidate even an otherwise valid answer');
 });
 
 test('challenge, revoked generation and hidden tools',async t=>{

@@ -72,8 +72,10 @@ export function zeusResearch(cfg,live){
       await check();
       const answer=await once(`${baseUrl}/responses`,apiKey,check,()=>complete(model,
         {systemPrompt:instruction,messages:[{role:'user',content,timestamp:Date.now()}]},options,assertCurrent));
-      if(answer.stopReason!=='stop'||answer.content.length!==1||answer.content[0].type!=='text')return null;
-      return guard.citedAnswer(JSON.parse(answer.content[0].text),sources);
+      // Responses may precede the single final text with reasoning metadata.
+      const final=answer.content.at(-1);
+      if(answer.stopReason!=='stop'||final?.type!=='text'||answer.content.slice(0,-1).some(part=>part.type!=='thinking'))return null;
+      return guard.citedAnswer(JSON.parse(final.text),sources);
     }catch{return null;}
   };
 }

@@ -41,11 +41,15 @@ export async function researchFixture(t,config){
     const text=f.text;
     const item={id:'msg_fixture',type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text,annotations:[]}]};
     res.writeHead(200,{'content-type':'text/event-stream'});
-    for(const event of [{type:'response.output_item.added',output_index:0,item:{...item,content:[]}},
-      {type:'response.content_part.added',output_index:0,content_index:0,part:{type:'output_text',text:'',annotations:[]}},
-      {type:'response.output_text.delta',output_index:0,content_index:0,delta:text},
-      {type:'response.output_item.done',output_index:0,item},
-      {type:'response.completed',response:{id:'resp_fixture',status:'completed',output:[item],usage:{input_tokens:1,output_tokens:1,total_tokens:2}}}])
+    const prefix=f.prefix??[];
+    const output_index=prefix.length;
+    const events=prefix.flatMap((item,output_index)=>[
+      {type:'response.output_item.added',output_index,item},{type:'response.output_item.done',output_index,item}]);
+    for(const event of [...events,{type:'response.output_item.added',output_index,item:{...item,content:[]}},
+      {type:'response.content_part.added',output_index,content_index:0,part:{type:'output_text',text:'',annotations:[]}},
+      {type:'response.output_text.delta',output_index,content_index:0,delta:text},
+      {type:'response.output_item.done',output_index,item},
+      {type:'response.completed',response:{id:'resp_fixture',status:'completed',output:[...prefix,item],usage:{input_tokens:1,output_tokens:1,total_tokens:2}}}])
       res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     res.end();
   });

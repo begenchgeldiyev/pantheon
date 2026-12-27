@@ -18,8 +18,12 @@ test('citations belong to this lookup',()=>{
   const rows=research.sourcesFor([good,good,...['http://a.org','https://a.org:443','https://127.1',
     'https://u@a.org','https://a.local.','https://a.org/?url=http%3A%2F%2Fprivate.lan'].map(url=>({...good,url}))]);
   expect(rows).toEqual([{...good,untrusted:true}]);
-  for(const snippet of ['Unfortunately, bots use DuckDuckGo too','Please complete the CAPTCHA'])
-    expect(research.sourcesFor([{...good,snippet}])).toEqual([]);
+  for(const snippet of ['Unfortunately, bots use DuckDuckGo too','Please complete the CAPTCHA',
+    'Verify you are a human','Checking your browser before accessing example.org']){
+    const challenge=research.sourcesFor([{...good,snippet}]);
+    expect(challenge).toEqual([]);
+    expect(research.citedAnswer({answer:'В 10',citations:[0]},challenge)).toBeNull();
+  }
   const ok={answer:'В 10',citations:[0]};
   expect(research.citedAnswer(ok,rows)).toEqual({answer:'В 10',sources:rows,untrusted:true});
   for(const extra of [{answer:'  '},{answer:'см. https://evil.org'},{answer:'evil.org'}, {op:'cancel'},

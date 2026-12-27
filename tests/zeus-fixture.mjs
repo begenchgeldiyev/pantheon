@@ -15,7 +15,7 @@ registerHooks({load(url,ctx,next){
   return {...out,source:String(out.source).replace('m=await researchTransport(i.href,j,',`
     if(i.pathname==='/v1/responses')await globalThis.lookupFixture?.beforeModel?.();
     m=await researchTransport(i.href,j,`).replace('const t=captureGuardedFetchRequestAuthority();',`
-    if(e.url.startsWith('https://ollama.com/api/')){
+    if(e.url.startsWith('https://ollama.com/api/')||e.url==='https://api.groq.com/openai/v1/responses'){
       e.lookupFn=async()=>{globalThis.lookupFixture.beforeSend?.();return [{address:'8.8.8.8',family:4}]};
       e.fetchImpl=globalThis.lookupFixture.fetch;
     }const t=captureGuardedFetchRequestAuthority();`)};
@@ -68,7 +68,7 @@ export async function researchFixture(t,config){
   const {O:set,t:clear}=await load('runtime-snapshot-CHOx-IX-');set(f.cfg);
   const gate=Symbol.for('pantheon.telegram.admission');
   t.after(()=>{server.close();clear();delete globalThis.lookupFixture;delete process.env.PANTHEON_PROFILE_FILE;
-    delete process.env.PANTHEON_RESEARCH_KEY;delete process.env.CLIPROXY_API_KEY;rmSync(dir,{recursive:true});});
+    delete process.env.PANTHEON_RESEARCH_PROVIDER;delete process.env.PANTHEON_RESEARCH_KEY;delete process.env.CLIPROXY_API_KEY;rmSync(dir,{recursive:true});});
   const {admitTelegram}=await load('pantheon-telegram-boundary');
   f.ask=async()=>{
     const previous=globalThis[gate];

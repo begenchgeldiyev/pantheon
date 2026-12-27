@@ -92,10 +92,15 @@ session, history, file access or direct delivery. Only Hestia cites the resultin
 HTTPS links in the originating topic. Verification failure while authorized:
 `Не удалось проверить информацию по источникам.` A revoked turn stays silent.
 
-The only transport exercised here is the bundled `ollama` search provider with
-its hosted endpoint `https://ollama.com/api/web_search`, explicitly selected in
-`tools.web.search.provider`, dedicated `PANTHEON_RESEARCH_KEY` and a pinned
-loopback Responses proxy (`CLIPROXY_API_KEY`). This is an offline candidate.
+Set `PANTHEON_RESEARCH_PROVIDER=groq` and a dedicated `PANTHEON_RESEARCH_KEY`
+for [public retrieval](adr/0014-hestia-provider-boundary.md). One guarded
+POST to `https://api.groq.com/openai/v1/responses` uses `openai/gpt-oss-120b`
+with only `browser_search`. Require completed search and page opens. The
+provider may run several internal browser calls within that request. Only the
+opened URLs, titles and excerpts go to the pinned loopback Zeus Responses
+proxy (`CLIPROXY_API_KEY`). No personal web setting is required. With the
+selector absent the original fixture requires `tools.web.search.provider`
+set to `ollama` with its own key for `https://ollama.com/api/web_search`.
 Verify eligibility, cost, privacy, credentials and unchanged owner behavior
 before considering a change to global settings. Any other provider needs a
 reviewed single-send transport and disconnected replay first. Redirects, retries,

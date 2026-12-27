@@ -9,6 +9,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from typing import BinaryIO
 
@@ -41,6 +42,13 @@ def extract(stream: BinaryIO, limits: dict) -> dict:
               '--ro-bind','/usr/share','/usr/share','--ro-bind','/usr/bin/python3','/usr/bin/python3',
               '--ro-bind',str(Path(__file__).resolve()),'/worker.py','--ro-bind',str(source),'/input',
               '--dev','/dev','--proc','/proc','--tmpfs','/tmp','--chdir','/tmp','--setenv','PATH','/usr/bin']
+        if limits['mime'] in ('audio/ogg','video/mp4'):
+            # Ubuntu's FFmpeg dependencies cross /etc/alternatives. Recreate
+            # only these links into the read-only library tree, never mount /etc.
+            abi=sysconfig.get_config_var('MULTIARCH')
+            for lib in ('blas','lapack'):
+                soname=f'lib{lib}.so.3'
+                argv.extend(['--symlink',f'/usr/lib/{abi}/{lib}/{soname}',f'/etc/alternatives/{soname}-{abi}'])
         for name,path in paths.items():
             if name!='bwrap':
                 argv.extend(['--ro-bind',path,'/usr/bin/'+name])

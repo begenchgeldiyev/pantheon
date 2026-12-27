@@ -1,8 +1,12 @@
 from base64 import b64decode
 from io import BytesIO
+from pathlib import Path
 import shutil
 import subprocess
+import sysconfig
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 from hestia_media import extract
@@ -19,6 +23,33 @@ def image(fmt='PNG'):
 
 def decode(data,mime,**overrides):
     return extract(BytesIO(data),dict(LIMITS,mime=mime,**overrides))
+
+
+class SandboxTest(unittest.TestCase):
+    def test_ubuntu_codec_libraries_load_without_host_etc(self):
+        # A static build of ffprobe would mask broken Ubuntu loader links.
+        abi=sysconfig.get_config_var('MULTIARCH')
+        for lib in ('blas','lapack'):
+            path=Path(f'/usr/lib/{abi}/lib{lib}.so.3')
+            if not path.is_symlink() or path.readlink().parent!=Path('/etc/alternatives'):
+                self.skipTest('no Ubuntu BLAS/LAPACK alternatives')
+        with tempfile.TemporaryDirectory() as root:
+            probe=Path(root)/'probe.py'
+            probe.write_text('''from ctypes import CDLL
+from pathlib import Path
+import json
+try:
+    CDLL('libblas.so.3')
+    CDLL('liblapack.so.3')
+except OSError as error:
+    print(json.dumps(str(error)))
+    raise SystemExit
+print(json.dumps(sorted(str(p) for p in Path('/etc').rglob('*'))))
+''')
+            with patch('hestia_media.__file__',str(probe)):
+                visible=decode(b'OggS','audio/ogg')
+        self.assertEqual(visible,['/etc/alternatives',f'/etc/alternatives/libblas.so.3-{abi}',
+                                  f'/etc/alternatives/liblapack.so.3-{abi}'])
 
 
 class MediaTest(unittest.TestCase):

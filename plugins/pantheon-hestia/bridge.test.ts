@@ -38,6 +38,21 @@ test('Telegram adapter verifies all three identities and preserves explicit topi
   expect(await p.send({...settings,forum:'-100222',topic:'34'},{kind:'text',text:'чай'})).toBe('failed');
 });
 
+test('only public watch fields leave',async()=>{
+  const {Providers}=await import('./providers.ts');
+  const criteria={kind:'concert' as const,subjects:['tea']};
+  const rule={subject:'tea',unit:'ticket' as const,currency:'RUB' as const,party:2,terms:'regular',host:'example.org',maxAge:300};
+  const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'},watchRules:[{criteria,rule}]};
+  const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'abc',voice:'female'},async(url,options)=>{
+    expect(url).toBe('https://example.org/v1/observe');expect(options.method).toBe('POST');
+    expect(options.redirect).toBe('error');expect(options.signal).toBeInstanceOf(AbortSignal);
+    expect(new Headers(options.headers).get('authorization')).toBe('Bearer abc');
+    expect(JSON.parse(String(options.body))).toEqual({criteria,rule});
+    return Response.json({available:false});
+  });
+  expect(await p.observe(criteria,rule)).toEqual({available:false});
+});
+
 test('real service and Telegram adapters isolate credentials, files and voice, reject missing capabilities',async()=>{
   const {Providers}=await import('./providers.ts');
   const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'}};

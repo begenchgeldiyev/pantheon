@@ -1,7 +1,7 @@
 """Scope public observations, suppress stale polls and queue cited changes."""
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 if __package__:
@@ -16,6 +16,58 @@ else:
 KEY=jobs.KEY
 DENIED=jobs.DENIED
 DEFAULT={'flights':21600,'concert':3600,'hotel':86400,'series':604800}
+UNITS={'flight':'flights','ticket':'concert','night':'hotel','stay':'hotel','episode':'series'}
+
+
+def _integer(value):
+    return type(value) is int and 0 <= value <= state.MAX_INT
+
+
+def valid_rule(kind: str, rule: dict) -> bool:
+    if type(rule) is not dict or set(rule) != {'subject','unit','currency','party','terms','host','maxAge'}:
+        return False
+    host=rule['host']
+    if (not isinstance(kind,str) or kind not in DEFAULT or not isinstance(rule['unit'],str) or UNITS.get(rule['unit']) != kind or
+            not _integer(rule['maxAge']) or not rule['maxAge'] or not _integer(rule['party']) or
+            not isinstance(host,str) or len(host)>200 or
+            not re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}',host) or
+            host.endswith(('.internal','.local','.localhost','.home','.lan','.onion','.home.arpa','.intranet'))):
+        return False
+    for key in ('subject','terms'):
+        if not isinstance(rule[key],str) or not re.fullmatch(r'[\w-]{1,80}',rule[key]):
+            return False
+    if kind=='series':
+        return rule['currency'] is None and rule['party']==0
+    return rule['currency']=='RUB' and rule['party']>0
+
+
+def comparable(observation: dict, rule: dict, previous: dict | None, now: int) -> bool:
+    try:
+        kind=UNITS.get(rule['unit'])
+        fields={'rule','url','asOf','available','value','proof'}
+        if kind=='series':
+            fields.add('releasedAt')
+        if (type(observation) is not dict or set(observation)!=fields or observation['available'] is not True or
+                not valid_rule(kind,rule) or not valid_rule(kind,observation['rule']) or observation['rule']!=rule):
+            return False
+        url,at,value=observation['url'],observation['asOf'],observation['value']
+        if (not _integer(value) or not _integer(at) or not 0<=now-at<rule['maxAge'] or
+                not isinstance(url,str) or len(url)>240 or not url.startswith('https://') or
+                urlsplit(url).netloc!=rule['host'] or re.search(r'\s',url) or
+                re.search(r'//|[\\\x00-\x1f]|%(?:25|2f|5c)|[?&](?:url|next|redirect\w*|target|dest)=',unquote(url[8:]),re.I)):
+            return False
+        if previous is not None and (previous['rule']!=rule or previous['asOf']>at or
+                (previous['asOf']==at and previous['value']!=value)):
+            return False
+        if kind=='series':
+            released=observation['releasedAt']
+            return (observation['proof']=='released' and value>0 and _integer(released) and released<=at and
+                    (previous is None or value>=previous['value']))
+        if value==0:
+            return kind=='concert' and observation['proof']=='free'
+        return observation['proof']=='price'
+    except (ValueError,TypeError,KeyError):
+        return False
 
 
 def _init(db):

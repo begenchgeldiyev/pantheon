@@ -3,6 +3,12 @@ import {homedir} from 'node:os';
 import {join} from 'node:path';
 import type {Settings} from './bridge.ts';
 import type {DeliveryIO,Part} from './outbound.ts';
+import type {PublicCriteria} from './research.ts';
+
+export type Rule={subject:string;unit:'flight'|'ticket'|'night'|'stay'|'episode';currency:'RUB'|null;
+  party:number;terms:string;host:string;maxAge:number};
+export type Observation={rule:Rule;url:string;asOf:number;available:true;value:number;
+  proof:'price'|'free'|'released';releasedAt?:number};
 
 type Secrets={telegram:string;service:string;token:string;voice:string};
 function unavailable():never{throw Error('Shared provider unavailable')}
@@ -87,6 +93,7 @@ export class Providers {
     return (await bytes(response,32*1024**2)).toString('base64');
   }
   async search(query:string):Promise<unknown[]>{return (await this.service('search',{query})).results}
+  observe(criteria:PublicCriteria,rule:Rule):Promise<unknown>{return this.service('observe',{criteria,rule})}
   rate(currency:string,date:string):Promise<unknown>{return this.service('rate',{currency,date})}
   async transcribe(audio:string):Promise<string>{
     const {text}=await this.service('transcribe',{audio});

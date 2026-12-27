@@ -24,6 +24,29 @@ class WatchTest(unittest.TestCase):
         self.cmd=dict(v=1,op='watch.start',source=self.src,revision=0,item='watch',
                       args=dict(criteria=self.criteria,threshold=50000,deadline=900000,cadence=3600,once=False))
         self.obs=dict(value=49000,url='https://example.org/flights')
+        self.rule=dict(subject='tomsk-colombo',unit='flight',currency='RUB',party=2,terms='economy',host='example.org',maxAge=7200)
+
+    def test_comparable_observation(self):
+        rule=self.rule
+        good=dict(self.obs,rule=rule,asOf=100,available=True,proof='price')
+        self.assertTrue(watches.valid_rule('flights',rule))
+        self.assertFalse(watches.valid_rule('flights',dict(rule,unit=[])))
+        self.assertTrue(watches.comparable(good,rule,None,101))
+        for field,value in dict(subject='other',terms='business',unit='stay',currency='USD',party=1,host='evil.org',maxAge=5).items():
+            self.assertFalse(watches.comparable(dict(good,rule=dict(rule,**{field:value})),rule,None,101))
+        for patch in [dict(asOf=99),dict(asOf=102),dict(asOf=True),dict(value=1.5),dict(available=1),dict(available=False),
+                      dict(value=True),dict(value=0),dict(proof='free'),dict(value=1),dict(url='https://evil.org/'),
+                      dict(url='https://example.org:443/'),dict(url='https://example.org/?url=https://evil.org'),dict(releasedAt=100)]:
+            self.assertFalse(watches.comparable(dict(good,**patch),rule,good,101),patch)
+        self.assertFalse(watches.comparable({k:v for k,v in good.items() if k!='value'},rule,None,101))
+        self.assertFalse(watches.comparable(good,rule,None,7300))
+        ticket=dict(rule,unit='ticket')
+        self.assertTrue(watches.comparable(dict(good,rule=ticket,value=0,proof='free'),ticket,None,101))
+        episode=dict(rule,unit='episode',currency=None,party=0)
+        released=dict(good,rule=episode,value=4,proof='released',releasedAt=100)
+        self.assertTrue(watches.comparable(released,episode,None,101))
+        for patch in [dict(releasedAt=101),dict(proof='announced'),dict(asOf=101,value=3)]:
+            self.assertFalse(watches.comparable(dict(released,**patch),episode,released,101))
 
     def start(self):
         return watches.manage(self.db,self.cmd,100)['data']

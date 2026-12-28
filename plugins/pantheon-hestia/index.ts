@@ -97,8 +97,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     throw Error('Shared dependencies unavailable');
   const profile=provided?null:validate(settings,config);
   const prices=settings.watchRules.filter(row=>row.criteria.kind!=='series');
-  const {scheduledResearch,scheduledCurrent}=await import(boundary);
-  if(typeof scheduledCurrent!=='function')throw Error('Shared scheduler unavailable');
+  const {scheduledResearch,scheduledCurrent,scheduledAuthority}=await import(boundary);
+  if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
       !provided&&(process.env.PANTHEON_RESEARCH_PROVIDER!=='groq'||!process.env.PANTHEON_RESEARCH_KEY||!process.env.CLIPROXY_API_KEY)))
     throw Error('Shared price research unavailable');
@@ -257,7 +257,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     [controls,(change:Parameters<Bridge['controls']>[0])=>bridge.controls(change)],[runtime,{tool,end}]]);
   for(const key of hooks.keys())if(Reflect.has(globalThis,key))throw Error('Shared hooks already active');
   const live=()=>!stopped&&scheduledCurrent(bridge.scope,ingress)===true;
-  const scheduledIO=bridge.delivery((target,part)=>live()?provider.send(target,part):Promise.resolve('failed'));
+  const scheduledIO={...bridge.delivery((target,part)=>live()?provider.send(target,part):Promise.resolve('failed')),
+    authority:()=>scheduledAuthority(bridge.scope,ingress)};
   const flush=()=>tick(seconds(),{...scheduledIO,scope:bridge.scope,due:()=>bridge.due()});
   const lifetime=new AbortController();
   let polling=false;

@@ -126,6 +126,45 @@ class WatchTest(unittest.TestCase):
         self.assertIsNone(jobs.resolve(self.db,ready['source'],3704))
         self.assertEqual(watches.polls(self.db,self.scope,7400),[])
 
+    def test_denied_commit_preserves_baseline_and_leaves_no_visible_alert(self):
+        self.start()
+        watches.observe_watch(self.db,self.poll(100),dict(self.obs,value=60000),101)
+        source=self.poll(3701)
+        observation=dict(self.obs,asOf=3701)
+        with closing(open_store(self.root)) as reader:
+            def refuse():
+                self.assertEqual(reader.execute('SELECT last_value FROM watches').fetchone(),(60000,))
+                self.assertEqual(reader.execute('SELECT count(*) FROM reminders').fetchone(),(0,))
+                return False
+            with self.assertRaises(PermissionError):
+                watches.observe_watch(self.db,source,observation,3702,confirm=refuse,authority='a'*64)
+        self.assertEqual(self.db.execute('SELECT last_value,lease FROM watches').fetchone(),(60000,3701))
+        self.assertEqual(jobs.due(self.db,self.scope,3703),[])
+
+    def test_price_generation_survives_restart_without_blocking_ordinary_reminders(self):
+        self.start()
+        reminder=dict(self.cmd,op='reminder.create',item='other',args=dict(at=101,text='чай'))
+        self.assertEqual(jobs.manual(self.db,reminder,100)['status'],'ok')
+        watches.observe_watch(self.db,self.poll(100),self.obs,101,authority='a'*64,confirm=lambda:True)
+        listing=jobs.manual(self.db,dict(self.cmd,op='reminder.list',args={}),102)
+        self.assertEqual([r['text'] for r in listing['data']['items']],['чай'])
+        with closing(open_store(self.root)) as restarted:
+            rows=jobs.due(restarted,self.scope,102)
+            self.assertEqual(len(rows),2)
+            self.assertEqual({r.get('authority'):'чай' in r['text'] for r in rows},{None:True,'a'*64:False})
+
+    def test_resume_rechecks_prices_instead_of_sending_an_old_epoch_alongside_the_digest(self):
+        self.start()
+        reminder=dict(self.cmd,op='reminder.create',item='other',args=dict(at=101,text='чай'))
+        self.assertEqual(jobs.manual(self.db,reminder,100)['status'],'ok')
+        watches.observe_watch(self.db,self.poll(100),self.obs,101,authority='a'*64,confirm=lambda:True)
+        self.assertEqual(len(jobs.due(self.db,self.scope,102)),2)
+        for paused in (True,False):
+            access.controls(self.db,self.scope,owner_paused=paused,calendar_enabled=True)
+        self.assertEqual([r['text'] for r in jobs.due(self.db,self.scope,103)],['Напоминаю: чай'])
+        watches.observe_watch(self.db,self.poll(3701),dict(self.obs,asOf=3701),3702,authority='b'*64,confirm=lambda:True)
+        self.assertEqual([r.get('authority') for r in jobs.due(self.db,self.scope,3703) if '₽' in r['text']],['b'*64])
+
     def test_watch_backoff_and_expiry(self):
         self.start()
         watches.observe_watch(self.db,self.poll(100),{},101)

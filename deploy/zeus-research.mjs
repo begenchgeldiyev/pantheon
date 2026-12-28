@@ -1,5 +1,7 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
+import {pinRun,profileOptions} from './pantheon-agent-profiles.mjs';
 
 // OpenClaw's beforeRequest accepts synchronous callbacks only. Await the
 // turn check after DNS and immediately before initiating this exact send.
@@ -98,11 +100,27 @@ async function ollamaSources(query,key,check,guard,assertCurrent){
     title:unwrap(r.title),snippet:unwrap(r.snippet??'')})));
 }
 
+// Persist only an opaque generation, never a credential or profile. A restarted
+// scheduler must be able to verify it without replaying the lookup.
+function generation(p,base,route,key,apiKey){
+  if(route!=='groq'||!key||!apiKey||!/^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/.test(base))return null;
+  return createHash('sha256').update(JSON.stringify([p,base,route,key,apiKey])).digest('hex');
+}
+
+export function researchAuthority(cfg){
+  try{
+    const p=pinRun({agentId:'zeus'},cfg).pantheonProfile;
+    const base=cfg.models.providers[p.provider].baseUrl;
+    const {PANTHEON_RESEARCH_PROVIDER:route,PANTHEON_RESEARCH_KEY:key,CLIPROXY_API_KEY:apiKey}=process.env;
+    return generation(p,base,route,key,apiKey);
+  }catch{return null;}
+}
+
 export function zeusResearch(cfg,live,scheduled=false){
   let current=()=>{try{return live()!==null;}catch{return false;}};
+  let authority=null;
   return Object.assign(async(query,guard)=>{
     try{
-      const {pinRun,profileOptions}=await import('./pantheon-agent-profiles.mjs');
       const run=pinRun({agentId:'zeus'},cfg);
       const p=run.pantheonProfile;
       const provider=cfg.models.providers[p.provider];
@@ -112,6 +130,10 @@ export function zeusResearch(cfg,live,scheduled=false){
       const route=process.env.PANTHEON_RESEARCH_PROVIDER;
       const selected=config=>route==='groq'||(!scheduled&&route===undefined&&config?.tools?.web?.search?.provider==='ollama');
       if(!key||!apiKey||!/^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/.test(baseUrl)||!selected(cfg))return null;
+      if(scheduled){
+        authority=generation(p,baseUrl,route,key,apiKey);
+        if(!authority)return null;
+      }
       const {signal}=guard;
       current=()=>{try{
         const active=live();
@@ -144,5 +166,5 @@ export function zeusResearch(cfg,live,scheduled=false){
       if(answer.stopReason!=='stop'||final?.type!=='text'||answer.content.slice(0,-1).some(part=>part.type!=='thinking'))return null;
       return guard.citedAnswer(JSON.parse(final.text),sources);
     }catch{return null;}
-  },{current:()=>current()});
+  },{current:()=>current(),authority:()=>authority});
 }

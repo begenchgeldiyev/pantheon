@@ -3,14 +3,24 @@ import {deliver,type DeliveryIO} from './outbound.ts';
 
 export type SchedulerIO = DeliveryIO & {
   scope:Scope;
-  due:(scope:Scope,now:number)=>Promise<{source:JobRef;text:string}[]>;
+  due:(scope:Scope,now:number)=>Promise<{source:JobRef;text:string;authority?:string}[]>;
+  authority?:()=>string|null;
 };
 
 export async function tick(now:number,io:SchedulerIO):Promise<void> {
   const {account,forum}=io.scope;
-  for (const {source,text} of await io.due(io.scope,now)) {
+  for (const {source,text,authority} of await io.due(io.scope,now)) {
     if (source.scope?.account!==account || source.scope?.forum!==forum || source.occurrence>now) continue;
-    await deliver(source,[{kind:'text',text}],io);
+    const current=()=>authority===undefined||typeof authority==='string'&&/^[a-f0-9]{64}$/.test(authority)&&io.authority?.()===authority;
+    if(!current())continue;
+    await deliver(source,[{kind:'text',text}],{...io,
+      submit:async(job,index,part,target)=>{
+        if(current())return io.submit(job,index,part,target);
+        await io.settle(job,index,{status:'denied',data:{}});
+        return false;
+      },
+      send:(...args)=>current()?io.send(...args):Promise.resolve('failed'),
+    });
   }
 }
 

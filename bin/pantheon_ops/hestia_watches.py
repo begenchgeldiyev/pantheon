@@ -191,7 +191,7 @@ def _alert(rule,observation):
     return f"{rule['subject']} — {detail} — {observation['url']}"
 
 
-def observe_watch(db, ref: dict, observation: dict, now: int, *, preview=False) -> dict:
+def observe_watch(db, ref: dict, observation: dict, now: int, *, preview=False, confirm=None, authority=None) -> dict:
     key=access._scope(ref['scope'])
     with state.write(db):
         _init(db)
@@ -213,6 +213,8 @@ def observe_watch(db, ref: dict, observation: dict, now: int, *, preview=False) 
         # caller has revalidated the result. Keep the lease, not a queued job.
         if preview:
             return dict(status='ok',data=dict(comparable=True))
+        if confirm and rule['unit']!='episode' and not (isinstance(authority,str) and re.fullmatch('[a-f0-9]{64}',authority)):
+            return DENIED
         value=observation['value']
         change=str(value) if threshold is None else 'threshold'
         significant=(last is not None and (value!=last or queued==change)) if threshold is None else value<=threshold
@@ -229,11 +231,13 @@ def observe_watch(db, ref: dict, observation: dict, now: int, *, preview=False) 
             expires=min(deadline,now+cadence)
             if rule['unit']!='episode':
                 expires=min(expires,observation['asOf']+rule['maxAge'])
-            jobs._insert(db,key,topic,now,expires,_alert(rule,observation),plan)
+            jobs._insert(db,key,topic,now,expires,_alert(rule,observation),plan,authority=authority)
         elif threshold is not None and value>threshold:
             announced=None
         state.change(db,'watches','UPDATE watches SET observation=?,last_value=?,announced=?,queued=?,next_at=?,lease=NULL,failures=0 WHERE '+where,
                    (_json(observation),value,announced,change if notify else None,now+cadence,*params))
+        if confirm and confirm() is not True:
+            raise PermissionError('revoked observation')
         return dict(status='ok',data=dict(queued=notify))
 
 

@@ -162,8 +162,13 @@ seller hostname enter the search. Only the matching opened block goes to the
 pinned Zeus model. Its cited number must match the independent parser. Failed
 checks back off without calling another service. A comparable report stays
 under lease until the gateway rechecks the live binding and research authority.
-Only then can the helper accept it and queue an alert. Check the binding and
-admission hook again at transport, including queued work after a restart.
+Before committing the observation and alert together, the helper waits up to
+one second inside its transaction for the gateway's final confirmation. Denial,
+timeout or disconnect rolls back the write. Price batches carry an opaque digest
+of the pinned profile, route and credentials. Check it, the binding and admission
+hook again at transport, including queued work after a restart. Keep prices out
+of ordinary reminder lists and pause digests; resume with fresh checks. This
+requires the `authority` column in `reminders`; reject earlier rehearsal stores.
 Changing cadence retires batches from the previous revision. The scheduler takes one due
 watch per 15-second tick, without waiting on research for the next reminder tick.
 Flight, concert and hotel prices are whole RUB for `party` people; units are

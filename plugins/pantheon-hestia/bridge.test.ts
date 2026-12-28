@@ -3,6 +3,7 @@ import {Bridge} from './bridge.ts';
 
 const origin={account:'test',forum:'-100111',actor:'11',message:'23',update:'24',topic:'general',epoch:1};
 const turn={origin,sessionKey:'agent:hestia:telegram:group:-100111:topic:1'};
+const secrets={telegram:'33:fixture',service:'https://127.0.0.1:8443',token:'a'.repeat(64),voice:'v',ca:'-----BEGIN CERTIFICATE-----\nfixture'};
 
 test('tool cannot choose identity, pass a job, overwrite policy or select a binary',async()=>{
   const bridge=new Bridge(async()=>{throw Error('unexpected RPC')});
@@ -31,7 +32,7 @@ test('Telegram adapter verifies all three identities and preserves explicit topi
       {message_id:4,chat:{id:-100111},message_thread_id:34};
     return Response.json({ok:true,result:value});
   };
-  const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'abc',voice:'female'},fetcher);
+  const p=new Providers(settings,secrets,fetcher);
   expect((await p.check()).members.sort()).toEqual(['11','22','33']);
   expect(await p.send({...settings,topic:'34'},{kind:'text',text:'чай'})).toEqual({sent:4});
   expect(calls.at(-1).body).toEqual({chat_id:'-100111',message_thread_id:34,text:'чай'});
@@ -43,12 +44,10 @@ test('only public series fields leave for the private service',async()=>{
   const criteria={kind:'series' as const,subjects:['tea']};
   const rule={subject:'tea',unit:'episode' as const,currency:null,party:0,terms:'regular',host:'www.tvmaze.com',maxAge:300};
   const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'},watchRules:[{criteria,rule}]};
-  const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'abc',voice:'female'},async(url,options)=>{
-    expect(url).toBe('https://example.org/v1/observe');expect(options.method).toBe('POST');
-    expect(options.redirect).toBe('error');expect(options.signal).toBeInstanceOf(AbortSignal);
-    expect(new Headers(options.headers).get('authorization')).toBe('Bearer abc');
-    expect(JSON.parse(String(options.body))).toEqual({criteria,rule});
-    return Response.json({available:false});
+  const p=new Providers(settings,secrets,async()=>{throw Error('unexpected fetch')},async(name,body,ca,token)=>{
+    expect(name).toBe('observe');expect(ca).toBe(secrets.ca);expect(token).toBe(secrets.token);
+    expect(body).toEqual({criteria,rule});
+    return {available:false};
   });
   expect(await p.observe(criteria,rule)).toEqual({available:false});
 });
@@ -92,13 +91,6 @@ test('real service and Telegram adapters isolate credentials, files and voice, r
     expect(options.redirect).toBe('error');
     const auth=new Headers(options.headers).get('authorization');
     const method=url.split('/').at(-1)!;
-    if(url.startsWith('https://example.org/v1/')){
-      expect(auth).toBe('Bearer token');
-      const data=JSON.parse(String(options.body));
-      if(method==='rate')expect(data).toEqual({currency:'USD',date:'2026-01-03'});
-      if(method==='speech')expect(data).toEqual({text:'чай',voice:'v'});
-      return Response.json(({capabilities:cap,rate:quote,speech:{audio:btoa('OggSdata')},transcribe:{text:'чай'}} as any)[method]);
-    }
     expect(auth).toBeNull();
     expect(url.startsWith('https://api.telegram.org/')).toBeTrue();
     if(method==='f.jpg')return new Response('photo');
@@ -111,7 +103,12 @@ test('real service and Telegram adapters isolate credentials, files and voice, r
       getChat:{id:-100111,is_forum:true,type:'supergroup'},getFile:{file_id:'a',file_path:'photo/f.jpg'},
       sendVoice:{chat:{id:-100111},message_thread_id:34,message_id:7},setMessageReaction:true} as any)[method]});
   };
-  const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'token',voice:'v'},f);
+  const p=new Providers(settings,secrets,f,async(method,data,ca,token)=>{
+    expect(ca).toBe(secrets.ca);expect(token).toBe(secrets.token);
+    if(method==='rate')expect(data).toEqual({currency:'USD',date:'2026-01-03'});
+    if(method==='speech')expect(data).toEqual({text:'чай',voice:'v'});
+    return ({capabilities:cap,rate:quote,speech:{audio:btoa('OggSdata')},transcribe:{text:'чай'}} as any)[method];
+  });
   expect(await p.ready()).toBeFalse();cap.observations.push('flights','hotel','concert');
   expect(await p.ready()).toBeFalse();cap.observations=['series'];
   expect(await p.ready()).toBeTrue();cap.voices[0].distinct=false;expect(await p.ready()).toBeFalse();

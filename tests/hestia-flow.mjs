@@ -324,10 +324,10 @@ test('scheduled lookup after restart needs no new turn; atomic submission surviv
   const turn=await b.admit('test',update(5,'Следи за билетами'));
   const criteria={kind:'flights',subjects:['tomsk']};
   const paths=[];
-  const provider={observe:async()=>{paths.push('leak');},research:()=>async(q,g)=>{
+  const provider={observe:async()=>{paths.push('leak');},research:()=>Object.assign(async(q,g)=>{
     paths.push(q);assert.ok(await g.current());
     return g.citedAnswer({value:100,citation:0},g.sourcesFor([{title:'Рейс',url:offer.url,snippet:quote()}]));
-  }};
+  },{authority:()=> 'a'.repeat(64),current:()=>true})};
   assert.equal((await b.search(turn,criteria,async q=>{paths.push('zeus');throw Error('offline');},new AbortController().signal)).status,'failed');
   const args={criteria,threshold:150,deadline:now()+5000,once:false};
   assert.equal((await b.invoke(turn,'watch.start',{...args,rule})).status,'denied');
@@ -341,6 +341,7 @@ test('scheduled lookup after restart needs no new turn; atomic submission surviv
   await restarted.poll(provider);
   assert.deepEqual(paths,['zeus','авиабилеты Томск Эконом 2 чел. за перелёт RUB site:example.org']);
   const [job]=await b.due();
+  assert.equal(job.authority,'a'.repeat(64));
   assert.match(job.text,/example.org/);
   let calls=0;
   const io=b.delivery(async target=>{calls++;assert.equal(target.topic,'34');throw Error('timeout')});
@@ -354,29 +355,32 @@ test('scheduled lookup after restart needs no new turn; atomic submission surviv
   assert.equal(paths.length,2);
 });
 
-test('revocation while reporting a price leaves no dispatchable alert, even after restart',async t=>{
+for(const phase of ['report','acceptReport'])test(`revocation during ${phase} leaves no dispatchable price, even after restart`,async t=>{
   const {bridge,load,rpc}=await fixture(t);
   const turn=await bridge.admit('test',update(38,'Следи за билетами'));
   assert.equal((await bridge.invoke(turn,'watch.start',{criteria:flight,threshold:150,deadline:now()+5000,once:true})).status,'ok');
   const {Bridge}=await load('bridge');
   let live=true,dispatches=0,accepted=false,concurrent;
-  const worker=new Bridge(async request=>{
-    const outcome=await rpc(request);
-    if(request.action==='report'){
+  const worker=new Bridge(async(request,confirm)=>{
+    if(request.action!==phase)return rpc(request,confirm);
+    const revoke=()=>{
       accepted=request.observation.value===100;
       live=false;
-      concurrent=await bridge.due();
-    }
-    return outcome;
+      concurrent=bridge.due();
+    };
+    // At acceptance the helper has staged the mutation under its write lock.
+    if(confirm)return rpc(request,()=>{revoke();return confirm()});
+    const outcome=await rpc(request);revoke();return outcome;
   });
   await worker.setup(settings);
   const research=Object.assign(async(q,g)=>g.citedAnswer({value:100,citation:0},
-    g.sourcesFor([{title:'Рейс',url:offer.url,snippet:quote()}])),{current:()=>live});
+    g.sourcesFor([{title:'Рейс',url:offer.url,snippet:quote()}])),{current:()=>live,authority:()=> 'a'.repeat(64)});
   await worker.poll({observe:assert.fail,research:()=>research},async()=>{dispatches++;});
   assert.equal(accepted,true);
   live=true;
   const restarted=new Bridge(rpc);await restarted.setup(settings);
-  assert.deepEqual({dispatches,concurrent,due:await restarted.due()},{dispatches:0,concurrent:[],due:[]});
+  assert.deepEqual({dispatches,concurrent:await concurrent,due:await restarted.due()},{dispatches:0,concurrent:[],due:[]});
+  assert.deepEqual((await bridge.invoke(turn,'reminder.list',{})).data.items,[]);
 });
 
 test('observation failures, legacy numbers and replaced rules never produce alerts',async t=>{
@@ -472,9 +476,13 @@ test('scheduled transport checks live binding and admission after the final pers
   const grant=bridge.grant.bind(bridge);
   const turn=await bridge.admit('test',update(47,'Следи за билетами'));
   const args={criteria:flight,threshold:150,deadline:now()+5000,once:true};
-  const provider={observe:assert.fail,research:()=>async(q,g)=>g.citedAnswer({value:100,citation:0},
-    g.sourcesFor([{title:'Рейс',url:offer.url,snippet:quote()}]))};
-  for(const id of [47,48]){
+  process.env.PANTHEON_RESEARCH_PROVIDER='groq';
+  const {scheduledAuthority}=await native('pantheon-telegram-boundary');
+  const authority=()=>scheduledAuthority(scope,admission);
+  assert.match(authority(),/^[a-f0-9]{64}$/);
+  const provider={observe:assert.fail,research:()=>Object.assign(async(q,g)=>g.citedAnswer({value:100,citation:0},
+    g.sourcesFor([{title:'Рейс',url:offer.url,snippet:quote()}])),{authority,current:()=>true})};
+  for(const id of [47,48,49,50]){
     const current=id===47?turn:await bridge.admit('test',update(id,'Следи за билетами'));
     assert.equal((await bridge.invoke(current,'watch.start',args)).status,'ok');
     await bridge.poll(provider);
@@ -484,7 +492,9 @@ test('scheduled transport checks live binding and admission after the final pers
       const saved=await grant();
       if(++checks===3){
         if(id===47)set({...search.cfg,bindings:[]});
-        else globalThis[gate]=()=>false;
+        else if(id===48)globalThis[gate]=()=>false;
+        else if(id===49)search.rotate();
+        else process.env.PANTHEON_RESEARCH_KEY='replaced';
       }
       return saved;
     };

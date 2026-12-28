@@ -6,7 +6,8 @@ export type WatchRow={criteria:PublicCriteria;rule:Rule;offer?:{url:string;layou
 export type PriceResearch={
   (query:string,guard:{current:()=>Promise<boolean>;signal:AbortSignal;sourcesFor:typeof sourcesFor;
     citedAnswer:(raw:unknown,sources:Source[])=>Observation|null}):Promise<Observation|null>;
-  current?:()=>boolean;
+  current:()=>boolean;
+  authority:()=>string|null;
 };
 const units={flight:'за перелёт',ticket:'за билеты',night:'за ночь',stay:'за всё проживание'};
 const fields=['subject','terms','unit','party','price','stock','updated'];

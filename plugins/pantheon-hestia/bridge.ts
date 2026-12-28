@@ -16,7 +16,7 @@ import type {Providers,Rule} from './providers.ts';
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
   watchRules:WatchRow[]};
 type PollProvider=Pick<Providers,'observe'> & {research?:()=>PriceResearch|undefined;signal?:AbortSignal;live?:()=>boolean};
-type RPC=(request:Record<string,unknown>)=>Promise<any>;
+type RPC=(request:Record<string,unknown>,confirm?:()=>boolean)=>Promise<any>;
 type Source=Origin|JobRef;
 const denied:Result={status:'denied',data:{}};
 const now=()=>Math.floor(Date.now()/1000);
@@ -73,7 +73,7 @@ function logicalItem(msg:Message,op:string,args:Data){
 
 export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
   if(!/^[a-f0-9]{64}$/.test(key))throw Error('Missing private key');
-  return request=>new Promise((resolve,reject)=>{
+  return (request,confirm)=>new Promise((resolve,reject)=>{
     const data=JSON.stringify(request);
     const media=request.action==='decode';
     const fail=()=>reject(Error('Shared helper unavailable'));
@@ -81,9 +81,23 @@ export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
     const child=execFile(join(home,'hestia/pantheon-hestia'),[],{cwd:home,env:{HOME:home,PATH:path,PYTHONDONTWRITEBYTECODE:'1'},
       timeout:media?70000:50000,maxBuffer:media?64*1024**2:1024**2,encoding:'utf8'},(error,stdout)=>{
       if(error)return fail();
-      try {resolve(JSON.parse(stdout))} catch {fail()}
+      try {resolve(JSON.parse(stdout.replace(/^ready\n/,'')))} catch {fail()}
     });
-    child.stdin!.on('error',fail).end(key+'\n'+data);
+    const input=child.stdin!.on('error',fail);
+    if(!confirm){input.end(key+'\n'+data);return;}
+    // No second RPC: the helper asks for a synchronous decision while its
+    // write transaction is still invisible to competing due() readers.
+    let prefix='';
+    const ready=(chunk:string)=>{
+      prefix+=chunk;
+      if(!prefix.includes('\n'))return;
+      child.stdout!.off('data',ready);
+      let accepted=false;
+      try {accepted=prefix==='ready\n'&&confirm()===true} catch { /* roll back */ }
+      input.end(accepted?'commit\n':'');
+    };
+    child.stdout!.on('data',ready);
+    input.write(key+'\n'+data+'\n');
   });
 }
 
@@ -250,17 +264,19 @@ export class Bridge {
           } catch { /* Missing evidence backs off without replacing a reliable quote. */ }
         }
         if(await current()){
-          const valid=()=>live()&&!signal?.aborted&&research?.current?.()!==false;
+          const authority=research?.authority?.();
+          const valid=()=>live()&&!signal?.aborted&&(!watch?.price||
+            (!!authority&&research?.current?.()===true&&research.authority()===authority));
           if(!valid())observation={};
           const report=await this.call('report',{source,observation});
           if(!report.data?.comparable||!valid())continue;
-          const outcome=await this.call('acceptReport',{source,observation});
+          const outcome=await this.rpc({action:'acceptReport',scope:this.scope,source,observation,authority},valid);
           if(outcome.data?.queued&&valid())await dispatch?.();
         }
       } catch { /* An unresolved lease can expire independently of later polls. */ }
     }
   }
-  due():Promise<{source:JobRef;text:string}[]>{return this.call('due')}
+  due():Promise<{source:JobRef;text:string;authority?:string}[]>{return this.call('due')}
   reconcile(){return this.call('reconcile')}
   suggest(epoch:number,idea:Data){return this.call('suggest',{epoch,idea})}
   decode(source:Origin,mime:string,data:string){return this.call('decode',{source,mime,data})}

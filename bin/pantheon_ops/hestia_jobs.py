@@ -60,24 +60,26 @@ def _init(db):
     db.execute('''CREATE TABLE IF NOT EXISTS reminders(
         account TEXT,forum TEXT,ref TEXT,revision INTEGER NOT NULL,topic TEXT NOT NULL,
         at INTEGER NOT NULL,expires INTEGER NOT NULL,body TEXT NOT NULL,plan TEXT,
-        batch TEXT,submitted INTEGER NOT NULL DEFAULT 0,epoch INTEGER NOT NULL,PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
+        batch TEXT,submitted INTEGER NOT NULL DEFAULT 0,epoch INTEGER NOT NULL,authority TEXT,PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
+    if 'authority' not in {r[1] for r in db.execute('PRAGMA table_info(reminders)')}:
+        raise ValueError('incompatible reminder store')
     db.execute('''CREATE TABLE IF NOT EXISTS reminder_batches(
         id TEXT PRIMARY KEY,account TEXT,forum TEXT,epoch INTEGER,topic TEXT,occurrence INTEGER,
         members INTEGER NOT NULL) WITHOUT ROWID''')
 
 
-def _insert(db,key,topic,at,expires,body,plan=None,revision=1):
+def _insert(db,key,topic,at,expires,body,plan=None,revision=1,*,authority=None):
     row=db.execute('SELECT ref,revision,plan FROM reminders WHERE '+KEY+' AND topic=? AND at=? AND body=?',
                    (*key,topic,at,body)).fetchone()
     if row and (not plan or not row[2] or row[2]==plan):
         if plan and not row[2]:
-            state.change(db,'reminders','UPDATE reminders SET plan=?,revision=?,expires=?,batch=NULL WHERE '+KEY+' AND ref=?',
-                       (plan,revision,expires,*key,row[0]))
+            state.change(db,'reminders','UPDATE reminders SET plan=?,revision=?,expires=?,authority=?,batch=NULL WHERE '+KEY+' AND ref=?',
+                       (plan,revision,expires,authority,*key,row[0]))
             return dict(ref=row[0],revision=revision)
         return dict(ref=row[0],revision=row[1])
     ref=uuid4().hex
     epoch=access.current(db,dict(account=key[0],forum=key[1]))['epoch']
-    state.change(db,'reminders','INSERT INTO reminders VALUES(?,?,?,?,?,?,?,?,?,NULL,0,?)',(*key,ref,revision,topic,at,expires,body,plan,epoch))
+    state.change(db,'reminders','INSERT INTO reminders VALUES(?,?,?,?,?,?,?,?,?,NULL,0,?,?)',(*key,ref,revision,topic,at,expires,body,plan,epoch,authority))
     return dict(ref=ref,revision=revision)
 
 
@@ -153,7 +155,7 @@ def _apply(db,cmd,now,key):
     state._fields(args,fields[op])
     if op=='list':
         rows=db.execute('SELECT ref,revision,topic,at,body,plan FROM reminders WHERE '+KEY+
-                        " AND submitted=0 AND expires>? AND (plan IS NULL OR plan NOT LIKE 'notice:%') ORDER BY at,ref",(*key,now))
+                         " AND submitted=0 AND expires>? AND authority IS NULL AND (plan IS NULL OR plan NOT LIKE 'notice:%') ORDER BY at,ref",(*key,now))
         versions={ref:v for ref,v in db.execute('SELECT ref,version FROM reminder_plans WHERE '+KEY,key)}
         return dict(status='ok',data=dict(items=[dict(ref=r,revision=v,topic=t,at=a,text=b,plan=p)
             for r,v,t,a,b,p in rows if not _fenced(db,key,p)],versions=versions))
@@ -267,7 +269,10 @@ def due(db,scope,now):
         # lost work, even if the backup is verified long after the event.
         state.change(db,'reminder_plans','UPDATE reminder_plans SET pruned_at=max(pruned_at,?) WHERE '+KEY+
                    ' AND ref IN (SELECT plan FROM reminders WHERE '+KEY+' AND expires<=?)',(now,*key,*key,now))
-        state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND expires<=?',(*key,now))
+        # A price belongs to the access epoch in which it was checked. Leave
+        # its watch active for a fresh poll rather than replaying it on resume.
+        state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+
+                     ' AND (expires<=? OR (authority IS NOT NULL AND submitted=0 AND epoch!=?))',(*key,now,epoch))
         pending=db.execute('SELECT id,occurrence FROM reminder_batches WHERE '+KEY+' AND id IN '
                            '(SELECT batch FROM reminders WHERE submitted=0)',key).fetchall()
         for job,at in pending:
@@ -279,15 +284,15 @@ def due(db,scope,now):
         # A pause changes the epoch. Carry future work forward without folding
         # unrelated, simultaneous reminders into the recovery digest.
         state.change(db,'reminders','UPDATE reminders SET epoch=? WHERE '+KEY+' AND at>? AND submitted=0 AND epoch!=?',(epoch,*key,now,epoch))
-        rows=db.execute('SELECT ref,topic,at,plan,epoch FROM reminders WHERE '+KEY+
+        rows=db.execute('SELECT ref,topic,at,plan,epoch,authority FROM reminders WHERE '+KEY+
                         ' AND at<=? AND submitted=0 AND batch IS NULL ORDER BY at,ref',(*key,now))
         groups={}
-        for r,t,a,p,created in rows:
+        for r,t,a,p,created,authority in rows:
             if _open(db,key,t) and not _fenced(db,key,p):
                 # Each readback gets a separate output receipt in its source topic.
                 group=p if p and p.startswith('notice:') else (None if created!=epoch else t)
-                groups.setdefault(group,[]).append((r,t,a))
-        for group,available in groups.items():
+                groups.setdefault((group,authority),[]).append((r,t,a))
+        for (group,_),available in groups.items():
             topic=available[0][1] if len({t for _,t,_ in available})==1 else 'general'
             if _open(db,key,topic):
                 size=6 if group else len(available)
@@ -309,5 +314,9 @@ def due(db,scope,now):
                 text=bodies[0] if notice else 'Напоминаю: '+'; '.join(bodies)
                 if len(text)>2000:
                     text='Напоминаю: '+'; '.join(bodies[:5])+f'… Всего напоминаний: {len(bodies)}.'
-                out.append(dict(source=source,text=text))
+                (authority,),=db.execute('SELECT DISTINCT authority FROM reminders WHERE '+KEY+' AND batch=?',(*key,job))
+                item=dict(source=source,text=text)
+                if authority is not None:
+                    item['authority']=authority
+                out.append(item)
         return out

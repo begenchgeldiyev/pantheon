@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import subprocess
 import sys
 import time
@@ -127,6 +128,12 @@ def invoke(db, scope, request, now):
     return memory.DENIED
 
 
+def _confirm_report():
+    # Bound the write lock even if the gateway disappears or stops responding.
+    print('ready',flush=True)
+    return bool(select.select([sys.stdin],[],[],1)[0]) and os.read(0,7)==b'commit\n'
+
+
 def dispatch(db, scope, request):
     action = request['action']
     now = int(time.time())
@@ -193,7 +200,8 @@ def dispatch(db, scope, request):
         return bool(row and scope == src['scope'] and memory._active(db,key) and grant['epoch']==src['epoch'] and
                     0<=now-src['occurrence']<120 and jobs._open(db,key,row[0]))
     if action in ('report','acceptReport') and request['source']['scope'] == scope:
-        return watches.observe_watch(db, request['source'], request['observation'], now, preview=action=='report')
+        return watches.observe_watch(db, request['source'], request['observation'], now, preview=action=='report',
+                                     confirm=_confirm_report,authority=request.get('authority'))
     if action == 'suggest' and request['epoch'] == grant['epoch']:
         return watches.suggest(db, scope, request['idea'], now)
     if action == 'reconcile':
@@ -215,7 +223,7 @@ def main():
         token = sys.stdin.buffer.readline(66).decode().rstrip('\n')
         if len(key) != 64 or not secrets.compare_digest(key, token):
             return 2
-        raw = sys.stdin.buffer.read(46*1024**2+1)
+        raw = sys.stdin.buffer.readline(46*1024**2+1)
         if len(raw)>46*1024**2:
             return 2
         request = json.loads(raw)

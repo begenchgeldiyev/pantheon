@@ -74,36 +74,32 @@ export class Providers {
   readonly settings:Settings;
   private secrets:Secrets;
   private request:(url:string,options:RequestInit)=>Promise<Response>;
-  constructor(settings:Settings,secrets:Secrets,request=fetch){
-    const valid=secrets.service===loopback?
-      typeof secrets.ca==='string'&&secrets.ca.startsWith('-----BEGIN CERTIFICATE-----')&&/^[a-f0-9]{64}$/.test(secrets.token):
-      secrets.ca===undefined&&/^https:\/\/[a-z0-9.-]+$/.test(secrets.service);
-    if(!valid||!secrets.token||!secrets.voice||
+  private serviceRequest:typeof localService;
+  constructor(settings:Settings,secrets:Secrets,request=fetch,serviceRequest=localService){
+    if(secrets.service!==loopback||typeof secrets.ca!=='string'||!secrets.ca.startsWith('-----BEGIN CERTIFICATE-----')||
+       typeof secrets.token!=='string'||!/^[a-f0-9]{64}$/.test(secrets.token)||!secrets.voice||
        !secrets.telegram.startsWith(settings.bot+':')||!settings.topics.general||!Object.keys(settings.terms).length)unavailable();
-    this.settings=settings;this.secrets={...secrets};this.request=request;
+    this.settings=settings;this.secrets={...secrets};this.request=request;this.serviceRequest=serviceRequest;
   }
   static load(){
     const dir=join(homedir(),'.config/pantheon');
     const secrets=JSON.parse(privateText(join(dir,'hestia.providers')));
-    if(secrets.service===loopback)secrets.ca=privateText(join(dir,'hestia-service-ca.pem'));
+    secrets.ca=privateText(join(dir,'hestia-service-ca.pem'));
     return new Providers(JSON.parse(privateText(join(dir,'hestia.json'))),secrets);
   }
-  private async post(url:string,body:object,auth=false){
-    const multipart=body instanceof FormData;
-    const response=await this.request(url,{method:'POST',signal:AbortSignal.timeout(30000),redirect:'error',
-      headers:{...(!multipart&&{'Content-Type':'application/json'}),...(auth&&{Authorization:`Bearer ${this.secrets.token}`})},
-      body:multipart?body:JSON.stringify(body)});
-    return JSON.parse((await bytes(response,auth?12*1024**2:1024**2)).toString());
-  }
   private async telegram(method:string,body:object){
-    const reply=await this.post(`https://api.telegram.org/bot${this.secrets.telegram}/${method}`,body);
+    const multipart=body instanceof FormData;
+    const response=await this.request(`https://api.telegram.org/bot${this.secrets.telegram}/${method}`,{
+      method:'POST',signal:AbortSignal.timeout(30000),redirect:'error',
+      headers:multipart?{}:{'Content-Type':'application/json'},
+      body:multipart?body:JSON.stringify(body)});
+    const reply=JSON.parse((await bytes(response,1024**2)).toString());
     if(reply.ok!==true)return unavailable();
     return reply.result;
   }
   private async service(name:string,body:object){
-    const {service,ca,token}=this.secrets;
-    if(service===loopback)return await localService(name,body,ca!,token) as Record<string,any>;
-    return this.post(`${service}/v1/${name}`,body,true);
+    const {ca,token}=this.secrets;
+    return await this.serviceRequest(name,body,ca!,token) as Record<string,any>;
   }
   async ready(){
     const [bot,chat,cap]=await Promise.all([this.telegram('getMe',{}),

@@ -1,7 +1,7 @@
 // This module runs in the staged gateway, before the ordinary plugin dispatch.
 import {a as snapshot} from './runtime-snapshot-CHOx-IX-.mjs';
 import {o as normalizeTarget, s as parseTarget} from './targets-CsXx-Ab0.mjs';
-import {zeusResearch} from './pantheon-zeus-research.mjs';
+import {researchAuthority,zeusResearch} from './pantheon-zeus-research.mjs';
 
 function forums(config) {
   return (config.bindings ?? []).filter(b => b.agentId?.trim().toLowerCase() === 'hestia' &&
@@ -20,6 +20,11 @@ function scheduledConfig({account,forum},admit){
 
 export function scheduledCurrent(scope,admit){
   return scheduledConfig(scope,admit)!==null;
+}
+
+export function scheduledAuthority(scope,admit){
+  const cfg=scheduledConfig(scope,admit);
+  return cfg?researchAuthority(cfg):null;
 }
 
 // Recreate authority on every poll, including the first after a cold start.

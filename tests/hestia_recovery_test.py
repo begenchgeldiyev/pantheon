@@ -182,7 +182,8 @@ class Recovery(unittest.TestCase):
             observation=dict(rule=self.rule,value=100,proof='price',available=True,asOf=210,url='https://example.org/ticket')
             self.assertEqual(watches.observe_watch(db,poll['source'],observation,211)['status'],'ok')
         inventory(self.snapshot)
-        for sql in ["UPDATE watches SET rule='{}'",'UPDATE watches SET observation=NULL','ALTER TABLE watches DROP COLUMN observation']:
+        for sql in ["UPDATE watches SET rule='{}'",'UPDATE watches SET observation=NULL','ALTER TABLE watches DROP COLUMN observation',
+                    'ALTER TABLE reminders DROP COLUMN authority']:
             with self.subTest(sql=sql), tempfile.TemporaryDirectory() as temp:
                 copy=Path(temp)/'capture'
                 shutil.copytree(self.snapshot,copy)

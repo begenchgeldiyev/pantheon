@@ -16,6 +16,10 @@ test('service CA cannot authorize another host, port or path',()=>{
     expect(()=>new Providers(settings,{...secrets,service,ca:'fixture'})).toThrow();
 });
 
+test('omitting the CA cannot redirect private audio and bearer to a public HTTPS origin',()=>{
+  expect(()=>new Providers(settings,{...secrets,service:'https://example.org'},async()=>Response.json({}))).toThrow();
+});
+
 test('only the pinned service receives the bearer and typed body; refused responses never redirect',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'provider-'));
   function certificate(ip:string){

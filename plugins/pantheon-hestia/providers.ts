@@ -7,7 +7,7 @@ import type {DeliveryIO,Part} from './outbound.ts';
 import type {PublicCriteria} from './research.ts';
 
 export type Rule={subject:string;unit:'flight'|'ticket'|'night'|'stay'|'episode';currency:'RUB'|null;
-  party:number;terms:string;host:string;maxAge:number};
+  party:number;terms:string;host:string;maxAge:number;offerDigest?:string};
 export type Observation={rule:Rule;url:string;asOf:number;available:true;value:number;
   proof:'price'|'free'|'released';releasedAt?:number};
 
@@ -111,7 +111,7 @@ export class Providers {
     return String(bot.id)===this.settings.bot && bot.can_read_all_group_messages===true &&
       String(chat.id)===this.settings.forum && chat.type==='supergroup' && chat.is_forum===true &&
        cap.historicalRates===true && cap.transcription===true && Array.isArray(cap.observations) &&
-       ['flights','concert','hotel','series'].every(kind=>cap.observations.includes(kind)) &&
+        cap.observations.includes('series') &&
       cap.voices?.some((v:any)=>v.id===this.secrets.voice&&v.gender==='female'&&v.distinct===true)===true;
   }
   async check(){
@@ -133,7 +133,10 @@ export class Providers {
       {redirect:'error',signal:AbortSignal.timeout(30000)});
     return (await bytes(response,32*1024**2)).toString('base64');
   }
-  observe(criteria:PublicCriteria,rule:Rule):Promise<unknown>{return this.service('observe',{criteria,rule})}
+  async observe(criteria:PublicCriteria,rule:Rule):Promise<unknown>{
+    if(criteria.kind!=='series'||rule.unit!=='episode')return unavailable();
+    return this.service('observe',{criteria,rule});
+  }
   rate(currency:string,date:string):Promise<unknown>{return this.service('rate',{currency,date})}
   async transcribe(audio:string):Promise<string>{
     const {text}=await this.service('transcribe',{audio});

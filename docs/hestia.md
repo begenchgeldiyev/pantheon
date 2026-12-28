@@ -2,7 +2,8 @@
 
 **Hold activation.** The [specification](superpowers/specs/2026-12-26-hestia-design.md)
 and [gateway boundary](adr/0012-shared-agent-boundary.md), as amended for
-[public research](adr/0013-hestia-public-research.md), require one reviewed
+[public research](adr/0013-hestia-public-research.md) and
+[scheduled checks](adr/0015-scheduled-public-research.md), require one reviewed
 switch and separate owner authorization. An offline pass is evidence about the
 code, not about a Telegram account, a provider subscription or delivery.
 
@@ -77,16 +78,16 @@ root-controlled executable tree at `/opt/pantheon/hestia-service` and its unit
 in the system unit directory. The private directory `/etc/pantheon/provider`
 belongs to that non-login account (0700); keep `service.json`, `key.pem` and
 `cert.pem` there (0600). Use a new random 32-byte lowercase hex `token` for
-the service bearer. `groq`, `yandex`, `serpapi` and `timepad` are explicit
-API credentials. `catalog` is an array of the exact approved `{criteria,rule}`
-pairs plus a `source` field in each object. Omit unverified rules. Missing keys
-or rows remove those observation capabilities. No Telegram token belongs here.
+the service bearer. Supply `groq` and `yandex` for voice. `catalog` contains
+approved series `{criteria,rule}` pairs plus a `source` field in each object.
+Omit unverified rules. Leave the legacy `serpapi` and `timepad` credentials
+absent. No Telegram token belongs here.
 Its HTTPS JSON POST contract under `/v1/` is:
 
 | Endpoint | Input → output |
 | --- | --- |
-| `capabilities` | `{}` → `historicalRates`, `transcription` true, `observations` listing `flights`, `concert`, `hotel`, `series` and `voices` containing the configured `id`, `gender: female`, `distinct: true`. |
-| `observe` | `{criteria,rule}` → a single observation (below), or `{}`. Never send threshold, schedule, original message, lease or identity. |
+| `capabilities` | `{}` → `historicalRates`, `transcription` true, `observations` including `series` and `voices` containing the configured `id`, `gender: female`, `distinct: true`. |
+| `observe` | Series `{criteria,rule}` → a single observation (below), or `{}`. Never send threshold, schedule, original message, lease or identity. |
 | `rate` | ISO `currency` and purchase `date` → same pair, positive integer `nominal`, decimal string `amount` in RUB and short `source`. Missing quotes stay pending. |
 | `transcribe` / `speech` | Base64 WAV `audio` → `text`; `text` and `voice` → base64 Ogg `audio`. |
 
@@ -126,23 +127,43 @@ before considering a change to global settings. Any other provider needs a
 reviewed single-send transport and disconnected replay first. Redirects, retries,
 missing evidence and challenge pages cannot select another route.
 
-### Specialized observations
+### Scheduled observations
 
-`watchRules` is a private array of `{criteria,rule}`. Require exactly one match,
+`watchRules` is a private array of `{criteria,rule}` for TVmaze and
+`{criteria,rule,offer}` for scheduled Zeus research. Require exactly one match,
 including order and month. Review the public comparison keys and explicit unit
 with the participants. Example using synthetic data:
 
 ```json
 {"criteria":{"kind":"hotel","subjects":["sample"],"month":"2027-01"},
  "rule":{"subject":"sample","unit":"night","currency":"RUB","party":2,
-         "terms":"standard-refundable","host":"example.org","maxAge":3600}}
+         "terms":"standard-refundable","host":"example.org","maxAge":3600},
+ "offer":{"url":"https://example.org/rooms/standard",
+          "layout":"{subject} | {terms} | {party} чел. | {unit} | Итого {price} ₽ | Доступно мест: {stock} | Обновлено {updated}"}}
 ```
 
-`subject` and `terms` are stable public keys (1–80 word characters or hyphens).
+For prices, `subject` and `terms` must resolve to distinct vetted public phrases
+in `terms`. The subject must include every selected phrase and optional ISO month
+(e.g. `sample` → `Отель Пример 2027-01-15`, `standard-refundable` → `Стандарт с возвратом`).
+Include exact public dates, property, route or performance and specific conditions.
+Review the seller's page: a single self-contained line at the exact HTTPS URL
+must match the literal layout with all seven fields once. Verify the currency,
+all-in party total, stock in people and UTC seller update time (`YYYY-MM-DDTHH:mm:ssZ`);
+never substitute retrieval time. Units expand to `за перелёт`, `за билеты`,
+`за ночь` or `за всё проживание`. No snippets, ranges, per-person rates, zero
+placeholders or dynamic pages without proof. A change to the URL, layout or
+query requires a new watch. Do not copy this synthetic layout to an unverified site.
+
+Each price poll gets its own 30-second lookup under a current lease. Only the
+public phrases, month if specified, comparison unit, party size, RUB and approved
+seller hostname enter the search. Only the matching opened block goes to the
+pinned Zeus model. Its cited number must match the independent parser. Failed
+checks back off without calling another service. The scheduler takes one due
+watch per 15-second tick, without waiting on research for the next reminder tick.
 Flight, concert and hotel prices are whole RUB for `party` people; units are
 `flight`, `ticket`, `night` or `stay`. A nightly minimum cannot price a stay.
 For `episode`, use `currency:null`, `party:0`, `threshold:null` and an increasing
-released episode ordinal. The service must verify identity, conditions and
+released episode ordinal. Both routes must verify identity, conditions and
 availability and return `{rule,url,asOf,available:true,value,proof}`. Use
 `proof:"price"` for positive prices, `"free"` only for confirmed free entry to
 a concert, `"released"` with `releasedAt <= asOf` only for an actual release.
@@ -150,20 +171,16 @@ Use integer UTC seconds, a public HTTPS URL on the exact host (≤240 characters
 and `0 <= now - asOf < maxAge`. Incomparable or unavailable data back off and
 preserve the baseline. Price alerts expire by source freshness. A one-shot watch
 may refresh an expired, unsubmitted alert on its next poll. It stops atomically
-at submission, even if the transport result is unknown. Polls never use Zeus;
-search never falls back to this adapter. Test each outage independently.
+at submission, even if the transport result is unknown. Test each outage independently.
 
 | Source | Catalogue restrictions for the local service |
 | --- | --- |
 | TVmaze | `show` (numeric ID), `www.tvmaze.com`, `regular`, no month. Check aired regular episodes in season order; missing numbers suspend the sample. |
-| Timepad | `event`, `ticket` (numeric IDs), independently verified `currency: RUB`, organizer's exact `*.timepad.ru` hostname. Pin one public ticket category per rule, with an open sale window and sufficient stock. Without currency verification omit the row. |
-| SerpApi Google Flights | `departure`, `arrival` (IATA airports), `date` (public sample day), `direct-economy`, `www.google.com`. One-way, nonstop economy offers for the requested adults; require a booking option. |
-| SerpApi Google Hotels | `name`, `property` (property token), `checkin`, `checkout`, `lowest`, `www.google.com`. Compare lowest listed price for the named property, adult party and exact unit, not a particular room or cancellation policy. |
 
 Use only public catalogue dates, never dates derived from private itineraries.
 Verify provider semantics, party totals, evidence URLs and quotas for each
 catalogue entry before enabling it. One flight every six hours and one hotel
-daily cost up to 155 uncached calls per 31 days, before any extra polls.
+daily can trigger 155 Groq lookups and as many Zeus calls per 31 days.
 
 Check behavior, not just the capability advertisement. Test authorized calendar
 availability, conditional move/cancel, readback after a lost response, calendar

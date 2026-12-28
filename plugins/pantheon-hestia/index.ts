@@ -9,12 +9,14 @@ import {Providers,privateText} from './providers.ts';
 import {startScheduler,tick} from './scheduler.ts';
 import type {Data,Result,TrustedTurn} from './contracts.ts';
 import {containsLink,type Evidence,type PublicCriteria,type Research} from './research.ts';
+import {priceOffer} from './offers.ts';
 
 const admission=Symbol.for('pantheon.telegram.admission');
 const outbound=Symbol.for('pantheon.telegram.outbound');
 const controls=Symbol.for('pantheon.hestia.controls');
 const payload=Symbol.for('pantheon.hestia.payload');
 const runtime=Symbol.for('pantheon.hestia.runtime');
+const boundary='file:///opt/pantheon/runtime/node/lib/node_modules/openclaw/dist/pantheon-telegram-boundary.mjs';
 const seconds=()=>Math.floor(Date.now()/1000);
 type Context={runId?:string;sessionKey?:string;agentId?:string};
 type Message=Record<string,any>;
@@ -94,6 +96,11 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   if(typeof agent?.run!=='function'||!settings||Reflect.has(globalThis,runtime)||await provider.ready()!==true)
     throw Error('Shared dependencies unavailable');
   const profile=provided?null:validate(settings,config);
+  const prices=settings.watchRules.filter(row=>row.criteria.kind!=='series');
+  const {scheduledResearch}=prices.length?await import(boundary):{};
+  if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
+      !provided&&(process.env.PANTHEON_RESEARCH_PROVIDER!=='groq'||!process.env.PANTHEON_RESEARCH_KEY||!process.env.CLIPROXY_API_KEY)))
+    throw Error('Shared price research unavailable');
   const bridge=provided??new Bridge(helper(homedir(),privateText(join(homedir(),'.config/pantheon/hestia.key'))),
     (currency,date)=>provider.rate(currency,date));
   const initial=await bridge.setup(settings);
@@ -249,16 +256,24 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     [controls,(change:Parameters<Bridge['controls']>[0])=>bridge.controls(change)],[runtime,{tool,end}]]);
   for(const key of hooks.keys())if(Reflect.has(globalThis,key))throw Error('Shared hooks already active');
   const flush=()=>tick(seconds(),{...io,scope:bridge.scope,due:()=>bridge.due()});
+  const lifetime=new AbortController();
+  let polling=false;
   const cancel=startScheduler({...io,scope:bridge.scope,due:async()=>{
     if(!active(await check())||stopped)return [];
     await bridge.reconcile();
-    await flush();
-    await bridge.poll({observe:(criteria,rule)=>stopped?Promise.resolve({}):provider.observe(criteria,rule)},flush);
+    // Let the next reminder tick run even if a seller lookup is still pending.
+    if(!polling&&!stopped){
+      polling=true;
+      const task=bridge.poll({signal:lifetime.signal,observe:(criteria,rule)=>provider.observe(criteria,rule),
+        research:()=>scheduledResearch?.(bridge.scope,ingress)},flush).catch(()=>{});
+      pending.add(task);
+      void task.finally(()=>{pending.delete(task);polling=false;});
+    }
     return bridge.due();
   }});
   for(const [key,fn] of hooks)Reflect.set(globalThis,key,fn);
   return {tool,end,idle:()=>Promise.all(pending),stop(){
-    stopped=true;cancel();
+    stopped=true;cancel();lifetime.abort();
     for(const [key,fn] of hooks)if(Reflect.get(globalThis,key)===fn)Reflect.deleteProperty(globalThis,key);
     for(const id of runs.keys())finish(id);
     for(const album of albums.values())clearTimeout(album.timer);

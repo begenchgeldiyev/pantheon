@@ -38,10 +38,10 @@ test('Telegram adapter verifies all three identities and preserves explicit topi
   expect(await p.send({...settings,forum:'-100222',topic:'34'},{kind:'text',text:'чай'})).toBe('failed');
 });
 
-test('only public watch fields leave',async()=>{
+test('only public series fields leave for the private service',async()=>{
   const {Providers}=await import('./providers.ts');
-  const criteria={kind:'concert' as const,subjects:['tea']};
-  const rule={subject:'tea',unit:'ticket' as const,currency:'RUB' as const,party:2,terms:'regular',host:'example.org',maxAge:300};
+  const criteria={kind:'series' as const,subjects:['tea']};
+  const rule={subject:'tea',unit:'episode' as const,currency:null,party:0,terms:'regular',host:'www.tvmaze.com',maxAge:300};
   const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'},watchRules:[{criteria,rule}]};
   const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'abc',voice:'female'},async(url,options)=>{
     expect(url).toBe('https://example.org/v1/observe');expect(options.method).toBe('POST');
@@ -54,8 +54,8 @@ test('only public watch fields leave',async()=>{
 });
 
 test('a short-lived alert is dispatched before waiting for subsequent observations',async()=>{
-  const criteria={kind:'flights' as const,subjects:['tomsk']};
-  const rule={subject:'tomsk',unit:'flight' as const,currency:'RUB' as const,party:2,terms:'regular',host:'example.org',maxAge:60};
+  const criteria={kind:'series' as const,subjects:['tomsk']};
+  const rule={subject:'tomsk',unit:'episode' as const,currency:null,party:0,terms:'regular',host:'www.tvmaze.com',maxAge:60};
   const order:string[]=[];
   const b=new Bridge(async({action,source})=>{
     if(action==='polls')return [1,2,3].map(source=>({source,criteria,rule}));
@@ -66,6 +66,20 @@ test('a short-lived alert is dispatched before waiting for subsequent observatio
   await b.poll({observe:async()=>{order.push('poll');if(order.length>1)throw Error('timeout');return {rule};}},
     async()=>{order.push('dispatch');});
   expect(order).toEqual(['poll','dispatch','poll','poll']);
+});
+
+test('a price poll cannot use the private service or an unverified answer when research is missing',async()=>{
+  const criteria={kind:'flights' as const,subjects:['tomsk']};
+  const rule={subject:'tomsk',unit:'flight' as const,currency:'RUB' as const,party:2,terms:'regular',host:'example.org',maxAge:60};
+  const seen:unknown[]=[];
+  const b=new Bridge(async({action,observation})=>{
+    if(action==='polls')return [{source:1,criteria,rule}];
+    if(action==='pollCurrent')return true;
+    if(action==='report'){seen.push(observation);return {data:{}};}
+  });
+  await b.setup({account:'test',forum:'-100111',bot:'33',pair:['11','22'],terms:{tomsk:'Томск'},topics:{general:'General'},watchRules:[{criteria,rule}]});
+  await b.poll({observe:async()=>{seen.push('leaked');return {rule};}});
+  expect(seen).toEqual([{}]);
 });
 
 test('real service and Telegram adapters isolate credentials, files and voice, reject missing capabilities',async()=>{
@@ -98,7 +112,7 @@ test('real service and Telegram adapters isolate credentials, files and voice, r
   };
   const p=new Providers(settings,{telegram:'33:fixture',service:'https://example.org',token:'token',voice:'v'},f);
   expect(await p.ready()).toBeFalse();cap.observations.push('flights','hotel','concert');
-  expect(await p.ready()).toBeFalse();cap.observations.push('series');
+  expect(await p.ready()).toBeFalse();cap.observations=['series'];
   expect(await p.ready()).toBeTrue();cap.voices[0].distinct=false;expect(await p.ready()).toBeFalse();
   expect(await p.rate('USD',quote.date)).toEqual(quote);
   expect(await p.read('a')).toBe(btoa('photo'));

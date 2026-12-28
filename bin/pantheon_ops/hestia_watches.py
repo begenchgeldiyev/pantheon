@@ -24,7 +24,14 @@ def _integer(value):
 
 
 def valid_rule(kind: str, rule: dict) -> bool:
-    if type(rule) is not dict or set(rule) != {'subject','unit','currency','party','terms','host','maxAge'}:
+    fields={'subject','unit','currency','party','terms','host','maxAge'}
+    if type(rule) is not dict:
+        return False
+    if kind!='series' and 'offerDigest' in rule:
+        if not isinstance(rule['offerDigest'],str) or not re.fullmatch('[a-f0-9]{64}',rule['offerDigest']):
+            return False
+        fields.add('offerDigest')
+    if set(rule)!=fields:
         return False
     host=rule['host']
     if (not isinstance(kind,str) or kind not in DEFAULT or not isinstance(rule['unit'],str) or UNITS.get(rule['unit']) != kind or
@@ -160,15 +167,16 @@ def polls(db,scope,now):
         if not grant:
             return []
         rows=db.execute('SELECT ref,topic,revision,criteria,rule FROM watches WHERE '+KEY+
-                        ' AND next_at<=? AND stopped=0 AND deadline>? AND (lease IS NULL OR lease<=?)',
+                         ' AND next_at<=? AND stopped=0 AND deadline>? AND (lease IS NULL OR lease<=?) ORDER BY next_at,ref',
                         (*key,now,now,now-120)).fetchall()
-        ready=[]
+        # A browser lookup can take tens of seconds. Lease only the next job;
+        # the rest must still have their full lease when work actually starts.
         for ref,topic,rev,criteria,rule in rows:
             if jobs._open(db,key,topic):
                 state.change(db,'watches','UPDATE watches SET lease=? WHERE '+KEY+' AND ref=?',(now,*key,ref))
-                ready.append(dict(criteria=json.loads(criteria),rule=json.loads(rule),source=dict(scope=scope,job=ref,revision=rev,
-                                  occurrence=now,epoch=grant['epoch'])))
-        return ready
+                return [dict(criteria=json.loads(criteria),rule=json.loads(rule),source=dict(scope=scope,job=ref,revision=rev,
+                             occurrence=now,epoch=grant['epoch']))]
+        return []
 
 
 def _alert(rule,observation):

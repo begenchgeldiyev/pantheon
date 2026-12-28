@@ -8,6 +8,20 @@ function forums(config) {
     b.match?.channel === 'telegram').map(b => b.match);
 }
 
+// Recreate authority on every poll, including the first after a cold start.
+// A scheduled lookup never borrows a participant's turn or its profile pin.
+export function scheduledResearch({account,forum},admit){
+  const live=()=>{
+    const cfg=snapshot();
+    const matches=cfg&&forums(cfg);
+    return typeof admit==='function'&&globalThis[Symbol.for('pantheon.telegram.admission')]===admit&&
+      cfg?.agents?.entries?.hestia&&matches.length===1&&matches[0].accountId===account&&
+      matches[0].peer?.kind==='group'&&String(matches[0].peer.id)===forum?cfg:null;
+  };
+  const cfg=live();
+  return cfg?zeusResearch(cfg,live,true):undefined;
+}
+
 export async function admitTelegram(config, accountId, update) {
   const bindings = forums(config);
   if (!bindings.length) return !config.agents?.entries?.hestia;

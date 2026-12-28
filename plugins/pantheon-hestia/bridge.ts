@@ -10,10 +10,12 @@ import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
 import {publicQuery,citedAnswer,sourcesFor,type PublicCriteria,type Research} from './research.ts';
+import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
 import type {Providers,Rule} from './providers.ts';
 
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
-  watchRules:{criteria:PublicCriteria;rule:Rule}[]};
+  watchRules:WatchRow[]};
+type PollProvider=Pick<Providers,'observe'> & {research?:()=>PriceResearch|undefined;signal?:AbortSignal};
 type RPC=(request:Record<string,unknown>)=>Promise<any>;
 type Source=Origin|JobRef;
 const denied:Result={status:'denied',data:{}};
@@ -159,10 +161,13 @@ export class Bridge {
         (!research?.current||await research.current()===true);
     } catch {return false;}
   }
-  private rule(criteria:PublicCriteria){
+  private watch(criteria:PublicCriteria){
     if(!publicQuery(criteria,new Map(Object.entries(this.settings.terms))))return;
     const matches=this.settings.watchRules.filter(row=>isDeepStrictEqual(row.criteria,criteria));
-    if(matches.length===1)return matches[0].rule;
+    if(matches.length!==1)return;
+    if(criteria.kind==='series')return {rule:matches[0].rule,price:undefined};
+    const price=priceOffer(matches[0],this.settings.terms);
+    if(price)return {rule:price.rule,price};
   }
   private async execute(turn:TrustedTurn,op:string,input:Data,rule?:Rule):Promise<Result>{
     if(!this.turns.has(turn)||!input || Object.getPrototypeOf(input)!==Object.prototype ||
@@ -189,7 +194,7 @@ export class Bridge {
         const msg=this.turns.get(ctx)!;
         if(msg.quote || !/^(?:гестия[, ]+)?(?:следи|отслеживай|проверяй|сообщи когда|уведоми)\s/iu.test(msg.text?.trim()??''))return denied;
         if('rule' in args||msg.reply_to_message||msg.document||msg.video||msg.photo)return denied;
-        const rule=this.rule(args.criteria as PublicCriteria);
+        const rule=this.watch(args.criteria as PublicCriteria)?.rule;
         if(!rule)return {status:'clarify',data:{}};
         return await this.execute(ctx,op,args,rule);
       }
@@ -221,18 +226,30 @@ export class Bridge {
     if(!await this.current(turn,research))return denied;
     return evidence&&!signal.aborted?{status:'ok',data:evidence}:{status:'failed',data:{}};
   }
-  async poll(provider:Pick<Providers,'observe'>,dispatch?:()=>Promise<void>){
+  async poll(provider:PollProvider,dispatch?:()=>Promise<void>){
     for(const {criteria,source,rule} of await this.call('polls')){
       try {
         let observation:unknown={};
-        if(rule&&isDeepStrictEqual(this.rule(criteria),rule)&&await this.call('pollCurrent',{source})===true){
+        const watch=this.watch(criteria);
+        const current=async()=>!provider.signal?.aborted&&await this.call('pollCurrent',{source})===true&&!provider.signal?.aborted;
+        let research:PriceResearch|undefined,signal:AbortSignal|undefined;
+        if(watch&&isDeepStrictEqual(watch.rule,rule)&&await current()){
           try {
-            const raw=await provider.observe(criteria,rule);
+            let raw:unknown;
+            const price=watch.price;
+            if(price){
+              research=provider.research?.();
+              const timeout=AbortSignal.timeout(30000);
+              signal=provider.signal?AbortSignal.any([provider.signal,timeout]):timeout;
+              raw=await research?.(price.query,{current,signal,sourcesFor:price.sourcesFor,
+                citedAnswer:(raw,pages)=>price.observation(raw,pages,now())});
+            } else raw=await provider.observe(criteria,rule);
             if(raw&&typeof raw==='object'&&'rule' in raw&&isDeepStrictEqual(raw.rule,rule)&&
                 Buffer.byteLength(JSON.stringify(raw))<=8192)observation=raw;
           } catch { /* Missing evidence backs off without replacing a reliable quote. */ }
         }
-        if(await this.call('pollCurrent',{source})===true){
+        if(await current()){
+          if(signal?.aborted||research?.current?.()===false)observation={};
           const outcome=await this.call('report',{source,observation});
           if(outcome.data?.queued)await dispatch?.();
         }

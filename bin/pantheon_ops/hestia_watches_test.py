@@ -74,6 +74,22 @@ class WatchTest(unittest.TestCase):
         memory.topic(self.db,self.scope,'34',22,name='Еда',opened=False)
         self.assertEqual(watches.observe_watch(self.db,fresh,dict(self.obs,asOf=11120),11121)['status'],'denied')
 
+    def test_seller_layout_revision_is_bound_to_prices_only(self):
+        self.rule['offerDigest']='a'*64
+        self.assertIn('ref',self.start())
+        ref=self.poll(100)
+        other=dict(self.obs,rule=dict(self.rule,offerDigest='b'*64))
+        self.assertEqual(watches.observe_watch(self.db,ref,other,101)['status'],'failed')
+        self.assertFalse(watches.valid_rule('flights',dict(self.rule,offerDigest='')))
+        self.assertFalse(watches.valid_rule('series',dict(self.rule,unit='episode',currency=None,party=0)))
+
+    def test_slow_polls_lease_only_the_next_watch(self):
+        first=self.start()['ref']
+        self.cmd['source']=dict(self.src,message='13')
+        second=watches.manage(self.db,self.cmd,101,rule=self.rule)['data']['ref']
+        self.assertEqual(self.poll(102)['job'],first)
+        self.assertEqual(self.poll(210)['job'],second)
+
     def test_free_concert_and_price_expiry(self):
         self.criteria.update(kind='concert')
         self.rule.update(unit='ticket',maxAge=60)

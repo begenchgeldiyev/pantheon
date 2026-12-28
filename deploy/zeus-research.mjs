@@ -115,7 +115,7 @@ async function publicHtml(url,check,signal){
 async function duckDuckGoSources(query,check,guard){
   const {Parser}=await import('htmlparser2');
   const {t:extract}=await import('./web-fetch-utils-BCel-QjF.mjs');
-  const search='https://lite.duckduckgo.com/lite/?q='+encodeURIComponent(query);
+  const search=new URL('https://lite.duckduckgo.com/lite/?q='+encodeURIComponent(query)).href;
   const html=await publicHtml(search,check,guard.signal);
   if(!html)return [];
   const links=[];
@@ -197,7 +197,10 @@ export function zeusResearch(cfg,live,scheduled=false){
       const apiKey=process.env.CLIPROXY_API_KEY;
       const route=process.env.PANTHEON_RESEARCH_PROVIDER;
       const keyless=route==='duckduckgo'&&!scheduled;
-      const selected=config=>keyless||route==='groq'||(!scheduled&&route===undefined&&config?.tools?.web?.search?.provider==='ollama');
+      // Managed proxies may resolve the destination remotely even with pinDns.
+      // Refuse the lookup rather than bypassing the proxy or losing IP checks.
+      const selected=config=>keyless?process.env.OPENCLAW_PROXY_ACTIVE!=='1'
+        :route==='groq'||(!scheduled&&route===undefined&&config?.tools?.web?.search?.provider==='ollama');
       if((!keyless&&!key)||!apiKey||!/^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/.test(baseUrl)||!selected(cfg))return null;
       if(scheduled){
         authority=generation(p,baseUrl,route,key,apiKey);

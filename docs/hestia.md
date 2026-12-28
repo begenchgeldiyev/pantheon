@@ -119,7 +119,9 @@ receives one public query. Open at most three distinct public HTTPS result URLs
 using the pinned `web_fetch` transport and HTML extraction. Search result text
 is never evidence. Require opened pages and a tool-free answer from the pinned
 Zeus Responses proxy (`CLIPROXY_API_KEY`). Do not enable price rules with this
-selector. TVmaze series checks and voice providers are independent.
+selector. With `OPENCLAW_PROXY_ACTIVE=1` this lookup is unavailable: a managed
+proxy can resolve destinations remotely, preventing local IP checks. TVmaze
+series checks and voice providers are independent.
 
 The separate `groq` selector requires a dedicated `PANTHEON_RESEARCH_KEY`
 for [public retrieval](adr/0014-hestia-provider-boundary.md). One guarded

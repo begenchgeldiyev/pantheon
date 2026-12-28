@@ -555,6 +555,45 @@ test('Zeus research has no ambient session',async t=>{
   assert.equal(await f.ask(),null,'a tool call must invalidate even an otherwise valid answer');
 });
 
+test('keyless search stops before an unpinned managed proxy can open a result',async t=>{
+  const f=await researchFixture(t,shared);
+  f.publicWeb=true;
+  process.env.PANTHEON_RESEARCH_PROVIDER='duckduckgo';
+  const keys=['HTTPS_PROXY','NO_PROXY','OPENCLAW_PROXY_ACTIVE'];
+  const saved=keys.map(key=>process.env[key]);
+  t.after(()=>keys.forEach((key,i)=>{
+    if(saved[i]===undefined)delete process.env[key];else process.env[key]=saved[i];
+  }));
+  process.env.HTTPS_PROXY='http://proxy.example.org:8888';
+  process.env.NO_PROXY='';
+  delete process.env.OPENCLAW_PROXY_ACTIVE;
+  const sent=[];
+  f.fetch=async url=>{
+    sent.push(url);
+    process.env.OPENCLAW_PROXY_ACTIVE='1';
+    return new Response('<a class="result-link" href="https://private.example.org/">private</a>',
+      {headers:{'content-type':'text/html'}});
+  };
+  assert.equal(await f.ask(),null);
+  assert.deepEqual(sent.map(url=>new URL(url).hostname),['lite.duckduckgo.com']);
+  sent.length=0;
+  assert.equal(await f.ask(),null);
+  assert.deepEqual(sent,[]);
+  assert.deepEqual(f.bodies,[]);
+});
+
+test('keyless search preserves apostrophes in approved public terms',async t=>{
+  const f=await researchFixture(t,shared);
+  f.publicWeb=true;
+  process.env.PANTHEON_RESEARCH_PROVIDER='duckduckgo';
+  const {publicQuery}=await import('../plugins/pantheon-hestia/research.ts');
+  const query=publicQuery({kind:'food',subjects:['restaurant']},new Map([['restaurant',"McDonald's"]]));
+  const sent=[];
+  f.fetch=async url=>{sent.push(url);return new Response('',{headers:{'content-type':'text/html'}});};
+  await f.ask(query);
+  assert.deepEqual(sent.map(url=>new URL(url).searchParams.get('q')),["рестораны McDonald's"]);
+});
+
 test('DuckDuckGo Lite: Zeus reads public pages without a search key, snippets, cookies or session',async t=>{
   const f=await researchFixture(t,shared);
   f.publicWeb=true;

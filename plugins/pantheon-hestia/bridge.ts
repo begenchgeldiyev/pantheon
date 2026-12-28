@@ -115,7 +115,12 @@ export class Bridge {
   async setup(settings:Settings):Promise<Access> {
     this.settings=structuredClone(settings);
     this.scope=Object.freeze({account:settings.account,forum:settings.forum});
-    return this.call('setup',{pair:settings.pair,bot:settings.bot});
+    // Use the same unique match and seller digest as watch.start and poll.
+    const prices=this.settings.watchRules.flatMap(({criteria})=>{
+      const price=this.watch(criteria)?.price;
+      return price?[{criteria,rule:price.rule}]:[];
+    });
+    return this.call('setup',{pair:settings.pair,bot:settings.bot,prices});
   }
   grant():Promise<Access>{return this.call('grant')}
   async check(observe:()=>Promise<{count:number;members:string[]}>):Promise<Access>{

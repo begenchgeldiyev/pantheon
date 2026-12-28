@@ -148,6 +148,7 @@ def dispatch(db, scope, request):
             calendar.init(db)
             watches._init(db)
             budget._init(db)
+            watches.reconcile_prices(db,scope,request['prices'])
         return grant
     grant = access.current(db, scope)
     if action == 'grant':

@@ -154,7 +154,12 @@ all-in party total, stock in people and UTC seller update time (`YYYY-MM-DDTHH:m
 never substitute retrieval time. Units expand to `за перелёт`, `за билеты`,
 `за ночь` or `за всё проживание`. No snippets, ranges, per-person rates, zero
 placeholders or dynamic pages without proof. A change to the URL, layout or
-query requires a new watch. Do not copy this synthetic layout to an unverified site.
+query requires a new watch. At startup, compare each active price watch with
+the unique current catalogue rule, including the seller digest. Retire changed
+or removed watches and their pending alerts before starting the scheduler.
+Regroup unaffected alerts under a fresh job if a batch lost a member. Restoring
+an old catalogue does not resume a retired watch. Do not copy this synthetic
+layout to an unverified site.
 
 Each price poll gets its own 30-second lookup under a current lease. Only the
 public phrases, month if specified, comparison unit, party size, RUB and approved

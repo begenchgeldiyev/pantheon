@@ -95,6 +95,25 @@ def _json(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 
 
+def reconcile_prices(db,scope,prices):
+    """Retire changed offers before the new gateway can resolve saved batches."""
+    key=access._scope(scope)
+    allowed={(_json(row['criteria']),_json(row['rule'])) for row in prices}
+    # Submission stops a one-shot watch before the final transport check.
+    rows=db.execute('SELECT ref,criteria,rule FROM watches WHERE '+KEY+
+                    " AND (stopped=0 OR 'watch:'||ref IN (SELECT plan FROM reminders WHERE "+KEY+
+                    ' AND authority IS NOT NULL AND batch IS NOT NULL))',(*key,*key)).fetchall()
+    for ref,criteria,rule in rows:
+        if json.loads(rule)['unit']=='episode' or (criteria,rule) in allowed:
+            continue
+        state.change(db,'watches','UPDATE watches SET stopped=1,revision=revision+1,lease=NULL,queued=NULL WHERE '+
+                     KEY+' AND ref=? AND stopped=0',(*key,ref))
+        # A missing member invalidates the entire old batch. due() regroups
+        # its still-authorized members under a new job, never the old text.
+        state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,'watch:'+ref))
+        state.change(db,'reminders','UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,'watch:'+ref))
+
+
 def _start(db,key,src,args,now,rule):
     fields={'criteria','threshold','deadline','once'}
     if set(args) not in [fields,fields|{'cadence'}]:

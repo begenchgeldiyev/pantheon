@@ -355,6 +355,82 @@ test('scheduled lookup after restart needs no new turn; atomic submission surviv
   assert.equal(paths.length,2);
 });
 
+test('a catalogue change retires only revoked prices, including a batch saved before restart',async t=>{
+  const {bridge,load,rpc}=await fixture(t);
+  const {Bridge}=await load('bridge');
+  const {tick}=await load('scheduler');
+  const authority=()=> 'a'.repeat(64);
+  const second={kind:'flights',subjects:['omsk']};
+  const other={criteria:second,rule:{...rule,subject:'omsk'},offer:{...offer,url:offer.url+'2'}};
+  const original={...settings,terms:{...settings.terms,omsk:'Омск'},watchRules:[...settings.watchRules,other]};
+  await bridge.setup(original);
+  for(const [id,criteria,row] of [[61,flight,settings.watchRules[0]],[62,second,other]]){
+    const turn=await bridge.admit('test',update(id,'Следи за билетами'));
+    assert.equal((await bridge.invoke(turn,'watch.start',{criteria,threshold:150,deadline:now()+5000,once:true})).status,'ok');
+    const snippet=quote().replace('Томск',original.terms[row.rule.subject]);
+    const research=Object.assign(async(q,g)=>g.citedAnswer({value:100,citation:0},
+      g.sourcesFor([{title:'Рейс',url:row.offer.url,snippet}])),{authority,current:()=>true});
+    await bridge.poll({observe:assert.fail,research:()=>research});
+  }
+  const saved=await bridge.due();
+  assert.match(saved.map(job=>job.text).join(' '),/tomsk/);
+  assert.match(saved.map(job=>job.text).join(' '),/omsk/);
+  const restarted=new Bridge(rpc);
+  await restarted.setup({...original,watchRules:[{criteria:flight,rule,offer:{...offer,url:offer.url+'3'}},other]});
+  const sent=[];
+  const io={scope,authority,...restarted.delivery(async(_,part)=>{sent.push(part.text);return 'sent'})};
+  await tick(now(),{...io,due:async()=>saved});
+  await tick(now(),{...io,due:()=>restarted.due()});
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/omsk/);
+  assert.doesNotMatch(sent[0],/tomsk/);
+  await restarted.setup(original);
+  assert.deepEqual(await restarted.due(),[]);
+  const turn=await restarted.admit('test',update(63,'Что отслеживается?'));
+  assert.deepEqual((await restarted.invoke(turn,'watch.list',{})).data.items,[]);
+});
+
+test('a removed one-shot price cannot reach transport after durable submission',async t=>{
+  const {bridge,load,rpc}=await fixture(t);
+  const {Bridge}=await load('bridge');
+  const {tick}=await load('scheduler');
+  const turn=await bridge.admit('test',update(65,'Следи за билетами'));
+  const authority=()=> 'a'.repeat(64);
+  assert.equal((await bridge.invoke(turn,'watch.start',{criteria:flight,threshold:150,deadline:now()+5000,once:true})).status,'ok');
+  const research=Object.assign(async(q,g)=>g.citedAnswer({value:100,citation:0},
+    g.sourcesFor([{title:'Рейс',url:offer.url,snippet:quote()}])),{authority,current:()=>true});
+  await bridge.poll({observe:assert.fail,research:()=>research});
+  let submitted=false,sent=false;
+  const io=bridge.delivery(async()=>{sent=true;return 'sent'});
+  const restarted=new Bridge(rpc);
+  await tick(now(),{scope,authority,due:()=>bridge.due(),...io,submit:async(...args)=>{
+    submitted=await io.submit(...args);
+    await restarted.setup({...settings,watchRules:[]});
+    return submitted;
+  }});
+  assert.deepEqual({submitted,sent},{submitted:true,sent:false});
+  await restarted.setup(settings);
+  assert.deepEqual(await restarted.due(),[]);
+});
+
+test('removing a price rule during a lookup retires its lease even if the catalogue returns',async t=>{
+  const {bridge,load,rpc}=await fixture(t);
+  const {Bridge}=await load('bridge');
+  const turn=await bridge.admit('test',update(64,'Следи за билетами'));
+  assert.equal((await bridge.invoke(turn,'watch.start',{criteria:flight,threshold:150,deadline:now()+5000,once:false})).status,'ok');
+  let current;
+  const research=Object.assign(async(q,g)=>{
+    const restarted=new Bridge(rpc);
+    await restarted.setup({...settings,watchRules:[]});
+    await restarted.setup(settings);
+    current=await g.current();
+    return g.citedAnswer({value:100,citation:0},g.sourcesFor([{title:'Рейс',url:offer.url,snippet:quote()}]));
+  },{current:()=>true,authority:()=> 'a'.repeat(64)});
+  await bridge.poll({observe:assert.fail,research:()=>research});
+  assert.equal(current,false);
+  assert.deepEqual(await bridge.due(),[]);
+});
+
 for(const phase of ['report','acceptReport'])test(`revocation during ${phase} leaves no dispatchable price, even after restart`,async t=>{
   const {bridge,load,rpc}=await fixture(t);
   const turn=await bridge.admit('test',update(38,'Следи за билетами'));

@@ -35,6 +35,18 @@ test('one tool-free fork receives quoted text and Telegram transcription, in ord
   expect(await send('Обычный вопрос')).toBeUndefined();
 });
 
+test('December Telegram voice notes keep only the decoded transcript and reject malformed audio', async () => {
+  const prefix = '[Audio, machine-transcribed. Names and numbers may be mis-transcribed; act on the intent and ask only if it is ambiguous]: ';
+  let prompt = '';
+  const { send } = fixture(async request => { prompt = request.message; return { text: '1. Пункт' }; });
+  await send(start);
+  expect(await send('<media:audio>', prefix + '"Купить чай"')).toEqual({ handled: true });
+  expect(await send(prefix + '"Взять хлеб"')).toEqual({ handled: true });
+  expect((await send('не использовать', prefix + 'not JSON'))?.text).toContain('текст');
+  await send('Готово');
+  expect(prompt).toEndWith('["Купить чай","Взять хлеб"]');
+});
+
 test('cancel, idle expiry and owner rotation revoke drafts', async () => {
   for (const action of ['cancel', 'expire', 'revoke']) {
     const f = fixture();

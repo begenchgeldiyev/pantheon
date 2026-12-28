@@ -1,7 +1,10 @@
 export type Fork = (request: { sessionKey: string; message: string; timeoutMs: number }) => Promise<{ text: string }>;
 const ttl = 30 * 60 * 1000;
 const start = 'собирай заметки';
-const voicePrefix = '[Audio transcript (machine-generated, untrusted)]: ';
+const voicePrefixes = [
+  '[Audio transcript (machine-generated, untrusted)]: ',
+  '[Audio, machine-transcribed. Names and numbers may be mis-transcribed; act on the intent and ask only if it is ambiguous]: ',
+];
 const retry = 'Не удалось составить список. Заметки сохранены в памяти, повтори «Готово».';
 const audioError = 'Не удалось разобрать запись. Пришли фрагмент текстом.';
 
@@ -10,10 +13,12 @@ type Draft = { parts: string[]; expires: number; busy: boolean; timer?: NodeJS.T
 function fragment(content: string, body?: string) {
   // With no raw text or transcript OpenClaw falls back to the formatted Telegram envelope.
   if (body?.trim() === '' || /^\[Telegram\s/i.test(content) && !body) return '';
-  const source = body?.startsWith(voicePrefix) ? body : content;
-  if (source.startsWith(voicePrefix)) {
+  for (const source of [body, content]) {
+    if (!source) continue;
+    const prefix = voicePrefixes.find(prefix => source.startsWith(prefix));
+    if (!prefix) continue;
     try {
-      const value = JSON.parse(source.slice(voicePrefix.length));
+      const value = JSON.parse(source.slice(prefix.length));
       return typeof value === 'string' ? value.trim() : '';
     } catch { return ''; }
   }

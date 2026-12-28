@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {Bridge,helper,operations,type Settings} from './bridge.ts';
@@ -16,7 +17,7 @@ const outbound=Symbol.for('pantheon.telegram.outbound');
 const controls=Symbol.for('pantheon.hestia.controls');
 const payload=Symbol.for('pantheon.hestia.payload');
 const runtime=Symbol.for('pantheon.hestia.runtime');
-const boundary='file:///opt/pantheon/runtime/node/lib/node_modules/openclaw/dist/pantheon-telegram-boundary.mjs';
+const boundary='/opt/pantheon/runtime/node/lib/node_modules/openclaw/dist/pantheon-telegram-boundary.mjs';
 const seconds=()=>Math.floor(Date.now()/1000);
 type Context={runId?:string;sessionKey?:string;agentId?:string};
 type Message=Record<string,any>;
@@ -97,7 +98,9 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     throw Error('Shared dependencies unavailable');
   const profile=provided?null:validate(settings,config);
   const prices=settings.watchRules.filter(row=>row.criteria.kind!=='series');
-  const {scheduledResearch,scheduledCurrent,scheduledAuthority}=await import(boundary);
+  // OpenClaw rewrites plugin imports through its TS loader. Use Node's native
+  // module cache so scheduled checks see the gateway's live config and revocations.
+  const {scheduledResearch,scheduledCurrent,scheduledAuthority}=createRequire(boundary)(boundary);
   if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
       !provided&&(process.env.PANTHEON_RESEARCH_PROVIDER!=='groq'||!process.env.PANTHEON_RESEARCH_KEY||!process.env.CLIPROXY_API_KEY)))

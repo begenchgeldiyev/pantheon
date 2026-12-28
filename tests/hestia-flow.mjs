@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
 import {researchFixture} from './zeus-fixture.mjs';
 
@@ -482,7 +483,7 @@ test('observation failures, legacy numbers and replaced rules never produce aler
 
 async function stagedGateway(t,research=false){
   const {bridge,load,home}=await fixture(t);
-  const {start}=await load('index');
+  let start;
   const sent=[],requests=[];
   let gateway;
   const provider={settings,check:async()=>({count:3,members:['11','22','33']}),ready:async()=>true,
@@ -504,8 +505,16 @@ async function stagedGateway(t,research=false){
     const {O:setConfig,t:clear}=await native('runtime-snapshot-CHOx-IX-');
     setConfig(config);t.after(clear);
     const {a:loadPlugins}=await native('loader-runtime-load-D8FR_AcM');
+    const cache=createRequire(import.meta.url).cache;
+    const previous=new Set(Object.keys(cache));
     const registry=await loadPlugins({config,onlyPluginIds:['pantheon-hestia'],throwOnLoadError:true});
     assert.ok(registry.services.some(s=>s.pluginId==='pantheon-hestia'),JSON.stringify(registry.diagnostics));
+    // Exercise the entry compiled by OpenClaw. A direct TS import skips its
+    // module loader and can see a different live configuration on each tick.
+    const entries=Object.entries(cache).filter(([file,mod])=>!previous.has(file)&&
+      mod.exports?.default?.id==='pantheon-hestia'&&typeof mod.exports.start==='function');
+    assert.equal(entries.length,1);
+    start=entries[0][1].exports.start;
     assert.ok(registry.typedHooks.some(h=>h.hookName==='agent_end'),JSON.stringify(registry.diagnostics));
     (await native('hook-runner-global-YRRt-fIR')).o(registry);
     // Keep the gateway's actual subagent dispatch, synthetic client and
@@ -523,7 +532,7 @@ async function stagedGateway(t,research=false){
       },
     })};
     agent=createRuntime(()=>bound?context:undefined);
-  }
+  }else ({start}=await load('index'));
   let scheduled;
   const interval=globalThis.setInterval;
   const timer=t.mock.method(globalThis,'setInterval',(fn,ms,...args)=>{

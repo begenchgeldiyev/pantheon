@@ -20,5 +20,23 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y jq bsdextrautils restic bubblewrap python3-pil poppler-utils ffmpeg
+      - name: Verify the media sandbox on the hosted runner
+        run: |
+          probe() {
+            /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
+              --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+              --dev /dev --proc /proc /usr/bin/true
+          }
+          if ! probe; then
+            # Ubuntu 24.04 restricts unprivileged user namespaces. Grant only
+            # the packaged bwrap executable on this disposable runner access.
+            sudo apparmor_parser -a <<'PROFILE'
+          abi <abi/4.0>,
+          profile pantheon-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            probe
+          fi
       - name: Local fixtures only (no native runtime or activation)
         run: bin/check-fixtures

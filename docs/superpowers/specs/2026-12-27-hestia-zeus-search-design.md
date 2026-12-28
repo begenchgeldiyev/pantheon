@@ -1,4 +1,7 @@
-# Public research through Zeus and independent shared watches
+# Public research through Zeus and shared watches
+
+**28 December 2026 amendment:** [ADR 0015](../../adr/0015-scheduled-public-research.md)
+replaces the independent price-provider requirement, including for automatic checks.
 
 **Owner decision, 27 December 2026.** This amends §§2 and 7 of the
 [Hestia design](2026-12-26-hestia-design.md) and the boundary in
@@ -37,13 +40,18 @@ if the turn is still authorized. Do not silently search through another route.
 
 “Tell us when the price falls below our limit” creates a watch only on a
 participant's request. Hestia owns its schedule, comparison, state and topic
-notification. A trusted adapter queries a specialized source directly using
-public criteria. Neither an ordinary search nor a call to Zeus runs on a poll,
-even after a provider failure. A one-time lookup never creates a watch.
+notification. Check series directly through TVmaze. For flights, hotels and
+concerts use a fresh isolated Zeus lookup per due poll through the existing
+Groq browser route. No SerpApi or Timepad account is required. A one-time
+lookup never creates a watch. There is no cross-provider fallback.
 
-Keep the two operations distinct even for identical public terms. The current
-`Bridge.search` and `Bridge.poll` both call `provider.search(query)`; routing
-by query text or using the first search result's number cannot meet this rule.
+Keep the two operations distinct even for identical public terms. Apply the same
+public-only and history isolation rules, substituting a current watch lease,
+revision, epoch, open topic and live forum binding for the originating turn.
+Check before each external send and accepting results, even after restart. Never
+export the threshold, watch ID, deadline, schedule or private itinerary. Zeus
+may point to an opened source; only a trusted check against the actual public
+offer can establish a price. Never assume that opening a page refreshes its data.
 Bind each observation to a stable subject, comparison rule, source URL and
 freshness evidence. Compare prices only for equivalent units, currency, party
 size, availability and terms. A nightly minimum is not a stay total. An announced
@@ -55,14 +63,14 @@ the last reliable value. Retain pause, revision, deduplication and stop rules.
 
 - Exercise both participants and concurrent topics. Prove that the same public
   terms take different paths for a one-time question and a scheduled check.
-  Verify that a Zeus outage leaves valid watches operational and a watch outage
-  cannot dispatch research. Test stale, incomparable and absent observations.
+  Verify that a Zeus outage backs off prices and leaves series operational.
+  Test stale, incomparable, absent and revoked observations.
 - Prove isolation in both directions with synthetic private facts, malicious
   page instructions, attempts to send or change settings, a pause mid-search,
   a late result and an unrelated owner conversation. Verify existing DM and
   group behavior, including the ordinary inter-session reply rules.
 - Demonstrate a sourced answer through the actual restricted Zeus run and
-  reliable observations from each supported specialized source before launch.
+  reliable observations for flights, concerts, hotels and series before launch.
   A successful HTTP response alone, a synthetic replay or a capability flag
   cannot establish either. Keep the original single release gate and separate
   owner authorization.

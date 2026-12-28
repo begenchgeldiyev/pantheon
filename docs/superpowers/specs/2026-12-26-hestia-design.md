@@ -186,8 +186,8 @@ submission, answer in text. Never duplicate a possibly sent part.
 ## 7. Search and shared watches (Q19–21, Q27–29)
 
 Request one-time public research from Zeus and cite the sources in Hestia's
-answer. Check shared watches directly against specialized sources, independently
-of Zeus. The [search amendment](2026-12-27-hestia-zeus-search-design.md) defines
+answer. Ask Zeus for scheduled price evidence; check series releases directly.
+The [search amendment](2026-12-27-hestia-zeus-search-design.md) defines
 both routes and their release checks. Construct queries from public
 criteria only; exclude personal identifiers, raw chat, ticket references, private
 URLs and exact private schedules. Do not send an entire message for search. Treat

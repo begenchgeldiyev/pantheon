@@ -47,10 +47,32 @@
 
 ## Task 4 — Passive production inventory and real checks
 
+28 December scope change, [ADR 0015](../../adr/0015-scheduled-public-research.md).
+Review focus: cached prices, mixed offers, leaked private context, revoked leases,
+and a scheduler blocked by slow research. Continue inline in this worktree.
+
+- [ ] In `plugins/pantheon-hestia/bridge.test.ts` assert `ready()` with only `series`,
+  `poll` uses only verified opened evidence for prices, stale or mixed evidence → `{}`,
+  direct TVmaze stays independent. Run `bun test plugins/pantheon-hestia` → red.
+- [ ] Add `offers.ts` to passive package. Bind the approved public query and seller
+  layout to the saved comparison rule. Derive integer totals and timestamps from
+  one matching opened block; never use the model's answer as proof. Verify green.
+- [ ] In `tests/hestia-flow.mjs` and `bin/pantheon_ops/hestia_watches_test.py` prove
+  a restart needs no Telegram update, only public terms leave, `stop`/revocation
+  before dispatch prevents a send, and later polls do not lose their leases.
+  Run `node --experimental-transform-types --test tests/hestia-flow.mjs` and
+  `python3 -m unittest discover -s bin/pantheon_ops -p 'hestia_watches_test.py'` → red.
+- [ ] Connect `Bridge.poll` to a fresh `scheduledResearch(scope,admit)` factory in
+  `deploy/telegram-boundary.mjs`; restrict price extraction in `deploy/zeus-research.mjs`
+  to Groq opens, require the pinned profile, recheck `pollCurrent` at transport and
+  settlement. Bound scheduled work independently of reminders in `index.ts`.
+- [ ] Replay on pinned build → green; run `bash bin/check-fixtures` → all lanes pass.
+  Commit `feat: verify scheduled price checks through isolated Zeus research`.
+
 - [ ] Install the exact reviewed helpers/plugins/runtime patch to explicit server destinations without enabling Hestia.
 - [ ] Create protected Hestia/agent/service configuration outside Git, the private CA and service token, the Hestia profile and Hermes calendar adapter files. Preserve Zeus DM, existing group, Seneca and all personal routes.
 - [ ] Start only the new private provider service after its isolated fixture and real-source checks pass. Do not add a Hestia Telegram binding yet.
-- [ ] Verify real CBR, TVmaze, Groq transcription and Yandex `jane/good`; verify configured specialized flight, hotel and concert observations with fresh public samples. Record only non-secret results.
+- [ ] Verify real CBR, TVmaze, Groq transcription and Yandex `jane/good`; verify scheduled Zeus flight, hotel and concert observations with fresh public samples. Record only non-secret results.
 - [ ] Verify Astra Responses/high/images/tools, Kimi `high`, Luna Personal, Hermes OAuth and conditional writes against a dedicated synthetic calendar event, reconciling and deleting only that event.
 - [ ] If a required provider needs owner account creation or a new key, stop at that gate and request exactly that action; do not claim readiness.
 - [ ] Commit only repository-safe deployment fixes and documentation: `chore: verify Hestia production prerequisites`.

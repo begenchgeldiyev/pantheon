@@ -38,11 +38,11 @@ A calendar event created through the shared agent for both participants. An even
 _Avoid_: any event attended by both participants
 
 **Public research**:
-A one-time request from Hestia to Zeus for public facts and their sources. Hestia alone answers the participants.
+A request from Hestia to Zeus for public facts and their sources, either for a participant's question or for one check of a shared watch. Hestia alone answers the participants.
 _Avoid_: hand-off, shared watch
 
 **Shared watch**:
-A standing request from either participant for Hestia to check a specialized source for a change that matters to them. Either participant can end it.
+A standing request from either participant for Hestia to check for a change and notify them in the original topic. Either participant can end it.
 _Avoid_: shared reminder, portfolio monitor
 
 **Shared budget**:

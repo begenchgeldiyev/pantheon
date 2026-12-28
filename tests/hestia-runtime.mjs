@@ -581,7 +581,13 @@ test('Groq retrieval only admits completed open pages to the pinned Zeus run',as
   assert.equal(body.input,'информация Музей');assert.equal(body.model,good.model);
   assert.doesNotMatch(JSON.stringify([body,f.bodies]),/invented-canary|owner-canary|forum-canary|previous_response_id|sessionKey|workspace/);
   assert.equal(f.bodies[0].model,'pantheon-zeus');
+  const find={...search,name:'browser.find',output:'L0: \nL1: URL: https://example.org/find\nL2: find-canary\nL3: В 11'};
+  response={...good,output:[search,open,find,search,{...open,output:open.output.replace('/museum','/hours')},done]};
+  assert.deepEqual(await f.ask(),evidence);
+  assert.doesNotMatch(JSON.stringify(f.bodies.at(-1)),/find-canary/);
   for(const bad of [{status:'incomplete'},{error:{}},{model:'other'},{output:[search,done]},
+      {output:[search,find,done]},{output:[search,open,{...find,status:'failed'},done]},
+      {output:[search,open,{...find,name:'browser.write'},done]},
       {output:[search,open,{type:'function_call'},done]},{output:[search,{...open,status:'failed'},done]},
       ...['captcha','https://127.0.0.1/','x'.repeat(2100000)].map(s=>({output:[search,{...open,output:
         s.startsWith('https')?open.output.replace('https://example.org/museum',s):open.output+s},done]}))]){
@@ -589,8 +595,8 @@ test('Groq retrieval only admits completed open pages to the pinned Zeus run',as
   }
   response=good;
   for(status of [302,503]){const before=calls.length;assert.equal(await f.ask(),null);assert.equal(calls.length,before+1);}
-  assert.equal(f.bodies.length,1);
-  status=200;f.onModel=f.rotate;assert.equal(await f.ask(),null);assert.equal(f.bodies.length,2);
+  assert.equal(f.bodies.length,2);
+  status=200;f.onModel=f.rotate;assert.equal(await f.ask(),null);assert.equal(f.bodies.length,3);
 });
 
 test('challenge, revoked generation and hidden tools',async t=>{

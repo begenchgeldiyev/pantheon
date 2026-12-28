@@ -45,8 +45,11 @@ function openedPages(reply,guard,scheduled){
     if(item.type==='reasoning')continue;
     if(item.type!=='mcp_call'||item.status!=='completed'||item.error||item.server_label||typeof item.output!=='string')return [];
     if(item.name==='browser.search'){searched=true;continue;}
+    if(searched&&item.name==='browser.find')continue;
     if(!searched||item.name!=='browser.open')return [];
     const lines=item.output.split(/\r?\n/);
+    // Missing lines could hide a qualifier or a boundary between offers.
+    if(scheduled&&lines.some((line,i)=>!line.startsWith(`L${i}:`)))return [];
     const url=/^L1: URL: (https:\/\/\S+)$/.exec(lines[1])?.[1];
     const text=lines.slice(2).map(line=>line.replace(/^L\d+:\s*/,'').trim());
     const [title,...excerpt]=text.filter(Boolean);

@@ -49,9 +49,12 @@ export function priceOffer({criteria,rule,offer}:WatchRow,terms:Record<string,st
     if(!Array.isArray(rows))return [];
     const pages=rows.filter(r=>r?.url===url);
     if(pages.length!==1||!sourcesFor(pages).length)return [];
-    const lines=pages[0].snippet.split('\n').filter((s:string)=>s.length<=800&&pattern.test(s));
-    if(lines.length!==1||!parse(lines[0]))return [];
-    return sourcesFor([{...pages[0],snippet:lines[0]}]);
+    // Groq wraps paragraphs at word boundaries. Never skip a qualifier or
+    // join across a blank line, even if the remaining fields would match.
+    const blocks=(pages[0].snippet as string).split(/\n{2,}/).filter(s=>s.length<=800)
+      .map(s=>s.trim().replaceAll('\n',' ')).filter(s=>pattern.test(s));
+    if(blocks.length!==1||!parse(blocks[0]))return [];
+    return sourcesFor([{...pages[0],snippet:blocks[0]}]);
   }
   function observation(raw:unknown,sources:Source[],now:number):Observation|null{
     if(!raw||typeof raw!=='object'||Object.keys(raw).length!==2||!('citation' in raw)||raw.citation!==0||

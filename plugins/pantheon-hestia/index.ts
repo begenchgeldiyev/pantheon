@@ -97,7 +97,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     throw Error('Shared dependencies unavailable');
   const profile=provided?null:validate(settings,config);
   const prices=settings.watchRules.filter(row=>row.criteria.kind!=='series');
-  const {scheduledResearch}=prices.length?await import(boundary):{};
+  const {scheduledResearch,scheduledCurrent}=await import(boundary);
+  if(typeof scheduledCurrent!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
       !provided&&(process.env.PANTHEON_RESEARCH_PROVIDER!=='groq'||!process.env.PANTHEON_RESEARCH_KEY||!process.env.CLIPROXY_API_KEY)))
     throw Error('Shared price research unavailable');
@@ -255,16 +256,18 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   const hooks=new Map<symbol,unknown>([[admission,ingress],[outbound,async()=>false],[payload,project],
     [controls,(change:Parameters<Bridge['controls']>[0])=>bridge.controls(change)],[runtime,{tool,end}]]);
   for(const key of hooks.keys())if(Reflect.has(globalThis,key))throw Error('Shared hooks already active');
-  const flush=()=>tick(seconds(),{...io,scope:bridge.scope,due:()=>bridge.due()});
+  const live=()=>!stopped&&scheduledCurrent(bridge.scope,ingress)===true;
+  const scheduledIO=bridge.delivery((target,part)=>live()?provider.send(target,part):Promise.resolve('failed'));
+  const flush=()=>tick(seconds(),{...scheduledIO,scope:bridge.scope,due:()=>bridge.due()});
   const lifetime=new AbortController();
   let polling=false;
-  const cancel=startScheduler({...io,scope:bridge.scope,due:async()=>{
-    if(!active(await check())||stopped)return [];
+  const cancel=startScheduler({...scheduledIO,scope:bridge.scope,due:async()=>{
+    if(!live()||!active(await check())||!live())return [];
     await bridge.reconcile();
     // Let the next reminder tick run even if a seller lookup is still pending.
-    if(!polling&&!stopped){
+    if(!polling&&live()){
       polling=true;
-      const task=bridge.poll({signal:lifetime.signal,observe:(criteria,rule)=>provider.observe(criteria,rule),
+      const task=bridge.poll({live,signal:lifetime.signal,observe:(criteria,rule)=>provider.observe(criteria,rule),
         research:()=>scheduledResearch?.(bridge.scope,ingress)},flush).catch(()=>{});
       pending.add(task);
       void task.finally(()=>{pending.delete(task);polling=false;});

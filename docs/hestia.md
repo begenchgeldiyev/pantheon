@@ -117,7 +117,8 @@ Set `PANTHEON_RESEARCH_PROVIDER=groq` and a dedicated `PANTHEON_RESEARCH_KEY`
 for [public retrieval](adr/0014-hestia-provider-boundary.md). One guarded
 POST to `https://api.groq.com/openai/v1/responses` uses `openai/gpt-oss-120b`
 with only `browser_search`. Require completed search and page opens. The
-provider may run several internal browser calls within that request. Only the
+provider may run several internal browser calls within that request. Completed
+`browser.find` calls are ignored, never used as evidence. Only the
 opened URLs, titles and excerpts go to the pinned loopback Zeus Responses
 proxy (`CLIPROXY_API_KEY`). No personal web setting is required. With the
 selector absent the original fixture requires `tools.web.search.provider`
@@ -146,8 +147,9 @@ For prices, `subject` and `terms` must resolve to distinct vetted public phrases
 in `terms`. The subject must include every selected phrase and optional ISO month
 (e.g. `sample` → `Отель Пример 2027-01-15`, `standard-refundable` → `Стандарт с возвратом`).
 Include exact public dates, property, route or performance and specific conditions.
-Review the seller's page: a single self-contained line at the exact HTTPS URL
-must match the literal layout with all seven fields once. Verify the currency,
+Review the seller's page: one self-contained paragraph (≤800 characters) at the
+exact HTTPS URL must match the literal layout with all seven fields once. Join
+wrapped lines with one space, never across empty lines. Verify the currency,
 all-in party total, stock in people and UTC seller update time (`YYYY-MM-DDTHH:mm:ssZ`);
 never substitute retrieval time. Units expand to `за перелёт`, `за билеты`,
 `за ночь` or `за всё проживание`. No snippets, ranges, per-person rates, zero
@@ -158,7 +160,11 @@ Each price poll gets its own 30-second lookup under a current lease. Only the
 public phrases, month if specified, comparison unit, party size, RUB and approved
 seller hostname enter the search. Only the matching opened block goes to the
 pinned Zeus model. Its cited number must match the independent parser. Failed
-checks back off without calling another service. The scheduler takes one due
+checks back off without calling another service. A comparable report stays
+under lease until the gateway rechecks the live binding and research authority.
+Only then can the helper accept it and queue an alert. Check the binding and
+admission hook again at transport, including queued work after a restart.
+Changing cadence retires batches from the previous revision. The scheduler takes one due
 watch per 15-second tick, without waiting on research for the next reminder tick.
 Flight, concert and hotel prices are whole RUB for `party` people; units are
 `flight`, `ticket`, `night` or `stay`. A nightly minimum cannot price a stay.

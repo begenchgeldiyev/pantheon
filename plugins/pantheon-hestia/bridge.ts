@@ -15,7 +15,7 @@ import type {Providers,Rule} from './providers.ts';
 
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
   watchRules:WatchRow[]};
-type PollProvider=Pick<Providers,'observe'> & {research?:()=>PriceResearch|undefined;signal?:AbortSignal};
+type PollProvider=Pick<Providers,'observe'> & {research?:()=>PriceResearch|undefined;signal?:AbortSignal;live?:()=>boolean};
 type RPC=(request:Record<string,unknown>)=>Promise<any>;
 type Source=Origin|JobRef;
 const denied:Result={status:'denied',data:{}};
@@ -231,7 +231,8 @@ export class Bridge {
       try {
         let observation:unknown={};
         const watch=this.watch(criteria);
-        const current=async()=>!provider.signal?.aborted&&await this.call('pollCurrent',{source})===true&&!provider.signal?.aborted;
+        const live=()=>!provider.signal?.aborted&&(!provider.live||provider.live());
+        const current=async()=>live()&&await this.call('pollCurrent',{source})===true&&live();
         let research:PriceResearch|undefined,signal:AbortSignal|undefined;
         if(watch&&isDeepStrictEqual(watch.rule,rule)&&await current()){
           try {
@@ -249,9 +250,12 @@ export class Bridge {
           } catch { /* Missing evidence backs off without replacing a reliable quote. */ }
         }
         if(await current()){
-          if(signal?.aborted||research?.current?.()===false)observation={};
-          const outcome=await this.call('report',{source,observation});
-          if(outcome.data?.queued)await dispatch?.();
+          const valid=()=>live()&&!signal?.aborted&&research?.current?.()!==false;
+          if(!valid())observation={};
+          const report=await this.call('report',{source,observation});
+          if(!report.data?.comparable||!valid())continue;
+          const outcome=await this.call('acceptReport',{source,observation});
+          if(outcome.data?.queued&&valid())await dispatch?.();
         }
       } catch { /* An unresolved lease can expire independently of later polls. */ }
     }

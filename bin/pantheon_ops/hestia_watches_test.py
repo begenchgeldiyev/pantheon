@@ -209,6 +209,16 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(watches.polls(self.db,self.scope,3700),[])
         self.assertEqual(self.poll(7400)['revision'],2)
 
+    def test_edit_invalidates_already_batched_alert_before_submission(self):
+        ref=self.start()
+        watches.observe_watch(self.db,self.poll(100),self.obs,101)
+        ready,=jobs.due(self.db,self.scope,102)
+        change=dict(self.cmd,op='watch.change',args=dict(ref=ref['ref'],cadence=7200),revision=1,
+                    source=dict(self.src,actor='456',message='13'))
+        self.assertEqual(watches.manage(self.db,change,103)['status'],'ok')
+        self.assertIsNone(jobs.resolve(self.db,ready['source'],104))
+        self.assertEqual(jobs.due(self.db,self.scope,105),[])
+
     def test_initiative_at_night(self):
         now=18*3600  # 01:00 in Tomsk
         idea=dict(topic='34',subject='cinema',occasion='premiere',reason='release',text='Вышел фильм',expires=now+3600)

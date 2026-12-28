@@ -148,8 +148,8 @@ def manage(db,cmd,now,*,rule:dict|None=None):
                                    'WHERE '+KEY+' AND ref=? AND revision=? AND deadline>? AND (stopped=0 OR ?)',
                                    (stop,cadence,now+cadence,*key,ref,rev,now,stop))
                 if changed:
-                    if stop:
-                        state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND plan=?',(*key,'watch:'+ref))
+                    # A batch prepared under the old revision cannot be sent.
+                    state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND plan=?',(*key,'watch:'+ref))
                     outcome=dict(status='ok',data=dict(ref=ref,revision=rev+1))
                 else:
                     outcome=jobs.CONFLICT
@@ -191,7 +191,7 @@ def _alert(rule,observation):
     return f"{rule['subject']} — {detail} — {observation['url']}"
 
 
-def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
+def observe_watch(db, ref: dict, observation: dict, now: int, *, preview=False) -> dict:
     key=access._scope(ref['scope'])
     with state.write(db):
         _init(db)
@@ -209,6 +209,10 @@ def observe_watch(db, ref: dict, observation: dict, now: int) -> dict:
             delay=cadence*2**min(5,errors+1)
             state.change(db,'watches','UPDATE watches SET next_at=?,lease=NULL,failures=failures+1 WHERE '+where,(now+delay,*params))
             return dict(status='failed',data={})
+        # A concurrent reminder tick must not see a price until the native
+        # caller has revalidated the result. Keep the lease, not a queued job.
+        if preview:
+            return dict(status='ok',data=dict(comparable=True))
         value=observation['value']
         change=str(value) if threshold is None else 'threshold'
         significant=(last is not None and (value!=last or queued==change)) if threshold is None else value<=threshold

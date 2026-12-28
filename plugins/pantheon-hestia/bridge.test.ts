@@ -60,7 +60,8 @@ test('a short-lived alert is dispatched before waiting for subsequent observatio
   const b=new Bridge(async({action,source})=>{
     if(action==='polls')return [1,2,3].map(source=>({source,criteria,rule}));
     if(action==='pollCurrent')return true;
-    if(action==='report')return {data:{queued:source===1}};
+    if(action==='report')return {data:{comparable:true}};
+    if(action==='acceptReport')return {data:{queued:source===1}};
   });
   await b.setup({account:'test',forum:'-100111',bot:'33',pair:['11','22'],terms:{tomsk:'Томск'},topics:{general:'General'},watchRules:[{criteria,rule}]});
   await b.poll({observe:async()=>{order.push('poll');if(order.length>1)throw Error('timeout');return {rule};}},

@@ -192,8 +192,8 @@ def dispatch(db, scope, request):
                          (*key,src['job'],src['revision'],src['occurrence'],now)).fetchone()
         return bool(row and scope == src['scope'] and memory._active(db,key) and grant['epoch']==src['epoch'] and
                     0<=now-src['occurrence']<120 and jobs._open(db,key,row[0]))
-    if action == 'report' and request['source']['scope'] == scope:
-        return watches.observe_watch(db, request['source'], request['observation'], now)
+    if action in ('report','acceptReport') and request['source']['scope'] == scope:
+        return watches.observe_watch(db, request['source'], request['observation'], now, preview=action=='report')
     if action == 'suggest' and request['epoch'] == grant['epoch']:
         return watches.suggest(db, scope, request['idea'], now)
     if action == 'reconcile':

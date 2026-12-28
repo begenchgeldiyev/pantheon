@@ -1,5 +1,7 @@
 # Keep public retrieval separate from personal routing and private media
 
+[ADR 0016](0016-keyless-zeus-search.md) supersedes the first-release retrieval choice.
+
 For [isolated research](0013-hestia-public-research.md), opt into Groq at
 the gateway, independently of the owner's web-search configuration. One
 guarded request may perform multiple provider-side browser operations. Only

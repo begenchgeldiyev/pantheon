@@ -15,8 +15,9 @@ registerHooks({load(url,ctx,next){
   return {...out,source:String(out.source).replace('m=await researchTransport(i.href,j,',`
     if(i.pathname==='/v1/responses')await globalThis.lookupFixture?.beforeModel?.();
     m=await researchTransport(i.href,j,`).replace('const t=captureGuardedFetchRequestAuthority();',`
-    if(e.url.startsWith('https://ollama.com/api/')||e.url==='https://api.groq.com/openai/v1/responses'){
-      e.lookupFn=async()=>{globalThis.lookupFixture.beforeSend?.();return [{address:'8.8.8.8',family:4}]};
+    if(e.url.startsWith('https://ollama.com/api/')||e.url==='https://api.groq.com/openai/v1/responses'||
+        (globalThis.lookupFixture?.publicWeb&&e.url.startsWith('https://'))){
+      e.lookupFn=async()=>{globalThis.lookupFixture.beforeSend?.(e.url);return [{address:new URL(e.url).hostname==='private.example.org'?'127.0.0.1':'8.8.8.8',family:4}]};
       e.fetchImpl=globalThis.lookupFixture.fetch;
     }const t=captureGuardedFetchRequestAuthority();`)};
 }});

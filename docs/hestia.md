@@ -113,7 +113,15 @@ session, history, file access or direct delivery. Only Hestia cites the resultin
 HTTPS links in the originating topic. Verification failure while authorized:
 `Не удалось проверить информацию по источникам.` A revoked turn stays silent.
 
-Set `PANTHEON_RESEARCH_PROVIDER=groq` and a dedicated `PANTHEON_RESEARCH_KEY`
+For the first release set `PANTHEON_RESEARCH_PROVIDER=duckduckgo` and leave
+`PANTHEON_RESEARCH_KEY` unset. [DuckDuckGo Lite](adr/0016-keyless-zeus-search.md)
+receives one public query. Open at most three distinct public HTTPS result URLs
+using the pinned `web_fetch` transport and HTML extraction. Search result text
+is never evidence. Require opened pages and a tool-free answer from the pinned
+Zeus Responses proxy (`CLIPROXY_API_KEY`). Do not enable price rules with this
+selector. TVmaze series checks and voice providers are independent.
+
+The separate `groq` selector requires a dedicated `PANTHEON_RESEARCH_KEY`
 for [public retrieval](adr/0014-hestia-provider-boundary.md). One guarded
 POST to `https://api.groq.com/openai/v1/responses` uses `openai/gpt-oss-120b`
 with only `browser_search`. Require completed search and page opens. The

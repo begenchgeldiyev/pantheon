@@ -164,10 +164,16 @@ in the shared store, including its private capability, original participant,
 scope, epoch, item, arguments and revision. Never expose the capability, request
 envelope or executable as a model tool. A second call reconciles by readback.
 
-For a separately authorized deployment, the Hermes integration must supply the
-same Google calendar ID in `~/.config/pantheon/hermes-calendar.id` and rotate
-its Google OAuth access token in `~/.config/pantheon/hermes-calendar.token`
-(private files, mode 0600). The adapter uses the Google Calendar v3 events API
+For a separately authorized deployment, supply the explicit Google calendar ID
+in `~/.config/pantheon/hermes-calendar.id`. In `hermes-calendar.token` in the same
+directory use either a separately rotated access token or the literal selector
+`google-mcp:normal` (private files, mode 0600). The selector requires exactly
+one `normal` account in `~/.openclaw/credentials.google.token.json`. Hermes
+uses the saved bearer if valid for more than 90 seconds, otherwise exchanges
+the refresh token with Google using `~/.openclaw/credentials.google.json`.
+It keeps the result for this request only, never writes the MCP files and
+verifies primary calendar ownership before accessing events. Renewal failure
+never retries an event write. The adapter uses the Google Calendar v3 events API
 for private request markers and conditional updates. A generic MCP acceptance
 is insufficient. Verify the calendar identity, token renewal, paginated reads,
 conditional writes, cancellation tombstones and readback with an authorized

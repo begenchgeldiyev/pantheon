@@ -90,12 +90,14 @@ test('all operations wired: installed helper, authenticated turns, replay, scope
 function calendarFixture(home){
   // Keep the installed Hermes authority, mapping and conditional operations;
   // only the Google transport is replaced, in the disposable provider process.
+  writeFileSync(join(home,'.config/pantheon/hermes-calendar.token'),'fixture-only',{mode:0o600});
   writeFileSync(join(home,'hermes-calendar/pantheon-hermes-calendar'),`#!/usr/bin/python3
 import sys,json
 sys.dont_write_bytecode=True
 from pathlib import Path
 from pantheon_ops import hermes_calendar as adapter
-def fake(method,path,headers,data):
+def fake(token,method,path,headers,data):
+    assert token=='fixture-only'
     store=Path.home()/'events'
     if '?' in path: return {'items':[]}
     if method=='GET':return json.loads(store.read_text())

@@ -1,7 +1,10 @@
 from contextlib import closing
 from pathlib import Path
+import json
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs
 
 import hestia_access as access
 import hestia_memory as memory
@@ -36,6 +39,82 @@ class Provider:
         self.events[key] = dict(old,**fields,id=key,etag=str(len(self.writes)),marker=marker,cancelled=op=='cancel')
         if self.timeout:
             raise TimeoutError('PRIVATE')
+
+
+class HermesCredentialTest(unittest.TestCase):
+    def setUp(self):
+        self.home=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(Path,'home',return_value=self.home))
+        self.calls=[]
+        self.reply={}
+        test=self
+        class Connection:
+            def __init__(self,host,timeout): self.host=host
+            def request(self,method,path,body=None,headers=None):
+                test.calls.append((self.host,method,path,body,headers))
+                self.status,self.data=test.reply[self.host].pop(0)
+            def getresponse(self): return self
+            def read(self,n): return json.dumps(self.data).encode()[:n]
+            def close(self): pass
+        self.enterContext(patch.object(hermes_calendar,'HTTPSConnection',Connection))
+        self.mode=self.home/'.config/pantheon/hermes-calendar.token'
+        self.auth=self.home/'.openclaw/credentials.google.token.json'
+        self.client=self.home/'.openclaw/credentials.google.json'
+        self.expired=dict(expiry_date=1,token_type='Bearer',access_token='expired',refresh_token='refresh')
+        self.install(self.mode,'google-mcp:normal')
+        self.install(self.auth,{'normal':self.expired})
+        self.install(self.client,{'installed':dict(client_id='id',client_secret='private',token_uri='https://oauth2.googleapis.com/token')})
+        self.google='www.googleapis.com'
+        self.oauth='oauth2.googleapis.com'
+        self.meta={'primary':True,'accessRole':'owner','id':'owner@example.org'}
+        self.fresh={'access_token':'fresh','expires_in':3600,'token_type':'Bearer'}
+
+    def install(self,path,value):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(value if isinstance(value,str) else json.dumps(value))
+        path.chmod(0o600)
+
+    def test_expired_mcp_access_renews_once_before_reads_without_touching_mcp_files(self):
+        saved=self.auth.read_bytes()
+        self.reply={self.oauth:[(200,self.fresh)],self.google:[(200,self.meta),(200,{'items':[]}),(401,{}),(200,{})]}
+        provider=hermes_calendar.google_provider(self.meta['id'])
+        self.assertEqual(self.calls,[])
+        self.assertEqual(list(provider.occupied(300,400)),[])
+        with self.assertRaises(ValueError):provider.write('cancel','abcd','etag','marker',{})
+        self.assertEqual([c[:3] for c in self.calls[:2]],[(self.oauth,'POST','/token'),(self.google,'GET',
+            '/calendar/v3/users/me/calendarList/owner%40example.org?fields=id,primary,accessRole')])
+        self.assertEqual(parse_qs(self.calls[0][3].decode()),{'refresh_token':['refresh'],'client_id':['id'],
+            'client_secret':['private'],'grant_type':['refresh_token']})
+        self.assertEqual([c[1] for c in self.calls],['POST','GET','GET','DELETE'])
+        self.assertEqual(self.calls[-1][4]['If-Match'],'etag')
+        self.assertTrue(all(c[4]['Authorization']=='Bearer fresh' for c in self.calls[1:]))
+        self.assertEqual(self.auth.read_bytes(),saved)
+        self.assertEqual(self.mode.read_text(),'google-mcp:normal')
+
+    def test_account_replacement_or_refresh_failure_prevents_event_requests(self):
+        for meta in [dict(self.meta,id='other'),dict(self.meta,accessRole='reader'),dict(self.meta,primary=False)]:
+            self.calls.clear()
+            self.install(self.auth,{'normal':dict(self.expired,expiry_date=int(time.time()+600)*1000,access_token='valid')})
+            self.reply={self.google:[(200,meta)]}
+            with self.assertRaises(ValueError):hermes_calendar.google_provider(self.meta['id']).read('abcd')
+            self.assertEqual(len(self.calls),1)
+            self.assertEqual(self.calls[0][4]['Authorization'],'Bearer valid')
+        self.install(self.auth,{'normal':self.expired})
+        for response in [(302,self.fresh),(400,{}),(200,dict(self.fresh,expires_in=1)),(200,dict(self.fresh,token_type='other'))]:
+            self.calls.clear()
+            self.reply={self.oauth:[response]}
+            with self.assertRaises(ValueError):hermes_calendar.google_provider(self.meta['id']).read('abcd')
+            self.assertEqual([c[0] for c in self.calls],[self.oauth])
+        self.calls.clear()
+        self.client.chmod(0o644)
+        with self.assertRaises(ValueError):hermes_calendar.google_provider(self.meta['id']).read('abcd')
+        self.assertFalse(self.calls)
+
+    def test_external_bearer_is_still_supported(self):
+        self.install(self.mode,'standalone')
+        self.reply={self.google:[(200,{'items':[]})]}
+        self.assertEqual(list(hermes_calendar.google_provider('fixed').occupied(300,400)),[])
+        self.assertEqual(self.calls[0][4]['Authorization'],'Bearer standalone')
 
 
 class CalendarTest(unittest.TestCase):

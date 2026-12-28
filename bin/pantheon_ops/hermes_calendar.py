@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import sys
+import time
 from typing import Protocol
 from urllib.parse import quote, urlencode
 from uuid import uuid4
@@ -102,10 +103,40 @@ def _private(path):
         return value.decode().strip()
 
 
-def _google(method,path,headers,data):
-    token=_private(Path.home()/'.config/pantheon/hermes-calendar.token')
-    if not token or not token.isascii() or not token.isprintable():
+def _bearer(token):
+    if not isinstance(token,str) or not token or not token.isascii() or not token.isprintable() or ' ' in token:
         raise ValueError('invalid credential')
+    return token
+
+
+def _mcp_bearer():
+    root=Path.home()/'.openclaw'
+    accounts=json.loads(_private(root/'credentials.google.token.json'))
+    if set(accounts)!={'normal'} or accounts['normal'].get('token_type')!='Bearer':
+        raise ValueError('unexpected calendar account')
+    auth=accounts['normal']
+    if auth['expiry_date']>(time.time()+90)*1000:
+        return _bearer(auth['access_token'])
+    # MCP owns its credential files. Renew only for this short-lived Hermes
+    # process, without racing MCP's persisted updates or exposing a refresh key.
+    client=json.loads(_private(root/'credentials.google.json'))['installed']
+    if client.get('token_uri')!='https://oauth2.googleapis.com/token':
+        raise ValueError('unexpected calendar issuer')
+    form=urlencode(dict(client_id=_bearer(client['client_id']),client_secret=_bearer(client['client_secret']),
+                        grant_type='refresh_token',refresh_token=_bearer(auth['refresh_token']))).encode()
+    with closing(HTTPSConnection('oauth2.googleapis.com',timeout=8)) as conn:
+        conn.request('POST','/token',body=form,headers={'Content-Type':'application/x-www-form-urlencoded'})
+        response=conn.getresponse()
+        raw=response.read(16385)
+        if response.status!=200 or len(raw)>16384:
+            raise ValueError('calendar renewal failed')
+        fresh=json.loads(raw)
+        if fresh.get('token_type')!='Bearer' or type(fresh.get('expires_in')) is not int or fresh['expires_in']<=90:
+            raise ValueError('invalid calendar renewal')
+        return _bearer(fresh.get('access_token'))
+
+
+def _google(token,method,path,headers,data):
     with closing(HTTPSConnection('www.googleapis.com',timeout=10)) as conn:
         conn.request(method,path,body=json.dumps(data).encode() if data is not None else None,
                      headers={**headers,'Content-Type':'application/json','Authorization':'Bearer '+token})
@@ -114,6 +145,25 @@ def _google(method,path,headers,data):
         if response.status not in (200,201,204) or len(raw)>2**20:
             raise ValueError('calendar unavailable')
         return json.loads(raw) if raw else {}
+
+
+def google_provider(calendar):
+    # Resolve lazily: setup, denied requests and receipt replay are local.
+    verified=None
+    def transport(method,path,headers,data):
+        nonlocal verified
+        mode=_private(Path.home()/'.config/pantheon/hermes-calendar.token')
+        if mode=='google-mcp:normal':
+            if verified is None:
+                token=_mcp_bearer()
+                endpoint='/calendar/v3/users/me/calendarList/'+quote(calendar,safe='')+'?fields=id,primary,accessRole'
+                entry=_google(token,'GET',endpoint,{},None)
+                if entry.get('id')!=calendar or entry.get('primary') is not True or entry.get('accessRole')!='owner':
+                    raise ValueError('calendar identity mismatch')
+                verified=token
+            return _google(verified,method,path,headers,data)
+        return _google(_bearer(mode),method,path,headers,data)
+    return GoogleCalendar(calendar,transport)
 
 
 def _authorized(db, request):
@@ -269,7 +319,7 @@ def main():
         request=json.loads(raw)
         home=Path.home()
         root=home/'.local/state/pantheon'
-        provider=GoogleCalendar(_private(home/'.config/pantheon/hermes-calendar.id'),_google)
+        provider=google_provider(_private(home/'.config/pantheon/hermes-calendar.id'))
         if request=={'action':'prepare'}:
             with closing(state.open_store(root/'hermes-calendar')) as db:
                 prepare(db,provider)

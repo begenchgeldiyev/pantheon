@@ -67,7 +67,7 @@ inputs, prompts, logs and recovery manifests. Under `$HOME/.config/pantheon`:
 | `hestia.json` | `account`, `forum`, `pair` (owner first), `bot`, `topics` (General keyed `general`, numeric strings otherwise), `terms` (vetted public search key → phrase, no personal data), `watchRules` (below). |
 | `hestia.providers` | `telegram` (same bot token), `service` (fixed HTTPS origin), `token` (service bearer), `voice` (verified distinct female voice ID). |
 | `hestia.key` | Independent, randomly generated 32-byte helper key encoded as 64 lowercase hex characters. |
-| `hermes-calendar.id`, `hermes-calendar.token` | Fixed explicit Google Calendar ID, not `primary`, and current bearer for the Hermes endpoint. Arrange private renewal and test rotation before activation. Only Hermes makes provider calls. |
+| `hermes-calendar.id`, `hermes-calendar.token` | Fixed explicit Google Calendar ID, not `primary`, and `google-mcp:normal` for [Hermes-only renewal](dialogue.md#shared-calendar-endpoint-passive) or an externally rotated bearer. Test rotation before activation. |
 | Profile file and sibling `connections.json` | Explicit absolute `PANTHEON_PROFILE_FILE`. Preserve personal profiles. Set `shared` with `mode: individual`, validated `primary`, ordered `reserves`, `paused` and `calendarEnabled`. Match store controls. Check every route's generation, tools, images, reasoning and Responses support. |
 
 Provide Python 3.12 with Pillow and IANA tzdata, working nested offline `bwrap`,

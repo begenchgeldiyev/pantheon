@@ -153,7 +153,10 @@ wrapped lines with one space, never across empty lines. Verify the currency,
 all-in party total, stock in people and UTC seller update time (`YYYY-MM-DDTHH:mm:ssZ`);
 never substitute retrieval time. Units expand to `за перелёт`, `за билеты`,
 `за ночь` or `за всё проживание`. No snippets, ranges, per-person rates, zero
-placeholders or dynamic pages without proof. A change to the URL, layout or
+placeholders or dynamic pages without proof. Only for concert tickets, a
+`{price} ₽` field can also match `0 ₽ (вход бесплатный)` in the same paragraph
+(likewise for `руб.` and `RUB` in the reviewed layout). A bare zero, a separate
+note or a conditional discount cannot establish free entry. A change to the URL, layout or
 query requires a new watch. At startup, compare each active price watch with
 the unique current catalogue rule, including the seller digest. Retire changed
 or removed watches and their pending alerts before starting the scheduler.

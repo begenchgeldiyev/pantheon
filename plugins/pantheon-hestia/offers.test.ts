@@ -47,6 +47,22 @@ test('reject other sellers, mixed offers, cached pages, invalid dates and missin
   expect(offers.priceOffer({...row,offer:{...row.offer,url:'https://example.org/?next=x'}},terms)).toBeNull();
 });
 
+test('only an explicitly free concert can have a zero party total',()=>{
+  const concert={...row,criteria:{kind:'concert' as const,subjects:['sample']},rule:{...row.rule,unit:'ticket' as const}};
+  const offer=offers.priceOffer(concert,{sample:'Концерт в Томске',standard:'Партер'})!;
+  const free='Концерт в Томске | Партер | 2 чел. | за билеты | Итого 0 ₽ (вход бесплатный) | Доступно мест: 2 | Обновлено 2026-12-28T07:15:00Z';
+  const read=(snippet:string)=>offer.sourcesFor([{...page,snippet}]);
+  const sources=read(free);
+  expect(offer.observation({value:0,citation:0},sources,at+1)).toEqual({rule:offer.rule,asOf:at,url,available:true,value:0,proof:'free'});
+  expect(offer.observation({value:0,citation:0},sources,at+300)).toBeNull();
+  expect(offer.observation({value:1,citation:0},sources,at+1)).toBeNull();
+  const paid=free.replace('0 ₽ (вход бесплатный)','500 ₽');
+  expect(offer.observation({value:500,citation:0},read(paid),at+1)?.proof).toBe('price');
+  for(const s of [free.replace(' (вход бесплатный)',''),free.replace('0 ₽','100 ₽'),free.replace('мест: 2','мест: 1'),
+    free.replace('бесплатный','бесплатный для детей'),free+'\n\n'+paid])expect(read(s)).toEqual([]);
+  expect(offers.priceOffer(row,terms)!.sourcesFor([{...page,snippet:block.replace('12 300 ₽','0 ₽ (вход бесплатный)')}])).toEqual([]);
+});
+
 test('a different month or missing destination cannot qualify for a watch',()=>{
   const dated={...row,criteria:{...row.criteria,month:'2027-01',subjects:['sample','moscow']}};
   const termsWithDestination={...terms,moscow:'Москва'};

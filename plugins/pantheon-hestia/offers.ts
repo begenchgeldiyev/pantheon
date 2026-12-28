@@ -38,13 +38,20 @@ export function priceOffer({criteria,rule,offer}:WatchRow,terms:Record<string,st
   const parts:Record<string,string>={subject:escape(terms[subject]),terms:escape(terms[rule.terms]),unit:units[unit],party:String(party),
     price:'(?<price>[1-9]\\d{0,11}|[1-9]\\d{0,2}(?:[ \\u00a0\\u202f]\\d{3}){1,3})',stock:'(?<stock>[1-9]\\d{0,7})',
     updated:'(?<updated>20\\d\\d-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ)'};
-  const pattern=new RegExp('^'+layout.split(/\{(\w+)\}/).map((text,i)=>i%2?parts[text]:escape(text)).join('')+'$');
+  // Only an explicit admission statement next to the zero total is proof.
+  const total=unit==='ticket'?/\{price\} (₽|руб\.|RUB)/u.exec(layout):null;
+  const template=total?layout.replace(total[0],'{ticketTotal}'):layout;
+  if(total){
+    const currency=escape(total[1]);
+    parts.ticketTotal=`(?:${parts.price} ${currency}|(?<free>0 ${currency} \\(вход бесплатный\\)))`;
+  }
+  const pattern=new RegExp('^'+template.split(/\{(\w+)\}/).map((text,i)=>i%2?parts[text]:escape(text)).join('')+'$');
   function parse(line:string){
     const match=pattern.exec(line)?.groups;
     if(!match||Number(match.stock)<party)return null;
     const stamp=Date.parse(match.updated);
     if(!Number.isFinite(stamp)||new Date(stamp).toISOString()!==match.updated.replace('Z','.000Z'))return null;
-    return {asOf:stamp/1000,value:Number(match.price.replace(/\s/g,''))};
+    return {asOf:stamp/1000,value:match.free?0:Number(match.price.replace(/\s/g,''))};
   }
   function opened(rows:unknown):Source[]{
     if(!Array.isArray(rows))return [];
@@ -62,7 +69,7 @@ export function priceOffer({criteria,rule,offer}:WatchRow,terms:Record<string,st
         !('value' in raw)||sources.length!==1||sources[0].url!==url)return null;
     const quote=parse(sources[0].snippet);
     if(!quote||raw.value!==quote.value||quote.asOf>now||now-quote.asOf>=rule.maxAge)return null;
-    return {...quote,url,rule:saved,available:true,proof:'price'};
+    return {...quote,url,rule:saved,available:true,proof:quote.value===0?'free':'price'};
   }
   return {query,rule:saved,sourcesFor:opened,observation};
 }

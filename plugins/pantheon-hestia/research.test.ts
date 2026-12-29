@@ -2,6 +2,13 @@ import {test,expect} from 'bun:test';
 import type {PublicCriteria} from './research';
 import * as research from './research';
 
+test('a trailing colon separates a destination from a question; URLs and handles do not supply one',()=>{
+  const names={'шри ланка':['country_lk','Шри-Ланка'],'ланка':['city_test','Ланка']} as const;
+  expect(research.questionTerms({},names,'Шри-Ланка: как добраться?')).toEqual({country_lk:'Шри-Ланка'});
+  for(const text of ['https://example.org/Шри-Ланка','@Шри-Ланка','Шри-Ланка.example','ref_Шри-Ланка'])
+    expect(research.questionTerms({},names,text)).toEqual({});
+});
+
 test('only catalogue phrases cross',()=>{
   const c:PublicCriteria={kind:'flights',subjects:['tomsk','colombo'],month:'2027-01'};
   const terms=new Map([['tomsk','Томск'],['colombo','Коломбо'],['alias','томск'],['bad','https://private.local']]);

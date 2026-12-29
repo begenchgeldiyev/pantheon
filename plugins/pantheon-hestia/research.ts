@@ -1,3 +1,6 @@
+import {createHash} from 'node:crypto';
+import {lstatSync,readFileSync} from 'node:fs';
+
 const kinds={flights:'авиабилеты',concert:'билеты на концерт',hotel:'отели',series:'выход серий',
   film:'кино',food:'рестораны',travel:'путешествия',general:'информация'};
 export type PublicCriteria={kind:keyof typeof kinds;subjects:string[];month?:string};
@@ -26,6 +29,46 @@ function cited(row:unknown):Source|null {
         /\/\/|[\\\x00-\x1f]|%(?:25|2f|5c)|[?&](?:url|next|redirect\w*|target|dest)=/i.test(decodeURIComponent(url.slice(8)))) return null;
     return {title:title.slice(0,200),url:u.href,snippet:snippet.slice(0,800),untrusted:true};
   } catch {return null;}
+}
+
+export type PublicNames=Readonly<Record<string,readonly [string,string]>>;
+
+export function loadPublicNames():PublicNames {
+  const file=new URL('./public-names.json',import.meta.url);
+  const stat=lstatSync(file,{throwIfNoEntry:false});
+  if(!stat)return {};
+  if(!stat.isFile()||stat.size>4000000)throw Error('Unverified public names');
+  const data=readFileSync(file);
+  if(createHash('sha256').update(data).digest('hex')!=='1a32afac1e529a6afc0e058595f290f0566d5888fc796b88a9e6eb441328e492')
+    throw Error('Unverified public names');
+  return JSON.parse(data.toString('utf8'));
+}
+
+// Match the longest complete spelling. Punctuation breaks phrases, and URL,
+// handle and identifier components cannot become terms on their own.
+export function questionTerms(base:Record<string,string>,names:PublicNames,text:string){
+  const terms={...base};
+  const seen=new Set(Object.values(terms).map(v=>v.toLowerCase()));
+  const words=text.normalize('NFC').toLowerCase().replaceAll('ё','е')
+    .replace(/\S+/gu,token=>/[@_/\\]|:\S|\.[\p{L}\d]/u.test(token)?',':token)
+    .replace(/[\p{Pd}'’]+/gu,' ').split(/[^\p{L}\p{M}\p{N} \t]+/u);
+  let count=0;
+  for(const segment of words){
+    const parts=segment.trim().split(/\s+/);
+    for(let i=0;i<parts.length;i++){
+      for(let end=Math.min(i+8,parts.length);end>i;end--){
+        const alias=parts.slice(i,end).join(' ');
+        if(!Object.hasOwn(names,alias))continue;
+        const [key,term]=names[alias];
+        if(!Object.hasOwn(terms,key)&&!seen.has(term.toLowerCase())){
+          terms[key]=term;seen.add(term.toLowerCase());
+          if(++count===16)return terms;
+        }
+        i=end-1;break;
+      }
+    }
+  }
+  return terms;
 }
 
 // Only the vetted public catalog supplies text. Neither model input nor a

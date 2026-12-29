@@ -20,7 +20,7 @@ function update(id,text,actor=11,topic=34) {
   return {update_id:id+40,message:{message_id:id,date:now(),from:{id:actor,is_bot:false},text,
     chat:{id:-100111,type:'supergroup',is_forum:true},...(topic===1?{}:{message_thread_id:topic,is_topic_message:true})}};
 }
-async function fixture(t) {
+async function fixture(t,names) {
   const home=mkdtempSync(join(tmpdir(),'hestia-flow-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   for(const path of ['.config/pantheon','.local/state/pantheon/hestia','.local/state/pantheon/hermes-calendar'])
@@ -34,7 +34,7 @@ async function fixture(t) {
   const load=name=>import(pathToFileURL(join(home,'hestia-plugin',name+'.ts')));
   const {Bridge,helper}=await load('bridge');
   const rpc=helper(home,key,process.env.PATH);
-  const bridge=new Bridge(rpc);
+  const bridge=new Bridge(rpc,undefined,names);
   await bridge.setup(settings);
   const observe=()=>bridge.check(async()=>({count:3,members:['11','22','33']}));
   await observe();
@@ -347,6 +347,20 @@ test('only Hestia cites actual evidence',async t=>{
   assert.equal((await search(turn,museum,AbortSignal.abort())).status,'failed');
 });
 
+test('failed flight search offers alternatives once without claiming fares or retrying',async t=>{
+  const {begin,sent}=await questions(t);
+  const queries=[];
+  const turn=await begin(update(724,'Найди авиабилеты'),async q=>{queries.push(q);return null});
+  assert.equal((await turn.call('search',flight)).status,'failed');
+  assert.equal((await turn.call('search',flight)).status,'denied');
+  await turn.end('Есть за 5000 рублей!');
+  assert.deepEqual(queries,['авиабилеты Томск']);
+  assert.equal(sent.length,1);
+  assert.match(sent[0].part.text,/не удалось проверить/iu);
+  assert.match(sent[0].part.text,/авиакомпани/iu);
+  assert.doesNotMatch(sent[0].part.text,/5000|https:/);
+});
+
 test('proactive research respects both silence tokens',async t=>{
   const {begin,sent}=await questions(t);
   let id=730;
@@ -518,8 +532,8 @@ test('observation failures, legacy numbers and replaced rules never produce aler
   await b.poll(provider);assert.equal(count,3);
 });
 
-async function stagedGateway(t,research=false,status){
-  const {bridge,load,home}=await fixture(t);
+async function stagedGateway(t,research=false,status,names){
+  const {bridge,load,home}=await fixture(t,names);
   let start;
   const sent=[],requests=[];
   let gateway;
@@ -626,6 +640,60 @@ test('scheduled transport checks live binding and admission after the final pers
     assert.deepEqual(sent,[]);
     assert.deepEqual(await bridge.due(),[]);
   }
+});
+
+const publicNames={'шри ланку':['country_lk','Шри-Ланка'],'альфа тревел':['alfa_travel','Альфа-Тревел'],
+  'коломбо':['city_cmb','Коломбо'],'париже':['city_par','Париж'],'томска':['city_tof','Томск']};
+
+test('public names cannot be added by replacing the optional plugin dictionary',async t=>{
+  const {home,load}=await fixture(t);
+  writeFileSync(join(home,'hestia-plugin/public-names.json'),JSON.stringify({'подмена':['city_cmb','Подмена']}));
+  const {Bridge}=await load('bridge');
+  assert.throws(()=>new Bridge(async()=>{}),/Unverified public names/);
+});
+
+test('public names are local to the current question and only canonical phrases reach research',async t=>{
+  const {gateway,requests,search,incoming,toolFor,sent}=await stagedGateway(t,true,undefined,publicNames);
+  async function ask(input){
+    await incoming('test',input);await gateway.idle();
+    const {sessionKey,idempotencyKey:runId,extraSystemPrompt}=requests.at(-1);
+    const ctx={sessionKey,runId,agentId:'hestia'};
+    assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:'x'}]}));
+    const tool=await toolFor(ctx);
+    return {extraSystemPrompt,lookup:async subjects=>(await tool.execute('x',{op:'search',args:{kind:'flights',subjects}})).details.status,
+      end:()=>gateway.end({success:true,runId,messages:[{role:'assistant',content:'В 10'}]},ctx)};
+  }
+  const first=await ask(update(830,'Из Томска на Шри‑Ланку через Альфа-Тревел. Код ABC123, 14 января, private-canary',22));
+  const second=await ask(update(831,'Проверь рейсы в Коломбо',11,1));
+  assert.match(first.extraSystemPrompt,/"country_lk":"Шри-Ланка"/);
+  assert.match(first.extraSystemPrompt,/"alfa_travel":"Альфа-Тревел"/);
+  assert.doesNotMatch(first.extraSystemPrompt,/city_cmb|city_par|city_tof|ABC123|private-canary/);
+  assert.match(second.extraSystemPrompt,/"city_cmb":"Коломбо"/);
+  assert.doesNotMatch(second.extraSystemPrompt,/country_lk|alfa_travel/);
+  for(const key of ['country_lk','alfa_travel','Шри-Ланка','ABC123','city_par','constructor'])
+    assert.equal(await second.lookup([key]),'clarify');
+  assert.equal(await first.lookup(['tomsk','country_lk','alfa_travel']),'ok');await first.end();
+  assert.equal(await second.lookup(['city_cmb']),'ok');await second.end();
+  assert.deepEqual(search.queries,['авиабилеты Томск Шри-Ланка Альфа-Тревел','авиабилеты Коломбо']);
+  assert.doesNotMatch(JSON.stringify(search.bodies),/ABC123|private-canary|14 января|country_lk|city_cmb|sessionKey/);
+  assert.deepEqual(sent.map(s=>s.target.topic),['34','general']);
+});
+
+test('public names exclude quotes, URLs, substrings and watches, but include verified voice',async t=>{
+  const {bridge:b}=await fixture(t,publicNames);
+  const queries=[];
+  const lookup=turn=>b.search(turn,{kind:'hotel',subjects:['city_par']},async(q,g)=>{queries.push(q);return evidence(g)},new AbortController().signal);
+  const msg=update(840,'Найди https://example.org/париже и непариже, ref_париже, париже@example.org');
+  msg.message.quote={text:'в Париже'};msg.message.reply_to_message={text:'в Париже'};
+  assert.equal((await lookup(await b.admit('test',msg))).status,'clarify');
+  const watch=await b.admit('test',update(841,'Следи за ценой на отели в Париже'));
+  assert.equal((await b.invoke(watch,'watch.start',{criteria:{kind:'hotel',subjects:['city_par']},threshold:300,once:true,deadline:now()+1200})).status,'clarify');
+  const voice=update(842,undefined);voice.message.voice={file_id:'fixture'};
+  const turn=await b.admit('test',voice);
+  assert.equal((await lookup(turn)).status,'clarify');
+  assert.ok(b.bindVoice(turn,{items:[{origin:turn.origin,expires:now()+60,transcript:'Проверь отели в Париже'}]}));
+  assert.equal((await lookup(turn)).status,'ok');
+  assert.deepEqual(queries,['отели Париж']);
 });
 
 test('staged research and watch isolation',async t=>{

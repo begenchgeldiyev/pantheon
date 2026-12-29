@@ -9,7 +9,7 @@ import {Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
-import {publicQuery,citedAnswer,sourcesFor,type PublicCriteria,type Research} from './research.ts';
+import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
 import type {Providers,Rule} from './providers.ts';
 
@@ -108,7 +108,9 @@ export class Bridge {
   private plans=new Plans();
   private rate:ReturnType<typeof historicalRate>;
   scope!:Scope;
-  constructor(rpc:RPC,rate:Parameters<typeof historicalRate>[0]=async()=>null){
+  private readonly names:ReturnType<typeof loadPublicNames>;
+  constructor(rpc:RPC,rate:Parameters<typeof historicalRate>[0]=async()=>null,names=loadPublicNames()){
+    this.names=names;
     this.rpc=rpc;this.rate=historicalRate(rate);
   }
   private call(action:string,params:object={}) {return this.rpc({...params,action,scope:this.scope})}
@@ -228,9 +230,13 @@ export class Bridge {
     if(decision!=='allow')return {status:decision,data:{}};
     return this.execute(turn,op,args);
   }
+  searchTerms(turn:TrustedTurn){
+    const msg=this.turns.get(turn);
+    return questionTerms(this.settings.terms,this.names,msg?.text??'');
+  }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
-    const query=publicQuery(criteria,new Map(Object.entries(this.settings.terms)));
+    const query=publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
     if(!query)return {status:'clarify',data:{}};
     const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted;
     let evidence=null;

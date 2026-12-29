@@ -546,7 +546,7 @@ async function stagedGateway(t,research=false,status,names){
   let bound=true,tracking;
   const root=process.env.PANTHEON_FIXTURE_PACKAGE;
   const native=name=>import(join(root,'dist',name+'.mjs'));
-  let config={agents:{entries:{main:{default:true},zeus:{},hestia:{workspace:join(tmpdir(),'hestia'),tools:{allow:['hestia']}}}},
+  let config={tools:{profile:'full'},agents:{entries:{main:{default:true},zeus:{},hestia:{workspace:join(tmpdir(),'hestia'),tools:{allow:['hestia']}}}},
     bindings:[{agentId:'hestia',match:{channel:'telegram',accountId:'test',peer:{kind:'group',id:scope.forum}}}],
     plugins:{allow:['pantheon-hestia'],load:{paths:[join(home,'hestia-plugin')]},
       entries:{'pantheon-hestia':{enabled:true,hooks:{allowConversationAccess:true}}}}};
@@ -598,12 +598,47 @@ async function stagedGateway(t,research=false,status,names){
     assert.equal(tracking,'plugin_subagent');
     const {n:resolveTools}=await native('openclaw-plugin-tools-Bn4p-oTI');
     const tools=await resolveTools({options:{config,runId:ctx.runId,agentSessionKey:ctx.sessionKey,pluginToolAllowlist:['hestia']},resolvedConfig:config});
-    const real=tools.find(t=>t.name==='hestia');
-    assert.ok(real,JSON.stringify(tools.map(t=>t.name)));
-    return (await native('agent-tools.before-tool-call.wrapper-DYnQlrMz')).s(real,{...ctx,config});
+    // Resolving a plugin does not imply the model can call it. Use the same
+    // catalog projection as an embedded attempt, including the native guard.
+    const {s:wrap}=await native('agent-tools.before-tool-call.wrapper-DYnQlrMz');
+    const {t:surface}=await native('tool-surface-bridge-DsNytzQ2');
+    const hookContext={...ctx,config};
+    const runtime=surface({...hookContext,modelToolsEnabled:true,modelProvider:'cliproxy-gpt',
+      modelId:'pantheon-team-astra',model:{id:'pantheon-team-astra',api:'openai-responses'}});
+    t.after(()=>runtime.cleanup());
+    const visible=runtime.compactTools(tools.map(tool=>wrap(tool,hookContext)),
+      {hookContext,prepared:{preserveToolNames:config.agents.entries.hestia.tools.allow}}).tools;
+    assert.deepEqual(visible.map(tool=>tool.name),['hestia']);
+    return visible[0];
   }
-  return {gateway,bridge,search,requests,provider,sent,load,native,root,incoming,toolFor,scheduled,unbind:()=>{bound=false;}};
+  return {gateway,bridge,home,search,requests,provider,sent,load,native,root,incoming,toolFor,scheduled,unbind:()=>{bound=false;}};
 }
+
+test('model-visible forum tool resolves Tomsk time and schedules one reminder for a shared screening',async t=>{
+  const {gateway,home,requests,incoming,toolFor,sent}=await stagedGateway(t);
+  calendarFixture(home);
+  const day=new Date(Date.now()+2*86400000).toISOString().slice(0,10);
+  const text=`Добавь кино ${day} с 19:00 до 21:00 по Томску и напомни за час`;
+  await incoming('test',update(240,text,22));await gateway.idle();
+  const [{sessionKey,idempotencyKey:runId}]=requests;
+  const ctx={sessionKey,runId,agentId:'hestia'};
+  const tool=await toolFor(ctx);
+  assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:text}]}));
+  async function call(op,args={}){
+    const result=JSON.parse((await tool.execute(crypto.randomUUID(),{op,args})).content[0].text);
+    assert.equal(result.status,'ok',op);
+    return result.data;
+  }
+  const zone='Asia/Tomsk';
+  const {instant:start}=await call('clock',{local:day+'T19:00:00',zone});
+  assert.equal(start,Date.parse(day+'T12:00:00Z')/1000);
+  const plan={title:'Кино',kind:'cinema',start,end:start+7200,zone};
+  await call('calendar.busy',{start,end:plan.end});
+  const saved=await call('calendar.create',plan);
+  assert.deepEqual((await call('calendar.list')).items.map(item=>item.ref),[saved.ref]);
+  assert.deepEqual((await call('reminder.list')).items.map(item=>item.at),[Date.parse(day+'T11:00:00Z')/1000]);
+  assert.deepEqual(sent,[]);
+});
 
 test('scheduled transport checks live binding and admission after the final persisted grant',async t=>{
   const {bridge,scheduled,gateway,sent,native,search}=await stagedGateway(t,true);

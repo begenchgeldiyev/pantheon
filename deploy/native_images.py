@@ -59,6 +59,17 @@ PATCHES = {
     ),
     'tool-metadata-CJE5oUB-.mjs': ('6951b831f4c020def014a21998728f361841e94e94e493f9910b3abaadd4c145',),
     'internal-hooks-CiEqVvOa.mjs': ('08ad50dbd2b9ab13c5ab0a9a97cf54d0c531f9c4baaaa1a9316a6d486e16e15c',),
+    'tool-surface-bridge-DsNytzQ2.mjs': (
+        'd909511ea108fd663cccdf4918142774675aa2e018076874aa67e71aeca51a6c',
+        # The shared boundary permits only the plugin itself. Use the native
+        # direct surface (also a distinct session prompt key) rather than
+        # hiding it behind a dispatcher the shared agent cannot call.
+        _before('const n=e.presentation&&prepareAgentHarnessToolSurface(e,e.presentation);', '''
+          if(e.agentId==='hestia') e={...e,disableToolSearch:true,codeModeOverride:false,
+            ...e.presentation && {presentation:{...e.presentation,
+              toolSearch:{...e.presentation.toolSearch,enabled:false},
+              codeMode:{...e.presentation.codeMode,enabled:false}}}};'''),
+    ),
     'session-visibility-internal-DBJbqVoc.mjs': (
         '97c308f63bc4672bb50809fc99dc11f37b6809d930c875b4eb921f188ec6fc81',
         _before('function createRowCheck(e){', 'import {crossesSharedSession} from "./pantheon-hestia-runtime.mjs";'),

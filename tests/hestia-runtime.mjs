@@ -156,6 +156,31 @@ test('no household crossover even with broad session visibility and explicit cre
   }
 });
 
+test('existing topic drops the unusable dispatcher pin while private agents keep tool discovery',async t=>{
+  const {t:surface}=await load('tool-surface-bridge-DsNytzQ2');
+  const {n:route,h:prepare,v:pinned}=await load('session-prompt-state-DUFowIzU');
+  const model={id:'pantheon-team-astra',api:'openai-responses'};
+  const config={...shared,tools:{profile:'full'}};
+  const options={model,config,modelProvider:'cliproxy-gpt',modelId:model.id,modelToolsEnabled:true};
+  const create=(agentId,key)=>{
+    const runtime=surface({...options,agentId,sessionKey:key});
+    t.after(()=>runtime.cleanup());
+    return runtime;
+  };
+  const routeKey=mode=>route({provider:options.modelProvider,model:model.id,api:model.api,surface:mode});
+  const oldNames=['dispatch_action','tool_describe','tool_search'];
+  const entries=[{type:'custom',customType:'openclaw.system-prompt',data:{historyId:null,toolPolicy:'fixture',
+    routeKey:routeKey('tools'),tools:oldNames.map(name=>({name,mcpIdentity:null,parameters:{type:'object'}}))}}];
+  const session={state:{},entries,toolPolicy:'fixture'};
+  assert.deepEqual(pinned({...session,routeKey:routeKey('tools')}).map(tool=>tool.name),oldNames);
+  const current=create('hestia',sessionKey);
+  const mode=current.codeModeControlsEnabled?'code-mode':current.toolSearchControlsEnabled?current.plan.toolSearchConfig.mode:'direct';
+  const tool={name:'hestia',description:'Shared operations',parameters:{type:'object'},execute:assert.fail};
+  const visible=prepare({...session,routeKey:routeKey(mode),tools:[tool]});
+  assert.deepEqual(visible.map(item=>item.name),['hestia']);
+  for(const id of ['zeus','main','seneca'])assert.ok(create(id,`agent:${id}:main`).toolSearchControlsEnabled);
+});
+
 test('no household crossover through wrapped, deferred or indirect tools', async t=>{
   const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz');
   const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');

@@ -219,7 +219,8 @@ PATCHES = {
          'shouldDeliverMissingReplyNotice({...t.queued.run,replyOperation:t.operation,'),
         _before('const fe=Q.outcome===`silent`;if(W)W.replyCompletion=Q;', '''
           const owner=!t.isHeartbeat && isPrivateTurn(s,o);
-          if(W && I.meta?.modelFallbackStopReason==='agent_run_terminal_timeout')W.pantheonUnconfirmed=true;
+          if(W && (I.meta?.pantheonMissingOutput || I.meta?.modelFallbackStopReason==='agent_run_terminal_timeout'))
+            W.pantheonUnconfirmed=true;
           if(owner && z && W) W.suppressTerminalFailureFallback=true;
           if(Q.outcome==='missing' && owner && (z || s.strandedReplyRetry) ||
              ['missing','silent'].includes(Q.outcome) && !z && I.meta?.pantheonIntentionalSilence)
@@ -294,6 +295,8 @@ PATCHES = {
          'const c=t[allowMissingOwnerReply]&&e.attemptAssistant?.stopReason===`stop`&&!e.readTerminalToolPresentation()?'
          '`optional`:resolveReplyExpectation(t);const l=`runId=${t.runId}'),
         _before('terminalReply:j,terminalReplyExpectation:resolveReplyExpectation(e.runParams),', '''
+          ...C && !i && !e.prepared.terminalToolFailure && !e.prepared.failureSignal && !e.terminalToolPresentation
+            ?{pantheonMissingOutput:true}:{},
           ...e.emptyAssistantReplyIsSilent && intentionalSilence(e.attempt)
             ?{terminalReplyKind:'silent-empty',pantheonIntentionalSilence:true}:{},'''),
         ('terminalReply:j,terminalReplyExpectation:resolveReplyExpectation(e.runParams),',

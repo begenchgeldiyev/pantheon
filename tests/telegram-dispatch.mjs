@@ -145,9 +145,16 @@ test('embedded unfinished-tool timeout and incomplete-turn copy stay internal',a
     resolveReplayInvalid:()=>true,setTerminalLifecycleMeta(){},startedAtMs:Date.now()});
   assert.equal(timeout.meta.timeoutPhase,'tool_execution');
   assert.equal(timeout.meta.modelFallbackStopReason,'agent_run_terminal_timeout');
-  const complete=async terminalToolPresentation=>(await completeEmbeddedRun({incompleteTurnText:'Unconfirmed write',terminalToolPresentation,
+  const complete=async (terminalToolPresentation,incompleteTurnText='Unconfirmed write')=>(await completeEmbeddedRun({incompleteTurnText,terminalToolPresentation,
     replayState:{hadPotentialSideEffects:true},attempt:{...noDelivery,replayMetadata:{hadPotentialSideEffects:true},terminal:{kind:'ok'},sourceReplyDeliveryState:'missing',assistantTexts:[]},terminalState:{outcome:{status:'ok'}},
     runParams:{},activeErrorContext:{},prepared:{replyDeliveryState:'missing',preparedTerminalReply:{}},resolveReplayInvalid:()=>true,setTerminalLifecycleMeta(){},startedAtMs:Date.now()})).result;
+  if(december){
+    const empty=await complete(undefined,'No answer was returned. Ask again if you still need one.');
+    const state={};
+    assert.equal(empty.meta.error.kind,'incomplete_turn');
+    await repliesFor(empty,terminalFailure,{state});
+    assert.equal(state.pantheonUnconfirmed,true);
+  }
   for(const [kind,result] of [['unfinished tool timeout',timeout],['incomplete turn',await complete()]]) {
     assert.equal(result.meta.error.kind,'incomplete_turn');
     const owner=await repliesFor(result,terminalFailure);

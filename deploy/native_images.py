@@ -11,6 +11,7 @@ HELPERS = {
     'pantheon-agent-profiles.mjs': 'agent-profiles.mjs',
     'pantheon-photo-context.mjs': 'photo-context.mjs',
     'pantheon-telegram-boundary.mjs': 'telegram-boundary.mjs',
+    'pantheon-telegram-reactions.mjs': 'telegram-reactions.mjs',
     'pantheon-hestia-runtime.mjs': 'hestia-runtime.mjs',
     'pantheon-zeus-research.mjs': 'zeus-research.mjs',
     'pantheon-image-reply.mjs': 'image-reply.mjs',
@@ -64,6 +65,14 @@ PATCHES = {
         _before('const i=n.key;const a=resolveIncognitoSessionAccessDecision(i);', '''
           if(crossesSharedSession(e,t,n))return denied('invocation_agent_scope_restricted',
             ['sessions.visibility'],['requesterSessionKey','targetSessionKey']);'''),
+    ),
+    'agent-events-bUz_oB5b.mjs': ('0924e7a89aeafce40a2aff78a3c8cea81ac3de512aa4a904d574891b1fe20365',),
+    'agent-run-terminal-outcome-DAG2egzw.mjs': ('672d6ad2de0edd236bc478ee51c792b5ed6d155e085c41b0eae8ad108188a5e0',),
+    'attempt-completion-check-BYbVpuST.mjs': (
+        '4e6952b0b45785992c4019073cadd49153b7b56fb26a0c73e7b6a6eaac2e0d7a',
+        ('event:bindAgentHarnessHookMessages({messages:E,success:!e.aborted&&!T,error:t,',
+         'event:bindAgentHarnessHookMessages({messages:E,success:!e.aborted&&!T,error:t,'
+         '...u==="hestia"&&(e.aborted||e.timedOut)?{pantheonInterrupted:true}:{},'),
     ),
     'agent-tools.before-tool-call.wrapper-DYnQlrMz.mjs': (
         '37b38c8d06ee8b65806942d8b51ec8dba5a09fe32aed769ef4d5995c20862f67',
@@ -177,7 +186,10 @@ PATCHES = {
         _before('return o(buildTerminalAgentRunFailureReplyPayload({replyExpectation:r,visibleReplyDelivered:l}))', '''
           if(owner){
             const state=resolveReplyOperationRunState(t.opts);
-            if(state) state.suppressTerminalFailureFallback=true;
+            if(state) {
+              state.suppressTerminalFailureFallback=true;
+              if(isProviderTimeout(e,t.config))state.pantheonUnconfirmed=true;
+            }
             t.opts?.onAgentRunTerminalOutcome?.('failed');
             return o(undefined);
           }'''),
@@ -207,6 +219,7 @@ PATCHES = {
          'shouldDeliverMissingReplyNotice({...t.queued.run,replyOperation:t.operation,'),
         _before('const fe=Q.outcome===`silent`;if(W)W.replyCompletion=Q;', '''
           const owner=!t.isHeartbeat && isPrivateTurn(s,o);
+          if(W && I.meta?.modelFallbackStopReason==='agent_run_terminal_timeout')W.pantheonUnconfirmed=true;
           if(owner && z && W) W.suppressTerminalFailureFallback=true;
           if(Q.outcome==='missing' && owner && (z || s.strandedReplyRetry) ||
              ['missing','silent'].includes(Q.outcome) && !z && I.meta?.pantheonIntentionalSilence)
@@ -227,6 +240,8 @@ PATCHES = {
             }
           };
           if(!Ie.length && !Ne.length) allowEmpty();'''),
+        _before('u.fail(`run_failed`,new Error(MISSING_REPLY_NOTICE_TEXT));',
+                'if(W && t.execution.status!=="failed")W.pantheonUnconfirmed=true;'),
         ('if(!Be&&!ge&&!q)recordMissingReply();','if(!Be&&!ge&&!q){allowEmpty();recordMissingReply();}'),
         ('const o=resolveFollowupReplyExpectation(t);',
          'const owner=isPrivateTurn(t.queued,t.config);const o=resolveFollowupReplyExpectation(t);'),
@@ -293,6 +308,7 @@ PATCHES = {
     'bot-message-DuSSSVSt.mjs': (
         '6cdf27a2163f0e6fe145fc80d297f9435fb84b898dd6282cc7dbdb6c42d5507e',
         _before('const buildTelegramMessageContext=async(', '''
+          import {ownerReaction} from './pantheon-telegram-reactions.mjs';
           import {acceptsProfiles,sharedStatus} from './pantheon-agent-profiles.mjs';
           import {telegramReply} from './pantheon-image-reply.mjs';
           import {a as imageConfig} from './runtime-snapshot-CHOx-IX-.mjs';
@@ -323,7 +339,21 @@ PATCHES = {
          'media:photos?je.filter(fact=>fact.kind!=="image"&&!fact.contentType?.startsWith("image/")):je}:void 0,forwarded:K?'),
         _before('const Ue=!l?Z.resolvePinnedMainDmOwnerFromAllowlist(', '''
           if(photos) He[telegramPhotoInput]={...photos,messageId:ze,senderId:f,accountId:v.accountId,mediaCount:ke.length};'''),
+        ('const Ee=Se&&Ce&&k.message_id?', '''
+          const ownerStatus=!j && $.InboundEventKind!=='room_event' && ownerReaction(f,G,k,d.api,imageConfig);
+          const Ee=ownerStatus || (Se&&Ce&&k.message_id?'''),
+        ('):null;const De=Ee?Promise.resolve(Ee.setQueued())', '):null);const De=Ee?Promise.resolve(Ee.setQueued())'),
+        _before('e.transcriptMirrorRunId=t;e.restartResumeTarget=n', 'e.statusReactionController?.bind?.(t);'),
+        _before('if(e===`done`)await m.setDone();', 'if(m.finish)return m.finish(e);'),
+        ('if(m&&!ne&&!W)finalizeStatusInBackground(`error`,`error finalize`);', '''
+          if(m?.finish)finalizeStatusInBackground(P.pantheonUnconfirmed?'cancelled':P.agentRunFailed||P.dispatchError!=null?'failed':
+            P.previewLifecycle.finalSucceeded||ne?'done':'silent','owner finalize');
+          else if(m&&!ne&&!W)finalizeStatusInBackground(`error`,`error finalize`);'''),
+        ('scheduleDmTopicLabel();if(m)finalizeStatusInBackground(',
+         'scheduleDmTopicLabel();if(m&&!m.finish)finalizeStatusInBackground('),
+        _before('t.error?.(danger(`telegram message processing failed:', 'void S.statusReactionController?.finish?.("failed");'),
         _before('e.agentRunFailed=readAgentRunTerminalOutcome(s.dispatchResult)',
+                'e.pantheonUnconfirmed=s.dispatchResult.pantheonUnconfirmed===true;'
                 'e.suppressTerminalFailureFallback=s.dispatchResult.suppressTerminalFailureFallback===true;'),
         ('if(!p&&!P.previewLifecycle.finalSuppressed&&!P.sendPolicyDenied&&!P.finalDispatchClaimed',
          'if(!p&&(!P.suppressTerminalFailureFallback||P.dispatchError)&&!P.previewLifecycle.finalSuppressed&&!P.sendPolicyDenied&&!P.finalDispatchClaimed'),
@@ -376,6 +406,7 @@ PATCHES = {
             ?resolveReplyCompletion('optional','silent'):completion;
           };const V=e.replyOperationRunState.admission;'''),
         _before('...c()||h.hasObservedPartialDelivery()?{observedReplyDelivery:true}',
+                '...e.replyOperationRunState.pantheonUnconfirmed?{pantheonUnconfirmed:true}:{},'
                 '...e.replyOperationRunState.suppressTerminalFailureFallback?{suppressTerminalFailureFallback:true}:{},'),
     ),
     'session-transcript-readers-BM75CrT8.mjs': ('a99b9e558c28d99bc54e526ff556ba285194d584d64c51c39e43ec0d6cdb11a6',),
@@ -505,7 +536,12 @@ PATCHES = {
         '5b6e5f95fceadb97990a0dc6f48a57852c1289d6a80ffb214dceb015f1f6213b',
         _before('async function executeSessionsSend(e,t,',
                 'import {delegateReply} from "./pantheon-image-reply.mjs";'
-                'import {photoCaptionStart, photoDispatchMessage, photoTargetAgent} from "./pantheon-native-images.mjs";'),
+                'import {photoCaptionStart, photoDispatchMessage, photoTargetAgent} from "./pantheon-native-images.mjs";'
+                'import {specialistStarted,specialistAccepted} from "./pantheon-telegram-reactions.mjs";'),
+        _before('const{start:L,completion:R,registryCompletion:ee}=await dispatchSessionsSendFollowup(x,I,', '''
+          if(!D && !t && J==='agent:zeus:main' && b===`agent:${K}:main`)
+            specialistStarted(e.requesterTurnRunId,K,Z);'''),
+        _before('if(!L.ok&&L.selfHeld&&N&&S)', 'specialistAccepted(Z,L);'),
         ('const{message:f,description:p}=readSessionsSendContent(n);', '''
           let photo;
           try { photo=e.pantheonNativePhotoHandoff?.(); }

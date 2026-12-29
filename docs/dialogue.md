@@ -59,7 +59,24 @@ Render the [Zeus](../gods/zeus/AGENTS.md#confirmed-task-failure) and
 answers and direct specialist replies. Zeus warns once in Russian on the original
 request only for a trusted, matched failure nobody has explained. Silence and
 `NO_REPLY` are not task evidence. Keep internal errors for diagnosis; add no
-relay, session access, reaction, timer, progress notice or automatic retry.
+relay, session access, model-generated status, progress message or automatic retry.
+
+### Telegram processing reactions
+
+The staged gateway manages one reaction on the incoming owner DM for Zeus,
+Hermes and Seneca. The matching Hestia plugin handles admitted forum turns.
+Stage both together. Telegram must allow the emoji in the chat. 👀 means
+accepted, 🤔 generating, ⚡ using a tool, and 😢 a processing failure. A normal
+reply clears the status. Hestia keeps 👀 on deliberate silence and may choose
+a social reaction instead. These cues are best effort; they prove neither a
+task outcome nor delivery. The model should not set progress reactions itself.
+
+The gateway follows an independent specialist run by ID, never by the latest
+message in a chat. Tracking ends on completion, restart or after ten minutes;
+status may be stale if Telegram rejects a change or access is revoked. For a
+media album the reaction belongs to the representative message. Rehearse with
+`tests/telegram-dispatch.mjs` and `tests/hestia-flow.mjs` as described in the
+[offline runtime checks](hestia-runtime.md).
 
 ### Hermes persona instructions
 

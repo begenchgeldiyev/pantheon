@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFi
 import { dirname, isAbsolute, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 
 const agents = { zeus:'Зевс', main:'Гермес', seneca:'Сенека' };
 type Agent = keyof typeof agents;
@@ -282,8 +282,9 @@ export class Controls {
       if(new Set(routes.map(p=>p.route)).size!==routes.length)return unknown;
       checks.push(...routes);
     }
+    const distinct=checks.filter((p,i)=>checks.findIndex(q=>isDeepStrictEqual(p,q))===i);
     const verify=async()=>{
-      for(const p of checks) if(!owner() || !await this.adapter('verify',p))return false;
+      for(const p of distinct) if(!owner() || !await this.adapter('verify',p))return false;
       const current=validate(this.inventory());
       return owner() && effective?.(next)===true && checks.every(p=>{
         return current.some(r=>r.id===p.connectionId && r.generation===p.generation && r.models.some(m=>

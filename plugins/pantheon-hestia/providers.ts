@@ -12,6 +12,7 @@ export type Observation={rule:Rule;url:string;asOf:number;available:true;value:n
   proof:'price'|'free'|'released';releasedAt?:number};
 
 type Secrets={telegram:string;service:string;token:string;voice:string;ca?:string};
+export type Photo={caption:string;data:Buffer};
 const loopback='https://127.0.0.1:8443';
 function unavailable():never{throw Error('Shared provider unavailable')}
 export function privateText(file:string){
@@ -143,10 +144,28 @@ export class Providers {
     const file=Buffer.from(audio,'base64');
     return file.subarray(0,4).toString()==='OggS'?file:unavailable();
   }
-  async send(target:Parameters<DeliveryIO['send']>[0],part:Part,voice?:Buffer):ReturnType<DeliveryIO['send']>{
+  async send(target:Parameters<DeliveryIO['send']>[0],part:Part,voice?:Buffer,photos?:Photo[]):ReturnType<DeliveryIO['send']>{
     const {account,forum,topic}=target;
     if(account!==this.settings.account||forum!==this.settings.forum)return 'failed';
     const body={chat_id:forum,...(topic!=='general'&&{message_thread_id:Number(topic)})};
+    const matches=(row:any)=>String(row?.chat?.id)===forum && Number.isSafeInteger(row.message_id) && row.message_id>0 &&
+      String(row.message_thread_id??1)===(topic==='general'?'1':topic);
+    if(part.kind==='photo'){
+      if(!target.message||!photos?.length||photos.length>3)return 'failed';
+      const form=new FormData(),single=photos.length===1;
+      for(const [k,v] of Object.entries(body))form.set(k,String(v));
+      const media=photos.map(({data,caption},i)=>{
+        const name=single?'photo':`photo${i}`;
+        form.set(name,new Blob([new Uint8Array(data)],{type:'image/jpeg'}),name+'.jpg');
+        return {type:'photo',media:'attach://'+name,caption};
+      });
+      if(single)form.set('caption',photos[0].caption);
+      else form.set('media',JSON.stringify(media));
+      const result=await this.telegram(single?'sendPhoto':'sendMediaGroup',form);
+      const rows=single?[result]:result;
+      return Array.isArray(rows)&&rows.length===photos.length&&rows.every(row=>matches(row)&&row.photo?.length)&&
+        new Set(rows.map(row=>row.message_id)).size===rows.length?{sent:rows[0].message_id}:'unknown';
+    }
     if(part.kind==='reaction') {
       if(!target.message)return 'failed';
       return await this.telegram('setMessageReaction',{chat_id:forum,message_id:Number(target.message),
@@ -160,7 +179,6 @@ export class Providers {
       form.set('voice',new Blob([new Uint8Array(voice)],{type:'audio/ogg'}),'answer.ogg');
       response=await this.telegram('sendVoice',form);
     } else response=await this.telegram('sendMessage',{...body,text:part.text});
-    return String(response?.chat?.id)===forum && Number.isSafeInteger(response.message_id) && response.message_id>0 &&
-      String(response.message_thread_id??1)===(topic==='general'?'1':topic)?{sent:response.message_id}:'unknown';
+    return matches(response)?{sent:response.message_id}:'unknown';
   }
 }

@@ -10,6 +10,32 @@ import {Providers} from './providers.ts';
 const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'},watchRules:[]};
 const secrets={telegram:'33:fixture',service:'https://127.0.0.1:8443',token:'a'.repeat(64),voice:'jane/good'};
 
+test('photos are uploaded in one request, preserve topic and reject partial albums',async()=>{
+  const photo={data:Buffer.from([255,216,255,1,255,217]),caption:'Пример · источник'};
+  const target={account:'test',forum:'-100111',topic:'34',message:'11'};
+  const part={kind:'photo' as const,ref:'fixture'};
+  const calls:any[]=[];
+  let replies:any;
+  const provider=new Providers(settings,{...secrets,ca:'-----BEGIN CERTIFICATE-----'},async(url,options)=>{
+    calls.push([String(url).split('/').at(-1),options?.body]);return Response.json({ok:true,result:replies});
+  });
+  replies={chat:{id:-100111},message_id:12,message_thread_id:34,photo:[{}]};
+  expect(await provider.send(target,part,undefined,[photo])).toEqual({sent:12});
+  expect(calls[0][0]).toBe('sendPhoto');
+  expect(calls[0][1].get('photo').size).toBe(6);
+  expect(calls[0][1].get('caption')).toBe(photo.caption);
+  replies=[replies,{...replies,message_id:13}];
+  expect(await provider.send(target,part,undefined,[photo,photo])).toEqual({sent:12});
+  expect(calls[1][0]).toBe('sendMediaGroup');
+  const form=calls[1][1];
+  expect(form.get('message_thread_id')).toBe('34');
+  expect(form.get('chat_id')).toBe('-100111');
+  for(const item of JSON.parse(form.get('media')))expect(form.get(item.media.slice(9)).size).toBe(6);
+  replies.pop();
+  expect(await provider.send(target,part,undefined,[photo,photo])).toBe('unknown');
+  expect(calls).toHaveLength(3);
+});
+
 test('service CA cannot authorize another host, port or path',()=>{
   expect(()=>new Providers(settings,secrets)).toThrow();
   for(const service of ['https://localhost','https://example.org','https://127.0.0.1','https://127.0.0.1:4443',secrets.service+'/redirect'])

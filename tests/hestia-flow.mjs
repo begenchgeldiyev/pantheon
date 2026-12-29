@@ -488,8 +488,8 @@ async function stagedGateway(t,research=false){
   let gateway;
   const provider={settings,check:async()=>({count:3,members:['11','22','33']}),ready:async()=>true,
     read:async()=>Buffer.from('билет').toString('base64'),observe:async()=>({}),rate:async()=>null,
-    transcribe:async()=>'',synthesize:async()=>Buffer.from('voice'),send:async(target,part,voice)=>{
-      sent.push({target,part,voice});return 'sent';
+    transcribe:async()=>'',synthesize:async()=>Buffer.from('voice'),send:async(target,part,voice,photos)=>{
+      sent.push({target,part,voice,...photos&&{photos}});return 'sent';
     }};
   let agent={run:async request=>{requests.push(request);return {runId:request.idempotencyKey,sessionKey:request.sessionKey}}};
   let bound=true,tracking;
@@ -703,6 +703,38 @@ test('staged research and watch isolation',async t=>{
   unbind();await incoming('test',update(806,'Ещё вопрос'));await gateway.idle();
   assert.equal(requests.length,6);assert.equal(sent.length,3);
   assert.equal(readFileSync(process.env.PANTHEON_PROFILE_FILE,'utf8'),snapshot);
+});
+
+test('dinner follow-up produces one receipted photo in the same topic; misses remain text',async t=>{
+  const {gateway,requests,sent,incoming,toolFor}=await stagedGateway(t);
+  const data=Buffer.from([255,216,255,1,255,217]);
+  const queries=[];
+  t.mock.method(globalThis,'fetch',async url=>{
+    if(url.startsWith('https://upload.wikimedia.org/'))return new Response(data,{headers:{'content-type':'image/jpeg'}});
+    queries.push(url);
+    return Response.json({query:{pages:queries.length===1?[{title:'File:Rice.jpg',imageinfo:[{mime:'image/jpeg',
+      thumburl:'https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Rice.jpg/1280px-Rice.jpg'}]}]:[]}});
+  });
+  for(const id of [210,211]){
+    await incoming('test',update(id,'Скинь фотографию ужина',22));await gateway.idle();
+    const {sessionKey,idempotencyKey:runId,extraSystemPrompt}=requests.at(-1);
+    assert.match(extraSystemPrompt,/fried_rice/);
+    const ctx={sessionKey,runId,agentId:'hestia'};
+    assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:'x'}]}));
+    const tool=await toolFor(ctx);
+    const call=async args=>JSON.parse((await tool.execute('test',{op:'photo',args})).content[0].text);
+    assert.equal((await call({subject:'fried_rice',generate:true})).status,'denied');
+    assert.equal((await call({subject:'private-canary'})).status,'denied');
+    assert.equal((await call({subject:'fried_rice'})).status,id===210?'ok':'failed');
+    assert.equal((await call({subject:'fried_rice'})).status,'denied');
+    await gateway.end({success:true,runId,messages:[{role:'assistant',content:'NO_REPLY'}]},ctx);
+  }
+  assert.equal(queries.length,2);
+  assert.equal(sent.length,2);
+  assert.equal(sent[0].target.topic,'34');assert.equal(sent[0].part.kind,'photo');
+  assert.deepEqual(sent[0].photos[0].data,data);assert.match(sent[0].photos[0].caption,/File:Rice.jpg/);
+  assert.doesNotMatch(JSON.stringify(sent[0].part),/Rice|data/);
+  assert.match(sent[1].part.text,/фото/);
 });
 
 test('one gateway binds the run before tools, routes media and voice and rejects an expired run',async t=>{

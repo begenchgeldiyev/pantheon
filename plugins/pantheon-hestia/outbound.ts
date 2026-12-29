@@ -1,7 +1,7 @@
 import {active} from './admission.ts';
 import {command,type Access,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
 
-export type Part = {kind:'text';text:string} | {kind:'voice';ref:string} | {kind:'reaction';emoji:string};
+export type Part = {kind:'text';text:string} | {kind:'voice'|'photo';ref:string} | {kind:'reaction';emoji:string};
 type Source = Origin | JobRef;
 type Target = Scope & {topic:string;message?:string};
 type Route = Scope & {topic:string;epoch:number;open:boolean;current:boolean};
@@ -19,7 +19,7 @@ function validPart(part:Part) {
   switch (part.kind) {
     case 'text': return typeof part.text === 'string' && part.text.length <= 4096 && !!part.text.trim() &&
       !['NO_REPLY','REPLY_SKIP'].includes(part.text.trim());
-    case 'voice': return typeof part.ref === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(part.ref);
+    case 'photo': case 'voice': return typeof part.ref === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(part.ref);
     case 'reaction': return typeof part.emoji === 'string' && ['👍','❤','🔥','👏','😁','🤔','🎉','🤗'].includes(part.emoji);
     default: return false;
   }
@@ -47,6 +47,7 @@ export async function deliver(source:Source, parts:Part[], io:DeliveryIO,slot:'p
   try { command({v:1,source,op:'output',item:'batch',revision:0,args:{}}); }
   catch { return denied; }
   if (!Array.isArray(parts) || !parts.length || parts.length > 16 || !Array.from(parts).every(validPart) ||
+      (parts.some(p=>p.kind==='photo') && ('scope' in source||slot!=='part')) ||
       (parts.some(p=>p.kind==='reaction') && (parts.length !== 1 || 'scope' in source))) return denied;
   const batch = structuredClone(parts);
   const fixed = structuredClone(source);

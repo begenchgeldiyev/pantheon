@@ -13,6 +13,7 @@ HELPERS = {
     'pantheon-telegram-boundary.mjs': 'telegram-boundary.mjs',
     'pantheon-hestia-runtime.mjs': 'hestia-runtime.mjs',
     'pantheon-zeus-research.mjs': 'zeus-research.mjs',
+    'pantheon-image-reply.mjs': 'image-reply.mjs',
 }
 VERSION = '2026.12.20'
 ARCHIVE_SHA256 = '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b46a'
@@ -149,7 +150,7 @@ PATCHES = {
     'agent-runner-run-CNAUVUvb.mjs': (
         '5e34e82b84081364c0bfaaddb02c63b6b256f73fe5b54fa3bcdd105ac885fe7e',
         ('if(!r||e.steeringIntent?.kind===`new-execution`',
-         'if(t.pantheonPhotoTurn||!r||e.steeringIntent?.kind===`new-execution`'),
+         'if(t.pantheonPhotoTurn||t.pantheonImageReply||!r||e.steeringIntent?.kind===`new-execution`'),
         _before('async function handleReplyAgentRunError(e,t){', '''
           import {allowMissingOwnerReply,isOwnerPrivateTelegramZeus,markSyntheticOwnerFailure,ownerFailurePresentation}
             from './pantheon-native-images.mjs';
@@ -252,7 +253,7 @@ PATCHES = {
         ('N??(m&&S.outcome===`missing`?', 'N??(!owner&&m&&S.outcome===`missing`?'),
         _before('...t.resumedCollector,contextWindow:t.getActiveSessionEntry()?.contextWindow,', '''
           [allowMissingOwnerReply]:!t.isHeartbeat && !t.followupRun.strandedReplyRetry && isPrivateTurn(t.followupRun,e.runtimeConfig),
-          pantheonPhotoTurn:t.followupRun.pantheonPhotoTurn,'''),
+          pantheonPhotoTurn:t.followupRun.pantheonPhotoTurn,pantheonImageReply:t.followupRun.pantheonImageReply,'''),
         ('e.steeredInputUnanswered?STEERED_INPUT_WAITING_STATUS_TEXT:void 0);',
          'e.steeredInputUnanswered?STEERED_INPUT_WAITING_STATUS_TEXT:e.yielded?'
          '`I’m continuing this work and will send the result when it is ready.`:void 0);'),
@@ -263,7 +264,7 @@ PATCHES = {
         '3cb63067ba9735ea1c8684eba20183e9cfaf7a0c21a94a892a2558e8ef917ade',
         ('const s=t.operatorAuthority?.participationCeiling?{...n,mode:`followup`}:n;'
          'if(t.operatorAuthority?.participationCeiling){t.disableCollectBatching=true;',
-         'const separate=t.pantheonPhotoTurn||t.operatorAuthority?.participationCeiling;'
+         'const separate=t.pantheonPhotoTurn||t.pantheonImageReply||t.operatorAuthority?.participationCeiling;'
          'const s=separate?{...n,mode:`followup`}:n;if(separate){t.disableCollectBatching=true;'),
     ),
     'embedded-agent-Cz541iAf.mjs': (
@@ -273,7 +274,7 @@ PATCHES = {
                 'import {pinRun} from "./pantheon-agent-profiles.mjs";'),
         _before('const n=resolveEmbeddedRunConfig(e);', 'e=pinRun(e,e.config);'),
         _before('currentInboundContext:we,explicitSkillSelections:',
-                'pantheonProfile:c.pantheonProfile,pantheonPhotoTurn:c.pantheonPhotoTurn,'),
+                'pantheonProfile:c.pantheonProfile,pantheonPhotoTurn:c.pantheonPhotoTurn,pantheonImageReply:c.pantheonImageReply,'),
         ('const c=resolveReplyExpectation(t);const l=`runId=${t.runId}',
          'const c=t[allowMissingOwnerReply]&&e.attemptAssistant?.stopReason===`stop`&&!e.readTerminalToolPresentation()?'
          '`optional`:resolveReplyExpectation(t);const l=`runId=${t.runId}'),
@@ -293,10 +294,15 @@ PATCHES = {
         '6cdf27a2163f0e6fe145fc80d297f9435fb84b898dd6282cc7dbdb6c42d5507e',
         _before('const buildTelegramMessageContext=async(', '''
           import {acceptsProfiles,sharedStatus} from './pantheon-agent-profiles.mjs';
+          import {telegramReply} from './pantheon-image-reply.mjs';
+          import {a as imageConfig} from './runtime-snapshot-CHOx-IX-.mjs';
           import {originalTelegramMessage,telegramImages,telegramPhotoInput} from './pantheon-native-images.mjs';'''),
         ('{audioTranscribedMediaIndex:ae}', '{audioTranscribedMediaIndex:ae,preflightTranscript:J}'),
         _before('const ve=resolveAckReaction(f,G.agentId,', '''
           const original=t.update?.message;
+          if(original && !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages &&
+             original.message_id===k.message_id && original.chat.id===k.chat.id && original.from?.id===k.from?.id)
+            $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api);
           if(process.env.PANTHEON_PROFILE_FILE && original && G.agentId==='zeus' && !j &&
              !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages && originalTelegramMessage(original,k) &&
              original.message_id===k.message_id && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {
@@ -343,7 +349,9 @@ PATCHES = {
               (ut?.isCurrent()??isConfiguredCommandOwner(readRuntimeConfig(),{
                 channel:'telegram',accountId:photo.accountId,senderId:photo.senderId}))
           }):undefined;
-          const _t={pantheonPhotoTurn,disableCollectBatching:Boolean(photo||J?.operatorAuthority?.participationCeiling),'''),
+          const pantheonImageReply=!D.isHeartbeat && !c && De==='telegram' && !J?.scheduledAutomation &&
+            !J?.internalEventExecution && (!Oe||Oe.kind==='external_user') ? H[Symbol.for('pantheon.image.reply')] : undefined;
+          const _t={pantheonPhotoTurn,pantheonImageReply,disableCollectBatching:Boolean(photo||pantheonImageReply||J?.operatorAuthority?.participationCeiling),'''),
         ('resolvedQueue:J?.operatorAuthority?.participationCeiling?{...d,mode:`followup`}:d,'
          'shouldSteer:J?.operatorAuthority?.participationCeiling?false:h,shouldFollowup:J?.operatorAuthority?.participationCeiling?true:g,',
          'resolvedQueue:_t.disableCollectBatching?{...d,mode:`followup`}:d,'
@@ -439,6 +447,7 @@ PATCHES = {
         'c51b0fe382dadc72d2c165460614a078fb9507ab763acd58e7c2be7a773a83d2',
         _before('async function runEmbeddedAttemptOwned(e,t,n,r){', '''
           import {profileOptions} from './pantheon-agent-profiles.mjs';
+          import {replyTool} from './pantheon-image-reply.mjs';
           import {createNativePhotoHandoff,isNativePhotoProvenance,isPhotoRequiredProvenance,
             photoReceiptTool,unavailablePhotoNotice} from './pantheon-native-images.mjs';
           import {p as persistedFacts,s as imageFact} from './media-facts-BVajJWo5.mjs';'''),
@@ -446,9 +455,11 @@ PATCHES = {
           const handoff=i.pantheonPhotoTurn && createNativePhotoHandoff(i.pantheonPhotoTurn,a.signal);
           if(handoff) i={...i,pantheonPhotoHandoff:handoff};'''),
         ('const l={exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,',
-         'const l={pantheonNativePhotoHandoff:t.pantheonPhotoHandoff?.read,exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,'),
+         'const l={pantheonImageReply:t.pantheonImageReply,pantheonNativePhotoHandoff:t.pantheonPhotoHandoff?.read,exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,'),
         _before('let p=f;if(t.hostCapabilities)', '''
           const receipt=photoReceiptTool(e.setup.sessionAgentId,t.inputProvenance,t.config);
+          const imageReply=replyTool(t);
+          if(imageReply && f.some(tool=>tool.name==='message'||tool.name==='sessions_send'))f.push(imageReply);
           if(receipt && f.some(tool=>tool.name==='exec')) f.push(receipt);'''),
         _before('const ce=m.getCompactionReserveTokens();const le=projectAgentRunAttemptTerminal(', '''
           const handoff=n.pantheonPhotoHandoff;
@@ -493,6 +504,7 @@ PATCHES = {
     'sessions-spawn-tool-DYaaV6rE.mjs': (
         '5b6e5f95fceadb97990a0dc6f48a57852c1289d6a80ffb214dceb015f1f6213b',
         _before('async function executeSessionsSend(e,t,',
+                'import {delegateReply} from "./pantheon-image-reply.mjs";'
                 'import {photoCaptionStart, photoDispatchMessage, photoTargetAgent} from "./pantheon-native-images.mjs";'),
         ('const{message:f,description:p}=readSessionsSendContent(n);', '''
           let photo;
@@ -514,8 +526,11 @@ PATCHES = {
         ('sourceTool:`sessions_send`,...p?{sourceSummary:p}',
          'sourceTool:`sessions_send`,...photo?{sourcePromptPrefix:photoCaptionStart}:{},'
          '...photo?.instructionId?{telegramInstructionId:photo.instructionId}:{},...p?{sourceSummary:p}'),
-        ('let w=annotateInterSessionPromptText(f,C);',
-         'let w=photo?photoDispatchMessage(photo,C):annotateInterSessionPromptText(f,C);'),
+        ('let w=annotateInterSessionPromptText(f,C);', '''
+          const imageReplyId=!re&&!e.replyDestination&&e.senderIsOwner===true&&J==='agent:zeus:main'&&
+            e.agentChannel==='telegram'&&delegateReply(e.pantheonImageReply,h.canonicalKey);
+          if(imageReplyId)C.imageReplyId=imageReplyId;
+          let w=photo?photoDispatchMessage(photo,C):annotateInterSessionPromptText(f,C);'''),
         _before('if(!D&&S?.status===`interrupted`', '''
           const nativeTarget=()=>!re && !D && b===photoKey && h.canonicalKey===photoKey &&
             h.agentId===photoAgent && !isSubagentSessionFromEntry(h.canonicalKey,S,D);
@@ -582,11 +597,12 @@ PATCHES = {
     'primitives-CG4xXJyd.mjs': (
         'ea19cd68756b43b42abca17b35ced20ec63bb903674ab8ea40c363caa0be1a4c',
         _before('sourcePromptPrefix:Type.Optional(Type.String()),',
+                'imageReplyId:Type.Optional(Type.String({maxLength:36})), '
                 'telegramInstructionId:Type.Optional(Type.String({pattern:"^[1-9][0-9]{0,18}$"})), '),
     ),
     'input-provenance-BIqYY_sR.mjs': (
         '7251620c0073860fa2bd21c5d19e3ced238b2ec300a6515845dbc7c098ff6c23',
-        ('`sourcePromptPrefix`,`sourceSummary`', '`sourcePromptPrefix`,`telegramInstructionId`,`sourceSummary`'),
+        ('`sourcePromptPrefix`,`sourceSummary`', '`sourcePromptPrefix`,`telegramInstructionId`,`imageReplyId`,`sourceSummary`'),
     ),
     'agent-scope-config-CnbR1gon.mjs': (
         'c4326938a918b16d7088fd628f91739a91014c398bb8b0115158643c0b26c10a',

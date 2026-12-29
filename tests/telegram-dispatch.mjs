@@ -329,7 +329,9 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   setRuntime(createRuntime());
   const message={message_id:1234,date:Math.floor(Date.now()/1000),chat:{type:'private',id:123},from:{id:123,is_bot:false,first_name:'Test'},text:'Подписки'};
   const prompts=[],responses=[];
+  const pictures=[];
   const bot={api:{getChat:async()=>({}),answerCallbackQuery:async()=>true,editMessageReplyMarkup:async()=>true,
+    async sendPhoto(chat,file,options){pictures.push({chat,file,options});return {chat:{id:chat},message_id:901,photo:[{}]};},
     async sendMessage(id,text,opts){assert.equal(id,123);if(opts?.reply_markup)prompts.push(opts.reply_markup.inline_keyboard);else responses.push(text);return {message_id:55};}}};
   const ingress=async(message,allMedia=[],opts={},replyMedia=[])=> (await buildTelegramMessageContext({
     primaryCtx:synthetic({message,update:{update_id:message.message_id,message},me:{id:999,username:'fixture'},getFile(){}},normalizeForum(message,false)),
@@ -339,6 +341,7 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
     historyLimit:0,dmHistoryLimit:0,ackReactionScope:'off',logger:console,resolveGroupActivation:async()=>false,
     resolveGroupRequireMention:()=>false,resolveTelegramGroupConfig:()=>({}),sendChatActionHandler:{sendChatAction:async()=>{}}})).ctxPayload;
   const ctx=await ingress(message);
+  if(december)assert.ok(ctx[Symbol.for('pantheon.image.reply')]);
   assert.equal(ctx.SessionKey,'agent:zeus:main');
   assert.equal(ctx[Symbol.for('pantheon.telegram.origin')]?.message.message_id,1234);
   const effective=ctx[Symbol.for('pantheon.telegram.origin')].effective;
@@ -567,6 +570,23 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const getReplyFromConfig=december?(await load('get-reply-j5D7YrnK.mjs')).t:
     (await (await load('dispatch-from-config.runtime.js')).r()).getReplyFromConfig;
   const {n:readTerminalOutcome}=await load('agent-run-terminal-outcome-BOQC0T2X.mjs');
+  if(december){
+    const originalFetch=globalThis.fetch;
+    const fetch=t.mock.method(globalThis,'fetch',async(url,...args)=>{
+      if(String(url).startsWith('https://commons.wikimedia.org/'))return Response.json({query:{pages:[{
+        title:'File:Rice.jpg',imageinfo:[{mime:'image/jpeg',thumburl:'https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Rice.jpg/1280px-Rice.jpg'}]}]}});
+      if(String(url).startsWith('https://upload.wikimedia.org/'))return new Response(Buffer.from([255,216,255,1,255,217]),{headers:{'content-type':'image/jpeg'}});
+      return originalFetch(url,...args);
+    });
+    action={id:'image_reply',args:{subject:'fried rice'}};
+    ownerOutput='NO_REPLY';
+    await dispatch({ctx:await ingress({...message,message_id:1239,text:'Скинь фото риса'}),cfg,
+      dispatcher:{getQueuedCounts:counts,getFailedCounts:counts,waitForIdle:async()=>{},sendFinalReply(payload){replies.push(payload.text);return true;}}});
+    fetch.mock.restore();
+    assert.equal(pictures.length,1,JSON.stringify(requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')));
+    assert.equal(pictures[0].chat,123);
+    assert.match(pictures[0].options.caption,/File:Rice.jpg/);
+  }
   for(const [index,{output,reply,handoff,throwsAfterAcceptance,photo}] of ownerCases.entries()) {
     ownerOutput=output;
     admission=handoff;
@@ -584,7 +604,10 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
         sendFinalReply(payload){finals.push(payload.text);return true;}}});
     if(!handoff)assert.equal(requests.length-beforeTurns,1,JSON.stringify(finals));
     assert.equal(dispatched.length-beforeHandoffs,handoff?1:0);
-    if(handoff)assert.equal(dispatched[beforeHandoffs].sessionKey,'agent:seneca:main');
+    if(handoff){
+      assert.equal(dispatched[beforeHandoffs].sessionKey,'agent:seneca:main');
+      if(december)assert.ok(dispatched[beforeHandoffs].inputProvenance.imageReplyId);
+    }
     if(photo) {
       const request=dispatched[beforeHandoffs];
       assert.equal(request.inputProvenance.telegramInstructionId,String(1241+index));

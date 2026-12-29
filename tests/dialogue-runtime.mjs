@@ -48,6 +48,16 @@ for (const [name, wrapped, target] of [['sessions_send', true, 'main'], ['sessio
   });
 }
 
+test('only an accepted image reply settles the required reply',{skip:!december},()=>{
+  for(const status of ['accepted','unknown','unavailable','denied']){
+    const {call,result,params}=turn('image_reply',true);
+    call.arguments.args={subject:'fried rice'};
+    result.details.result={details:{status}};
+    assert.equal(silent(params),status==='accepted');
+    if(status==='accepted')assert.equal(continuation(params),null);
+  }
+});
+
 test('wrapped tools accept unique names only with a canonical receipt', () => {
   for (const name of ['sessions_send', 'message']) {
     const { call, result, params } = turn(name, true);

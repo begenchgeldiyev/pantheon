@@ -54,6 +54,8 @@ test('untrusted destinations, redirects, invalid media and revocation never prod
 test('no miss or forwarded, negated, historical or quoted request can trigger generation',async()=>{
   const generate={...dinner,generate:true};
   for(const m of [msg,{text:'Не генерируй фото'},{text:'Он сказал: «нарисуй фото»'},
+    {text:'Нарисуй рис',entities:[{type:'blockquote',offset:0,length:11}]},
+    {caption:'Нарисуй рис',caption_entities:[{type:'expandable_blockquote',offset:0,length:11}]},
     {text:'Нарисуй рис',forward_origin:{}},{text:'Скинь фото',reply_to_message:{text:'Сгенерируй рис'}}])
     expect(imageRequest(generate,m,{})).toBeUndefined();
   for(const args of [{subject:'secret'},{subject:'constructor'},{...dinner,url:'x'},{...dinner,count:4},{...dinner,target:1}])

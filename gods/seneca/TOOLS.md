@@ -15,6 +15,10 @@ For a hand-off from the owner's private Telegram chat, keep useful direct replie
 
 After a non-error send, end with exactly `NO_REPLY`; a send proves neither display nor reading. For deterministic validation errors, repair the named fields before another call; never repeat invalid arguments unchanged. For other failed or uncertain sends on an owner-DM hand-off, end with exactly `NO_REPLY`. Do not send a fallback notice, relay through Zeus, or blindly resend. A failed confirmation send is not a failure of verified work. For other uses of this route, report failed or uncertain sends in a normal reply without claiming receipt or blindly resending. The separately activated guard supplements prompt guidance; it does not certify inferred channels or the whole host schema.
 
+## Image replies
+
+For a requested or useful public illustration on a trusted Telegram hand-off, use `image_reply` instead of a text send. Use only a public subject; never include work details. Generate only on explicit request. After `accepted` or an uncertain send, end with `NO_REPLY`. If no image was available, explain via the text route above.
+
 ## Native photos
 
 After separately approved activation ([ADR 0009](../../docs/adr/0009-native-image-input.md)), use only the photos the staged runtime attaches to this hand-off from Zeus, separately from the verbatim caption. Do not use the caption or other text to find photos.

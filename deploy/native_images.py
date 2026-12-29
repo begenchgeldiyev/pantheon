@@ -150,7 +150,7 @@ PATCHES = {
     'agent-runner-run-CNAUVUvb.mjs': (
         '5e34e82b84081364c0bfaaddb02c63b6b256f73fe5b54fa3bcdd105ac885fe7e',
         ('if(!r||e.steeringIntent?.kind===`new-execution`',
-         'if(t.pantheonPhotoTurn||t.pantheonImageReply||!r||e.steeringIntent?.kind===`new-execution`'),
+         'if(t.pantheonPhotoTurn||!r||e.steeringIntent?.kind===`new-execution`'),
         _before('async function handleReplyAgentRunError(e,t){', '''
           import {allowMissingOwnerReply,isOwnerPrivateTelegramZeus,markSyntheticOwnerFailure,ownerFailurePresentation}
             from './pantheon-native-images.mjs';
@@ -302,7 +302,7 @@ PATCHES = {
           const original=t.update?.message;
           if(original && !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages &&
              original.message_id===k.message_id && original.chat.id===k.chat.id && original.from?.id===k.from?.id)
-            $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api);
+            $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f);
           if(process.env.PANTHEON_PROFILE_FILE && original && G.agentId==='zeus' && !j &&
              !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages && originalTelegramMessage(original,k) &&
              original.message_id===k.message_id && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {

@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 
 // Only reviewed public labels may leave the shared forum. The model picks a
 // key, never a URL, a filename, a transcript excerpt or a Telegram recipient.
@@ -9,7 +10,8 @@ export const meals={fried_rice:'egg fried rice',pasta:'pasta',carbonara:'spaghet
 
 function requested(message){
   if(message.forward_origin||message.forward_from||message.forward_date||message.is_automatic_forward||
-     message.via_bot||message.sender_chat)return false;
+     message.via_bot||message.sender_chat||[message.entities,message.caption_entities].some(entities=>
+       entities?.some(e=>['blockquote','expandable_blockquote','pre','code'].includes(e.type))))return false;
   const text=(message.text??message.caption??'').trim();
   return /^(?:(?:пожалуйста|please)[, ]+)?(?:сгенерируй|нарисуй|создай (?:картинку|изображение|иллюстрацию)|generate (?:an? )?(?:image|picture)|draw)(?:[ ,!:.]|$)/iu.test(text)&&
     !/(?:^|\s)(?:не|нет|don’t|don't|not)(?:\s|$)|[«»"\n]/iu.test(text);
@@ -97,18 +99,22 @@ export async function illustrate({label,count,generate},current,request=fetch,ke
 // Carry an opaque, short-lived capability across sessions_send. No Telegram
 // credentials or destination are serialized, and a restart loses authority.
 const transfers=new Map();
-export function telegramReply(message,route,config,api){
+export function telegramReply(message,route,config,api,options={},admitted){
   const {agentId,sessionKey,accountId}=route;
-  const chat=message.chat.id,thread=message.message_thread_id;
+  const chat=message.chat.id;
   const direct=message.chat.type==='private';
   if(agentId==='hestia'||!sessionKey.startsWith(`agent:${agentId}:`)||message.from?.is_bot!==false||
      message.sender_chat||!Number.isSafeInteger(chat)||direct&&message.from.id!==chat||
      !direct&&!['supergroup','group'].includes(message.chat.type))return;
+  // Telegram has already admitted this sender. Invalidate the turn on policy
+  // changes rather than reconstructing native group/topic overrides here.
+  const policy=structuredClone(admitted.channels?.telegram);
   const current=()=>{
     const cfg=config();
-    if(!cfg?.agents?.entries?.[agentId]||cfg.channels?.telegram?.enabled===false||
-       cfg.channels?.telegram?.accounts?.[accountId]?.enabled===false)return false;
-    const bindings=cfg.bindings?.filter(b=>b.match?.channel==='telegram'&&b.match.accountId===accountId)??[];
+    if(!policy||!cfg?.agents?.entries?.[agentId]||!isDeepStrictEqual(policy,cfg.channels?.telegram)||
+       policy.enabled===false||policy.accounts?.[accountId]?.enabled===false)return false;
+    const bindings=cfg.bindings?.filter(b=>b.match?.channel==='telegram'&&
+      (b.match.accountId==='*'||(b.match.accountId?.trim().toLowerCase()||'default')===accountId))??[];
     const exact=bindings.filter(b=>String(b.match.peer?.id)===String(chat));
     if(exact.length)return exact.length===1&&exact[0].agentId===agentId&&exact[0].match.peer.kind===(direct?'direct':'group');
     return direct&&cfg.commands?.ownerAllowFrom?.includes(`telegram:${chat}`)&&bindings.some(b=>!b.match.peer&&b.agentId===agentId);
@@ -117,12 +123,12 @@ export function telegramReply(message,route,config,api){
   return bindReply(message,sessionKey,current,async photos=>{
     const {InputFile}=await import('grammy');
     if(!current())return false;
-    const options=thread==null?{}:{message_thread_id:thread};
     const media=photos.map(({data,caption})=>({type:'photo',media:new InputFile(data,'example.jpg'),caption}));
     const rows=media.length===1?[await api.sendPhoto(chat,media[0].media,{...options,caption:media[0].caption})]:
       await api.sendMediaGroup(chat,media,options);
     return rows.length===media.length&&rows.every(row=>row.chat?.id===chat&&row.photo?.length&&row.message_id>0&&
-      (row.message_thread_id??1)===(thread??1));
+      (options.direct_messages_topic_id!=null?row.direct_messages_topic?.topic_id===options.direct_messages_topic_id:
+        (row.message_thread_id??1)===(options.message_thread_id??1)));
   });
 }
 

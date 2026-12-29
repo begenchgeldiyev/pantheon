@@ -664,7 +664,9 @@ test('public names are local to the current question and only canonical phrases 
       end:()=>gateway.end({success:true,runId,messages:[{role:'assistant',content:'В 10'}]},ctx)};
   }
   const first=await ask(update(830,'Из Томска на Шри‑Ланку через Альфа-Тревел. Код ABC123, 14 января, private-canary',22));
-  const second=await ask(update(831,'Проверь рейсы в Коломбо',11,1));
+  const mixed=update(831,'🛫 Проверь рейсы в Коломбо\nна Шри-Ланку',11,1);
+  mixed.message.entities=[{type:'blockquote',offset:mixed.message.text.indexOf('на Шри'),length:'на Шри-Ланку'.length}];
+  const second=await ask(mixed);
   assert.match(first.extraSystemPrompt,/"country_lk":"Шри-Ланка"/);
   assert.match(first.extraSystemPrompt,/"alfa_travel":"Альфа-Тревел"/);
   assert.doesNotMatch(first.extraSystemPrompt,/city_cmb|city_par|city_tof|ABC123|private-canary/);
@@ -677,6 +679,21 @@ test('public names are local to the current question and only canonical phrases 
   assert.deepEqual(search.queries,['авиабилеты Томск Шри-Ланка Альфа-Тревел','авиабилеты Коломбо']);
   assert.doesNotMatch(JSON.stringify(search.bodies),/ABC123|private-canary|14 января|country_lk|city_cmb|sessionKey/);
   assert.deepEqual(sent.map(s=>s.target.topic),['34','general']);
+});
+
+test('public names from Telegram quotes cannot authorize lookup or join adjacent words',async t=>{
+  const {bridge:b}=await fixture(t,publicNames);
+  const queries=[];
+  for(const [i,type] of ['blockquote','expandable_blockquote','text_link'].entries()){
+    const msg=update(850+i,'🛫 Коломбо Шри в Париже Ланку');
+    msg.message.entities=[{type:'bold',offset:3,length:7},
+      {type,offset:msg.message.text.indexOf('в Париже'),length:'в Париже'.length}];
+    const turn=await b.admit('test',msg);
+    const result=await b.search(turn,{kind:'hotel',subjects:['city_par']},async(q,g)=>{queries.push(q);return evidence(g)},new AbortController().signal);
+    assert.equal(result.status,'clarify');
+    assert.deepEqual(b.searchTerms(turn),{...settings.terms,city_cmb:'Коломбо'});
+  }
+  assert.deepEqual(queries,[]);
 });
 
 test('public names exclude quotes, URLs, substrings and watches, but include verified voice',async t=>{

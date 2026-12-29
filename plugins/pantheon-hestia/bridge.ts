@@ -60,6 +60,20 @@ function sourceItems(text:string,op:string){
   return items;
 }
 
+// Telegram embeds quotes and link labels in text. Mask their UTF-16 ranges
+// before normalization; keep a phrase boundary even for overlapping entities.
+function participantText({text='',entities=[]}:Message & {entities?:unknown}){
+  if(!Array.isArray(entities))return '';
+  const chars=text.split('');
+  for(const entity of entities){
+    if(!['blockquote','expandable_blockquote','text_link','text_mention','url','email','mention'].includes(entity?.type))continue;
+    const {offset,length}=entity;
+    if(!Number.isSafeInteger(offset)||!Number.isSafeInteger(length)||offset<0||length<1||offset+length>chars.length)return '';
+    chars.fill('\n',offset,offset+length);
+  }
+  return chars.join('');
+}
+
 function logicalItem(msg:Message,op:string,args:Data){
   if(op==='calendar.busy')return `range:${args.start}:${args.end}`;
   if(typeof args.ref==='string')return args.ref;
@@ -232,7 +246,7 @@ export class Bridge {
   }
   searchTerms(turn:TrustedTurn){
     const msg=this.turns.get(turn);
-    return questionTerms(this.settings.terms,this.names,msg?.text??'');
+    return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
   }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;

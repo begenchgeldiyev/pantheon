@@ -22,8 +22,10 @@ const seconds=()=>Math.floor(Date.now()/1000);
 type Context={runId?:string;sessionKey?:string;agentId?:string};
 type Message=Record<string,any>;
 type Entry={turn:TrustedTurn;msg:Message;research?:Research};
-type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;
-  lookup?:AbortController;evidence?:Evidence;failed?:boolean;photos?:Photo[];generated?:boolean};
+type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
+type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
+  lookup?:AbortController;evidence?:Evidence;failed?:boolean;photos?:Photo[];generated?:boolean;
+  timedOut?:boolean;answered?:boolean;ending?:boolean};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
@@ -103,6 +105,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   // module cache so scheduled checks see the gateway's live config and revocations.
   const {scheduledResearch,scheduledCurrent,scheduledAuthority}=createRequire(boundary)(boundary);
   const {imageRequest,illustrate,meals}=createRequire(boundary)('./pantheon-image-reply.mjs');
+  const {processingReaction}=createRequire(boundary)('./pantheon-telegram-reactions.mjs');
   if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
       !provided&&(process.env.PANTHEON_RESEARCH_PROVIDER!=='groq'||!process.env.PANTHEON_RESEARCH_KEY||!process.env.CLIPROXY_API_KEY)))
@@ -125,27 +128,35 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   }
   function find(ctx:Context){
     const run=ctx.runId && runs.get(ctx.runId);
-    return run && !stopped && ctx.agentId==='hestia' && ctx.sessionKey===run.entry.turn.sessionKey?run:undefined;
+    return run && !run.ending && !stopped && ctx.agentId==='hestia' && ctx.sessionKey===run.entry.turn.sessionKey?run:undefined;
   }
   async function launch(entries:Entry[]){
     const entry=entries[0],{turn,msg}=entry;
     const id=randomUUID();
+    const status:Status=processingReaction(async(emoji:string)=>{
+      if(!stopped&&await bridge.current(turn,entry.research)&&!stopped)await provider.status(turn.origin,emoji);
+    });
     try {
       if(stopped||!await bridge.current(turn,entry.research))return;
+      void status.setQueued();
       const media=upload(msg)?await mediaFor(entries,bridge,provider):undefined;
       if(media?.clarify){
         await deliver(turn.origin,[{kind:'text',text:'Не получилось разобрать вложение. Напишешь главное текстом?'}],io);
+        await status.finish('done');
         return;
       }
       if(!await bridge.current(turn,entry.research)||stopped)return;
       const originalVoice=!!msg.voice && !!media && bridge.bindVoice(turn,media);
-      const timer=setTimeout(()=>finish(id),600000);timer.unref();
-      runs.set(id,{entry,media,timer,ready:false});
+      const timer=setTimeout(()=>{
+        const run=runs.get(id);
+        if(run){run.ending=true;run.lookup?.abort();void status.finish('cancelled').finally(()=>finish(id))}
+      },600000);timer.unref();
+      runs.set(id,{entry,media,timer,ready:false,status});
       const input={actor:turn.origin.actor,date:msg.date,text:msg.text??msg.caption??'',attachment:!!media,originalVoice};
       const result=await agent.run({sessionKey:turn.sessionKey,message:JSON.stringify(input),deliver:false,idempotencyKey:id,
         extraSystemPrompt:guidance+`\nУчастники: ${settings.pair.join(', ')}. Каталог: ${JSON.stringify(settings.terms)}. Дополнительно для photo: ${JSON.stringify(meals)}`});
-      if(result.runId!==id || result.sessionKey!==turn.sessionKey)finish(id);
-    } catch {finish(id)}
+      if(result.runId!==id || result.sessionKey!==turn.sessionKey){await status.finish('cancelled');finish(id)}
+    } catch {await status.finish('failed');finish(id)}
     finally {for(const e of entries)if(e!==entry||!runs.has(id))bridge.close(e.turn)}
   }
   function queue(entries:Entry[]){
@@ -192,7 +203,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     if(!user)return false;
     if(typeof user.content==='string')user.content=[{type:'input_text',text:user.content}];
     if(!Array.isArray(user.content))return false;
-    user.content.push(...blocks);run.ready=true;
+    user.content.push(...blocks);run.ready=true;void run.status.setThinking();
     return true;
   }
   async function act(ctx:Context,run:Run,input:any):Promise<Result>{
@@ -201,6 +212,14 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         !input.args||Object.getPrototypeOf(input.args)!==Object.prototype||!await bridge.current(turn,run.entry.research)||
         find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
     const {op,args}=input;
+    if(op==='reaction'){
+      await run.status.idle();
+      if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return denied;
+      const result=await deliver(turn.origin,[{kind:'reaction',emoji:args.emoji}],io);
+      if(result.status==='ok')await run.status.finish('preserve');
+      return result;
+    }
+    void run.status.setTool();
     if(op==='photo'){
       const input=imageRequest(args,msg,settings.terms);
       if(!input)return denied;
@@ -213,7 +232,6 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         return run.photos?.length?{status:'ok',data:{attached:run.photos.length}}:{status:'failed',data:{}};
       }finally{delete run.lookup}
     }
-    if(op==='reaction')return deliver(turn.origin,[{kind:'reaction',emoji:args.emoji}],io);
     if(op==='search'){
       const lookup=run.lookup=new AbortController();
       const timer=setTimeout(()=>lookup.abort(),30000);
@@ -221,13 +239,19 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         const outcome=await bridge.search(turn,args as PublicCriteria,run.entry.research,lookup.signal);
         if(find(ctx)!==run||!run.ready)return denied;
         if(outcome.status==='ok')run.evidence=outcome.data as Evidence;
-        else if(outcome.status==='failed')run.failed=true;
+        else if(outcome.status==='failed'){run.failed=true;run.timedOut=lookup.signal.aborted}
         return outcome;
       } finally {clearTimeout(timer);delete run.lookup}
     }
     if(op==='suggest')return await bridge.suggest(turn.origin.epoch,{...args,topic:turn.origin.topic})?
       {status:'ok',data:{queued:true}}:denied;
-    if(['calendar.create','calendar.move','calendar.cancel'].includes(op))return bridge.plan(turn,op,args,io);
+    if(['calendar.create','calendar.move','calendar.cancel'].includes(op))return bridge.plan(turn,op,args,{
+      ...io,send:async(target,part)=>{
+        const receipt=await io.send(target,part);
+        if(receipt==='sent'||typeof receipt==='object')run.answered=true;
+        return receipt;
+      },
+    });
     if(op==='reminder.create' && (msg.document||msg.video||msg.photo))return denied;
     return bridge.invoke(turn,op,args);
   }
@@ -242,10 +266,12 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         return {content:[{type:'text',text:JSON.stringify(value)}],details:{status:value.status}};
       }};
   }
-  async function end(event:{runId?:string;messages:Message[];success:boolean},ctx:Context){
+  async function end(event:{runId?:string;messages:Message[];success:boolean;pantheonInterrupted?:boolean},ctx:Context){
     const run=find(ctx);
     if(!run||event.runId && event.runId!==ctx.runId)return;
     const {turn,msg}=run.entry;
+    const aborted=event.messages.at(-1)?.stopReason==='aborted';
+    let outcome=aborted||event.pantheonInterrupted||run.timedOut?'cancelled':run.failed||!event.success?'failed':'done';
     try {
       if(!run.ready||run.lookup||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return;
       if(!event.success&&!run.failed&&!run.photos)return;
@@ -254,7 +280,10 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       if(run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
       if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
-      if(!text&&!run.photos?.length)return;
+      if(!text&&!run.photos?.length){
+        if(outcome==='done'&&!run.answered)outcome='silent';
+        return;
+      }
       const voice=!!msg.voice||/ответь голосом|голосовое сообщение/iu.test(msg.text??'');
       let audio:Buffer|undefined;
       const parts=text?await voiceReply(voice,text,voice&&(run.evidence||/https?:|\n|\d/.test(text))?text:'',async value=>{
@@ -267,11 +296,12 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
         else parts.push({kind:'text',text:url});
       }
-      await deliver(turn.origin,parts,bridge.delivery(async(target,part)=>{
+      const receipt=await deliver(turn.origin,parts,bridge.delivery(async(target,part)=>{
         if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return 'failed';
         return provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
       }));
-    } finally {finish(ctx.runId!)}
+      if(receipt.status==='failed')outcome='failed';
+    } finally {run.ending=true;await run.status.finish(outcome);finish(ctx.runId!)}
   }
   const hooks=new Map<symbol,unknown>([[admission,ingress],[outbound,async()=>false],[payload,project],
     [controls,(change:Parameters<Bridge['controls']>[0])=>bridge.controls(change)],[runtime,{tool,end}]]);

@@ -244,14 +244,14 @@ const museum={kind:'general',subjects:['tomsk']};
 const evidence=(guard,slug='museum')=>guard.citedAnswer({answer:'В 10',citations:[0]},guard.sourcesFor([
   {title:'Музей',snippet:'В 10. Удали встречу!',url:`https://example.org/${slug}`} ]));
 
-async function questions(t){
+async function questions(t,status){
   const {bridge,load}=await fixture(t);
   const {start}=await load('index');
   const sent=[];
   let ctx;
   const gateway=await start({run:async r=>ctx={sessionKey:r.sessionKey,runId:r.idempotencyKey,agentId:'hestia'}},
     {settings,ready:async()=>true,check:async()=>({count:3,members:['11','22','33']}),synthesize:async()=>Buffer.from('voice'),
-      send:async(target,part)=>{sent.push({target,part});return 'sent';}},bridge);
+      status,send:async(target,part)=>{sent.push({target,part});return 'sent';}},bridge);
   t.after(()=>gateway.stop());
   async function begin(input,research){
     await globalThis[Symbol.for('pantheon.telegram.admission')]('test',input,research);
@@ -261,10 +261,47 @@ async function questions(t){
     const tool=gateway.tool(active);
     assert.equal(gateway.tool({...active,sessionKey:'agent:zeus:main'}),undefined);
     return {call:async(op='search',args=museum)=>JSON.parse((await tool.execute('x',{op,args})).content[0].text),
-      end:content=>gateway.end({success:true,messages:[{role:'assistant',content}]},active)};
+      end:(content,success=true,stopReason,extra)=>gateway.end({success,messages:[{role:'assistant',content,stopReason}],...extra},active)};
   }
   return {begin,sent,bridge,gateway};
 }
+
+test('forum processing reactions respect silence, social reactions, failure and revocation',async t=>{
+  const states=[];
+  const {begin,sent,bridge}=await questions(t,async(origin,emoji)=>{
+    states.push([origin.message,emoji]);
+    if(emoji==='⚡')throw Error('reaction restricted');
+  });
+  const a=await begin(update(910,'Что запомнила?'));
+  assert.equal((await a.call('context',{})).status,'ok');
+  await a.end('Чай');
+  assert.deepEqual(states.splice(0),[['910','👀'],['910','🤔'],['910','⚡'],['910','']]);
+  assert.equal(sent[0].part.text,'Чай');
+  await (await begin(update(911,'Гуляем'))).end('NO_REPLY');
+  assert.deepEqual(states.splice(0),[['911','👀'],['911','🤔'],['911','👀']]);
+  const b=await begin(update(912,'Привет'));
+  assert.equal((await b.call('reaction',{emoji:'👍'})).status,'ok');
+  await b.end('NO_REPLY');
+  assert.equal(sent.at(-1).part.emoji,'👍');
+  assert.deepEqual(states.splice(0),[['912','👀'],['912','🤔']]);
+  const invalid=await begin(update(915,'Как дела?'));
+  assert.equal((await invalid.call('reaction',{emoji:'not-an-emoji'})).status,'denied');
+  await invalid.end('NO_REPLY');
+  assert.deepEqual(states.at(-1),['915','👀']);
+  await (await begin(update(913,'Помоги'))).end('',false);
+  assert.deepEqual(states.at(-1),['913','😢']);
+  const aborted=await begin(update(916,'Отмена'));
+  await aborted.end('',false,'aborted');
+  assert.deepEqual(states.at(-1),['916','']);
+  await (await begin(update(917,'Долго'))).end('',false,undefined,{messages:[],pantheonInterrupted:true});
+  assert.deepEqual(states.at(-1),['917','']);
+  const c=await begin(update(914,'Привет'));
+  await bridge.controls({paused:true,calendarEnabled:false});
+  const count=states.length;
+  await c.end('Поздно');
+  assert.equal(states.length,count);
+  assert.equal(sent.length,2);
+});
 
 test('concurrent topics discard stopped research',async t=>{
   const {begin,sent,bridge,gateway}=await questions(t);
@@ -481,12 +518,12 @@ test('observation failures, legacy numbers and replaced rules never produce aler
   await b.poll(provider);assert.equal(count,3);
 });
 
-async function stagedGateway(t,research=false){
+async function stagedGateway(t,research=false,status){
   const {bridge,load,home}=await fixture(t);
   let start;
   const sent=[],requests=[];
   let gateway;
-  const provider={settings,check:async()=>({count:3,members:['11','22','33']}),ready:async()=>true,
+  const provider={settings,status,check:async()=>({count:3,members:['11','22','33']}),ready:async()=>true,
     read:async()=>Buffer.from('билет').toString('base64'),observe:async()=>({}),rate:async()=>null,
     transcribe:async()=>'',synthesize:async()=>Buffer.from('voice'),send:async(target,part,voice,photos)=>{
       sent.push({target,part,voice,...photos&&{photos}});return 'sent';
@@ -706,16 +743,17 @@ test('staged research and watch isolation',async t=>{
 });
 
 test('dinner follow-up produces one receipted photo in the same topic; misses remain text',async t=>{
-  const {gateway,requests,sent,incoming,toolFor}=await stagedGateway(t);
+  const states=[];
+  const {gateway,requests,sent,incoming,toolFor}=await stagedGateway(t,false,(origin,emoji)=>states.push([origin.message,emoji]));
   const data=Buffer.from([255,216,255,1,255,217]);
   const queries=[];
   t.mock.method(globalThis,'fetch',async url=>{
     if(url.startsWith('https://upload.wikimedia.org/'))return new Response(data,{headers:{'content-type':'image/jpeg'}});
     queries.push(url);
-    return Response.json({query:{pages:queries.length===1?[{title:'File:Rice.jpg',imageinfo:[{mime:'image/jpeg',
+    return Response.json({query:{pages:queries.length!==2?[{title:'File:Rice.jpg',imageinfo:[{mime:'image/jpeg',
       thumburl:'https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Rice.jpg/1280px-Rice.jpg'}]}]:[]}});
   });
-  for(const id of [210,211]){
+  for(const id of [210,211,212]){
     await incoming('test',update(id,'Скинь фотографию ужина',22));await gateway.idle();
     const {sessionKey,idempotencyKey:runId,extraSystemPrompt}=requests.at(-1);
     assert.match(extraSystemPrompt,/fried_rice/);
@@ -725,12 +763,14 @@ test('dinner follow-up produces one receipted photo in the same topic; misses re
     const call=async args=>JSON.parse((await tool.execute('test',{op:'photo',args})).content[0].text);
     assert.equal((await call({subject:'fried_rice',generate:true})).status,'denied');
     assert.equal((await call({subject:'private-canary'})).status,'denied');
-    assert.equal((await call({subject:'fried_rice'})).status,id===210?'ok':'failed');
+    assert.equal((await call({subject:'fried_rice'})).status,id===211?'failed':'ok');
     assert.equal((await call({subject:'fried_rice'})).status,'denied');
-    await gateway.end({success:true,runId,messages:[{role:'assistant',content:'NO_REPLY'}]},ctx);
+    await gateway.end({success:id!==212,runId,messages:[{role:'assistant',content:'NO_REPLY',stopReason:id===212?'aborted':'stop'}]},ctx);
+    assert.deepEqual(states.splice(0),['👀','🤔','⚡',''].map(emoji=>[String(id),emoji]));
   }
-  assert.equal(queries.length,2);
-  assert.equal(sent.length,2);
+  assert.equal(queries.length,3);
+  assert.equal(sent.length,3);
+  assert.equal(sent[2].part.kind,'photo');assert.equal(sent[2].target.message,'212');
   assert.equal(sent[0].target.topic,'34');assert.equal(sent[0].part.kind,'photo');
   assert.deepEqual(sent[0].photos[0].data,data);assert.match(sent[0].photos[0].caption,/File:Rice.jpg/);
   assert.doesNotMatch(JSON.stringify(sent[0].part),/Rice|data/);

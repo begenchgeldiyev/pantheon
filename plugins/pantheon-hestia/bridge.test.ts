@@ -87,6 +87,7 @@ test('real service and Telegram adapters isolate credentials, files and voice, r
   const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{tea:'чай'},topics:{general:'General'},watchRules:[]};
   const cap={search:true,historicalRates:true,transcription:true,watchValues:true,observations:[] as string[],voices:[{id:'v',gender:'female',distinct:true}]};
   const quote={date:'2026-01-03',currency:'USD',amount:'88',nominal:1,source:'test'};
+  const reactions:unknown[]=[];
   const f=async(url:string,options:RequestInit)=>{
     expect(options.redirect).toBe('error');
     const auth=new Headers(options.headers).get('authorization');
@@ -94,6 +95,7 @@ test('real service and Telegram adapters isolate credentials, files and voice, r
     expect(auth).toBeNull();
     expect(url.startsWith('https://api.telegram.org/')).toBeTrue();
     if(method==='f.jpg')return new Response('photo');
+    if(method==='setMessageReaction')reactions.push(JSON.parse(String(options.body)));
     if(method==='sendVoice'){
       const form=options.body as FormData;
       expect(form.get('message_thread_id')).toBe('34');
@@ -117,4 +119,8 @@ test('real service and Telegram adapters isolate credentials, files and voice, r
   expect(await p.transcribe('YQ==')).toBe('чай');
   expect(await p.send({...origin,topic:'34'},{kind:'voice',ref:'v'},await p.synthesize('чай'))).toEqual({sent:7});
   expect(await p.send(origin,{kind:'reaction',emoji:'👍'})).toBe('sent');
+  await p.status(origin,'👀');await p.status(origin,'');
+  await p.status({...origin,forum:'-100222'},'😢');
+  expect(reactions).toEqual(['👍','👀',''].map(emoji=>({chat_id:'-100111',message_id:23,
+    reaction:emoji?[{type:'emoji',emoji}]:[]})));
 });

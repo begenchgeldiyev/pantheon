@@ -88,10 +88,10 @@ export class Providers {
     secrets.ca=privateText(join(dir,'hestia-service-ca.pem'));
     return new Providers(JSON.parse(privateText(join(dir,'hestia.json'))),secrets);
   }
-  private async telegram(method:string,body:object){
+  private async telegram(method:string,body:object,timeout=30000){
     const multipart=body instanceof FormData;
     const response=await this.request(`https://api.telegram.org/bot${this.secrets.telegram}/${method}`,{
-      method:'POST',signal:AbortSignal.timeout(30000),redirect:'error',
+      method:'POST',signal:AbortSignal.timeout(timeout),redirect:'error',
       headers:multipart?{}:{'Content-Type':'application/json'},
       body:multipart?body:JSON.stringify(body)});
     const reply=JSON.parse((await bytes(response,1024**2)).toString());
@@ -143,6 +143,12 @@ export class Providers {
     const {audio}=await this.service('speech',{text,voice:this.secrets.voice});
     const file=Buffer.from(audio,'base64');
     return file.subarray(0,4).toString()==='OggS'?file:unavailable();
+  }
+  async status(target:Parameters<DeliveryIO['send']>[0],emoji:string){
+    if(target.account!==this.settings.account||target.forum!==this.settings.forum||!target.message||
+       !['👀','🤔','⚡','😢',''].includes(emoji))return;
+    await this.telegram('setMessageReaction',{chat_id:target.forum,message_id:Number(target.message),
+      reaction:emoji?[{type:'emoji',emoji}]:[]},3000);
   }
   async send(target:Parameters<DeliveryIO['send']>[0],part:Part,voice?:Buffer,photos?:Photo[]):ReturnType<DeliveryIO['send']>{
     const {account,forum,topic}=target;

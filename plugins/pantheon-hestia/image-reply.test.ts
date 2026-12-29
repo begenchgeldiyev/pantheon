@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {illustrate,imageRequest,bindReply,replyTool,delegateReply} from '../../deploy/image-reply.mjs';
+import {illustrate,imageRequest,bindReply,replyTool,delegateReply,telegramReply} from '../../deploy/image-reply.mjs';
 
 const jpg=new Uint8Array([255,216,255,224,1,2,255,217]);
 const file=(name:string)=>({title:`File:${name}.jpg`,imageinfo:[{mime:'image/jpeg',
@@ -70,6 +70,25 @@ test('no miss or forwarded, negated, historical or quoted request can trigger ge
     return Response.json({data:[{b64_json:Buffer.from(jpg).toString('base64')}]});
   },'fixture');
   expect(photos[0].caption).toContain('Создано ИИ');
+});
+
+test('revoking owner rights invalidates delegated tickets without disabling ordinary DMs',async()=>{
+  const sessionKey='agent:zeus:main';
+  const cfg={commands:{ownerAllowFrom:['telegram:123']},agents:{entries:{zeus:{}}},channels:{telegram:{allowFrom:['123']}},
+    bindings:[{agentId:'zeus',match:{channel:'telegram',peer:{kind:'direct',id:'123'}}}]};
+  const source=telegramReply(msg,{agentId:'zeus',sessionKey,accountId:'default'},()=>cfg,{},undefined,cfg);
+  const target='agent:seneca:main';
+  const turn={sessionKey:target,inputProvenance:{kind:'inter_session',sourceSessionKey:sessionKey,
+    sourceTool:'sessions_send',sourceChannel:'telegram',imageReplyId:delegateReply(source,target)}};
+  let queries=0;
+  const tool=replyTool(turn,async()=>{queries++;return []});
+  expect(tool).toBeDefined();
+  cfg.commands.ownerAllowFrom=[];
+  expect(replyTool(turn)).toBeUndefined();
+  expect((await tool.execute('1',{subject:'rice'})).details.status).toBe('denied');
+  expect(queries).toBe(0);
+  expect(delegateReply(source,target)).toBeUndefined();
+  expect(replyTool({sessionKey,pantheonImageReply:source})).toBeDefined();
 });
 
 test('a hand-off can use only its own live source and only once',async()=>{

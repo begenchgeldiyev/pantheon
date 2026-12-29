@@ -110,20 +110,22 @@ export function telegramReply(message,route,config,api,options={},admitted){
   // changes rather than reconstructing native group/topic overrides here.
   const policy=structuredClone(admitted.channels?.telegram);
   const groups=structuredClone(admitted.accessGroups);
-  const current=()=>{
+  const current=delegated=>{
     const cfg=config();
     if(!policy||!cfg?.agents?.entries?.[agentId]||!isDeepStrictEqual(policy,cfg.channels?.telegram)||
        !isDeepStrictEqual(groups,cfg.accessGroups)||policy.enabled===false||policy.accounts?.[accountId]?.enabled===false)return false;
+    const owner=direct && cfg.commands?.ownerAllowFrom?.includes(`telegram:${chat}`);
+    if(delegated&&!owner)return false;
     const bindings=cfg.bindings?.filter(b=>b.match?.channel==='telegram'&&
       (b.match.accountId==='*'||(b.match.accountId?.trim().toLowerCase()||'default')===accountId))??[];
     const exact=bindings.filter(b=>String(b.match.peer?.id)===String(chat));
     if(exact.length)return exact.length===1&&exact[0].agentId===agentId&&exact[0].match.peer.kind===(direct?'direct':'group');
-    return direct&&cfg.commands?.ownerAllowFrom?.includes(`telegram:${chat}`)&&bindings.some(b=>!b.match.peer&&b.agentId===agentId);
+    return owner&&bindings.some(b=>!b.match.peer&&b.agentId===agentId);
   };
   if(!current())return;
-  return bindReply(message,sessionKey,current,async photos=>{
+  return bindReply(message,sessionKey,current,async (photos,live=current)=>{
     const {InputFile}=await import('grammy');
-    if(!current())return false;
+    if(!live())return false;
     const media=photos.map(({data,caption})=>({type:'photo',media:new InputFile(data,'example.jpg'),caption}));
     const rows=media.length===1?[await api.sendPhoto(chat,media[0].media,{...options,caption:media[0].caption})]:
       await api.sendMediaGroup(chat,media,options);
@@ -135,11 +137,11 @@ export function telegramReply(message,route,config,api,options={},admitted){
 
 export function bindReply(message,session,current,send){
   const expires=Date.now()+600000;
-  return {message,session,send,current:()=>Date.now()<expires&&current(),used:false};
+  return {message,session,send,current:delegated=>Date.now()<expires&&current(delegated),used:false};
 }
 
 export function delegateReply(source,session){
-  if(source?.session!=='agent:zeus:main'||source.message.chat.type!=='private'||!source.current()||source.used||
+  if(source?.session!=='agent:zeus:main'||source.message.chat.type!=='private'||!source.current(true)||source.used||
      !['agent:main:main','agent:seneca:main'].includes(session))return;
   const id=randomUUID();
   transfers.set(id,{session,source});
@@ -150,25 +152,26 @@ export function delegateReply(source,session){
 export function replyTool(turn,lookup=illustrate){
   const {inputProvenance:p,sessionKey}=turn;
   let source=turn.pantheonImageReply;
-  if(p?.kind==='inter_session'){
+  const delegated=p?.kind==='inter_session';
+  if(delegated){
     const ticket=transfers.get(p.imageReplyId);
     if(!ticket||ticket.session!==sessionKey||p.sourceSessionKey!=='agent:zeus:main'||
        p.sourceTool!=='sessions_send'||p.sourceChannel!=='telegram')return;
     source=ticket.source;
   }else if(p&&p.kind!=='external_user'||source?.session!==sessionKey)return;
-  if(!source||source.used||!source.current())return;
+  if(!source||source.used||!source.current(delegated))return;
   const result=status=>({content:[{type:'text',text:JSON.stringify({status})}],
-    details:{status,...status==='unknown'&&p?.kind==='inter_session'&&{ownerHandoff:true}}});
+    details:{status,...status==='unknown'&&delegated&&{ownerHandoff:true}}});
   return {name:'image_reply',label:'Фото в ответ',
     description:'Отправь фото из Wikimedia Commons в текущий чат по просьбе или когда полезна иллюстрация. subject — короткое общедоступное название объекта без личных данных. generate:true только по прямой просьбе нарисовать. После accepted заверши NO_REPLY, при unavailable объясни кратко, при unknown не повторяй.',
     parameters:{type:'object',additionalProperties:false,required:['subject'],properties:{subject:{type:'string'},count:{type:'integer',minimum:1,maximum:3},generate:{type:'boolean'}}},
     async execute(_,args,signal){
       const input=imageRequest(args,source.message);
-      const live=()=>!signal?.aborted&&source.current();
+      const live=()=>!signal?.aborted&&source.current(delegated);
       if(!input||source.used||!live())return result('denied');
       source.used=true;
       const photos=await lookup(input,live);
       if(!photos.length||!live())return result('unavailable');
-      try{return result(await source.send(photos)?'accepted':'unknown')}catch{return result('unknown')}
+      try{return result(await source.send(photos,live)?'accepted':'unknown')}catch{return result('unknown')}
     }};
 }

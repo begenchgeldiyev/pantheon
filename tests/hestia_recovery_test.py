@@ -85,6 +85,18 @@ class Recovery(unittest.TestCase):
             self.event.update(data,etag='next-version')
         return self.event
 
+    def test_topic_trip_recovery_checks_settings_including_dropped_table(self):
+        with closing(state.open_store(self.shared)) as db:
+            access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)
+            access.observe(db,self.scope,dict(kind='snapshot',count=3,members=['11','22','33'],
+                                               ticket=access.begin_check(db,self.scope)))
+            self.origin['epoch']=access.current(db,self.scope)['epoch']
+            self.assertEqual(budget.record_purchase(db,self.cmd('budget.trip',trip='Море'))['status'],'ok')
+            self.assertEqual(inventory(self.snapshot)['tables']['pantheon/hestia/hestia.sqlite']['topic_trips'],1)
+            db.execute('DROP TABLE topic_trips')
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+
     def test_recovery_preserves_unknown(self):
         manifest = inventory(self.snapshot)
         self.assertEqual(manifest['tables']['pantheon/hestia/hestia.sqlite']['purchases'],1)

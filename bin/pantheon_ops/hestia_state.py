@@ -176,7 +176,7 @@ def _records(kind, rows):
     keys = {
         'receipts':'identity', 'calendar_requests':'identity', 'writes':'identity',
         'fixed_calendar':'id', 'reminder_batches':'id', 'forum_access':'account forum',
-        'roster_checks':'account forum ticket', 'topics':'account forum topic',
+        'roster_checks':'account forum ticket', 'topics':'account forum topic', 'topic_trips':'account forum topic',
         'initiatives':'account forum subject occasion', 'derived':'parent child',
         'forgotten':'account forum message',
     }.get(kind,'account forum ref')

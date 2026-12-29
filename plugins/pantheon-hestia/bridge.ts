@@ -21,7 +21,7 @@ type Source=Origin|JobRef;
 const denied:Result={status:'denied',data:{}};
 const now=()=>Math.floor(Date.now()/1000);
 export const operations=['context','clock','memory.add','memory.correct','memory.forget','calendar.busy',
-  'calendar.list','budget.list','watch.list',
+  'calendar.list','budget.list','budget.trip','watch.list',
   'reminder.create','reminder.change','reminder.list','reminder.cancel','reminder.rules',
   'watch.start','watch.stop','watch.change','budget.add','budget.correct','budget.delete','budget.totals'] as const;
 type Operation=typeof operations[number];
@@ -218,7 +218,7 @@ export class Bridge {
     const outcome=result(await this.call('invoke',{command:cmd,quote,rule}));
     if(op==='context' && outcome.status==='ok') {
       const {facts}=topicContext(turn.origin,outcome.data.facts as Parameters<typeof topicContext>[1]);
-      return {status:'ok',data:{facts,...this.plans.context(turn.origin)}};
+      return {status:'ok',data:{facts,trip:outcome.data.trip??null,...this.plans.context(turn.origin)}};
     }
     return outcome;
   }

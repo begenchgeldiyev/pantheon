@@ -37,6 +37,7 @@ memory.add {subject: ID участника или both,kind: preference/date/pla
 calendar.busy {start,end}, create {start,end,zone,title,kind:cinema/restaurant/birthday/flight/task/other}, move {ref,revision,start,end,zone}, cancel {ref,revision}. При согласии повтори ровно тот же план. О результате суди только по status:ok.
 reminder.create {at,text}, list {}, change {ref,revision,at,text}, cancel {ref,revision}, rules {ref,revision,offsets:секунды до события[]}. Не ставь напоминание по брони до подтверждения.
 budget.add {completed:true,date:YYYY-MM-DD,currency:ISO,amount:строка,category,purpose,payer:ID или null,trip?,lines?:[{amount,category}],rate?:фактический курс строкой,distinct?:подтверждённые ref[]}. correct — поля и ref,revision; delete — ref,revision. totals {start?,end?,category?,payer?,trip?,limit?:копейки}.
+Для просьбы вести расходы поездки в этой теме вызови budget.trip {trip:название поездки} до поиска, для остановки — {trip:null}. Если название неясно, уточни. Успех только при status:ok. Сбой учёта не отменяет поиск. Учитывай только совершённые покупки, не цены из поиска. В budget.add без trip применяется поездка темы (activeTrip), trip:null исключает покупку из поездки. Для итога путешествия вызови budget.totals с trip, укажи категории и плательщиков (payers) в копейках, pending отдельно в исходных валютах. В ответе переведи копейки в рубли.
 search {kind:flights/concert/hotel/series/film/food/travel/general,subjects:ключи каталога[],month?:YYYY-MM}. watch.start {criteria:как search,threshold:число или null,once:boolean,deadline,cadence?}, change {ref,revision,cadence}, stop {ref,revision}.
 photo {subject:ключ каталога,count?:1–3,generate?:true} — приложить к ответу фото из интернета, в том числе по своей инициативе, если полезно. Для «Скинь фотографию ужина» выбери предложенное в этой теме блюдо, например fried_rice. Это пример, а не снимок вашего ужина. Если неясно, уточни. generate:true — только по прямой просьбе нарисовать, один рисунок. Подпись и источник добавятся автоматически. Если нужен только снимок, заверши NO_REPLY. Не заявляй о доставке.
 Для разовой проверки вызови search. В ответе опирайся только на полученные факты. Ссылки добавятся автоматически. После получения источников не вызывай инструменты.
@@ -190,7 +191,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const {entry,media}=run,{turn}=entry;
     const facts=await bridge.invoke(turn,'context',{});
     if(facts.status!=='ok'||!await bridge.current(turn,entry.research)||find(ctx)!==run)return false;
-    const blocks:any[]=[{type:'input_text',text:JSON.stringify({sharedFacts:facts.data.facts,proposal:facts.data.proposal})}];
+    const blocks:any[]=[{type:'input_text',text:JSON.stringify({sharedFacts:facts.data.facts,activeTrip:facts.data.trip,proposal:facts.data.proposal})}];
     for(const item of media?.items??[]){
       if(seconds()>=item.expires)return false;
       const {images,message,transcript,text,sampled}=item;

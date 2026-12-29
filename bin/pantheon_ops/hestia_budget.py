@@ -22,6 +22,9 @@ SCALES.update(dict.fromkeys('BHD KWD OMR JOD TND'.split(),3))
 
 
 def _init(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS topic_trips(
+        account TEXT,forum TEXT,topic TEXT,sequence INTEGER NOT NULL,trip TEXT,
+        PRIMARY KEY(account,forum,topic), FOREIGN KEY(account,forum,topic) REFERENCES topics) WITHOUT ROWID''')
     db.execute('''CREATE TABLE IF NOT EXISTS purchases(
         account TEXT,forum TEXT,ref TEXT,revision INTEGER NOT NULL,origin TEXT NOT NULL,
         day TEXT NOT NULL,currency TEXT NOT NULL,minor INTEGER NOT NULL,details TEXT NOT NULL,
@@ -112,8 +115,26 @@ def _details(args,quote,pair):
                 rate=str(rate) if rate else None,rateSource=source)
 
 
+def topic_trip(db,src):
+    return db.execute('SELECT sequence,trip FROM topic_trips WHERE '+KEY+' AND topic=?',
+                      (*access._scope(src),src['topic'])).fetchone() or (0,None)
+
+
 def _apply(db,cmd,quote,key,pair):
     args,revision,op=cmd['args'],cmd['revision'],cmd['op']
+    src=cmd['source']
+    if op=='budget.trip':
+        if revision or set(args)!={'trip'}:
+            return memory.DENIED
+        try:
+            trip=None if args['trip'] is None else _text(args['trip'])
+        except ValueError:
+            return dict(status='clarify',data={})
+        # Retain the sequence on stop so an older delayed turn cannot restart grouping.
+        changed=state.change(db,'topic_trips','''INSERT INTO topic_trips VALUES(?,?,?,?,?)
+            ON CONFLICT(account,forum,topic) DO UPDATE SET sequence=excluded.sequence,trip=excluded.trip
+            WHERE excluded.sequence>topic_trips.sequence''',(*key,src['topic'],int(src['message']),trip))
+        return dict(status='ok',data=dict(trip=trip)) if changed else memory.CONFLICT
     if op=='budget.delete':
         state._fields(args,'ref')
         state._token(args['ref'])
@@ -125,6 +146,11 @@ def _apply(db,cmd,quote,key,pair):
     if add!=(revision==0) or set(args)-{'completed','date','currency','amount','category','purpose','payer',
                                        'trip','lines','rate','distinct' if add else 'ref'}:
         return memory.DENIED
+    if add and 'trip' not in args:
+        sequence,trip=topic_trip(db,src)
+        if sequence>int(src['message']):
+            return memory.CONFLICT
+        args={**args,'trip':trip}
     if not add:
         ref=args['ref']
         state._token(ref)
@@ -196,7 +222,7 @@ def totals(db,scope:dict,filters:dict)->dict:
     limit=filters.get('limit')
     if limit is not None:
         state._integer(limit)
-    categories,pending={},{}
+    categories,pending,payers={},{},{}
     with state.write(db):
         if not memory._active(db,key):
             return {}
@@ -214,5 +240,7 @@ def totals(db,scope:dict,filters:dict)->dict:
                     pending[code]=pending.get(code,0)+line['minor']
                 else:
                     categories[category]=categories.get(category,0)+line['kopecks']
+                    payer=item['payer']
+                    payers[payer]=payers.get(payer,0)+line['kopecks']
     total=sum(categories.values())
-    return dict(kopecks=total,categories=categories,pending=pending,remaining=None if limit is None else limit-total)
+    return dict(kopecks=total,categories=categories,payers=payers,pending=pending,remaining=None if limit is None else limit-total)

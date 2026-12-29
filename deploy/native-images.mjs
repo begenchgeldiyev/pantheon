@@ -64,7 +64,8 @@ export function intentionalSilence(attempt) {
     try { receipt = JSON.parse(envelope.content?.[0]?.text); } catch { return false; }
   }
   if (!receipt || receipt.error || receipt.ok === false || receipt.success === false) return false;
-  if (name === 'image_reply') return receipt.status === 'accepted';
+  if (name === 'image_reply') return receipt.status === 'accepted' ||
+    (receipt.status === 'unknown' && receipt.ownerHandoff === true);
   if (name === 'sessions_send') {
     const target = photoTargetAgent(args.sessionKey);
     return !!target && args.timeoutSeconds === 0 && receipt.status === 'accepted' &&

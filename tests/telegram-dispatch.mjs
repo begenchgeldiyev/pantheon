@@ -312,6 +312,12 @@ test('image replies follow native Telegram topic routing and lose authority with
   assert.equal(telegramReply(msg,{...route,accountId:'other'},()=>cfg,{},undefined,cfg),undefined);
   policy.dmPolicy='disabled';assert.equal(source.current(),false);
   policy.dmPolicy='allowlist';policy.allowFrom=[];assert.equal(source.current(),false);
+  policy.allowFrom=['accessGroup:members'];
+  cfg.accessGroups={members:{type:'message.senders',members:{telegram:['123']}}};
+  const member=telegramReply(msg,route,()=>cfg,{},undefined,cfg);
+  assert.ok(member.current());
+  cfg.accessGroups.members.members.telegram=[];
+  assert.equal(member.current(),false);
   const group={...msg,chat:{id:-1001,type:'supergroup'},message_thread_id:999};
   match.peer={kind:'group',id:'-1001'};
   policy.groupPolicy='open';

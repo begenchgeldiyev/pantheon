@@ -109,10 +109,11 @@ export function telegramReply(message,route,config,api,options={},admitted){
   // Telegram has already admitted this sender. Invalidate the turn on policy
   // changes rather than reconstructing native group/topic overrides here.
   const policy=structuredClone(admitted.channels?.telegram);
+  const groups=structuredClone(admitted.accessGroups);
   const current=()=>{
     const cfg=config();
     if(!policy||!cfg?.agents?.entries?.[agentId]||!isDeepStrictEqual(policy,cfg.channels?.telegram)||
-       policy.enabled===false||policy.accounts?.[accountId]?.enabled===false)return false;
+       !isDeepStrictEqual(groups,cfg.accessGroups)||policy.enabled===false||policy.accounts?.[accountId]?.enabled===false)return false;
     const bindings=cfg.bindings?.filter(b=>b.match?.channel==='telegram'&&
       (b.match.accountId==='*'||(b.match.accountId?.trim().toLowerCase()||'default')===accountId))??[];
     const exact=bindings.filter(b=>String(b.match.peer?.id)===String(chat));
@@ -156,7 +157,8 @@ export function replyTool(turn,lookup=illustrate){
     source=ticket.source;
   }else if(p&&p.kind!=='external_user'||source?.session!==sessionKey)return;
   if(!source||source.used||!source.current())return;
-  const result=status=>({content:[{type:'text',text:JSON.stringify({status})}],details:{status}});
+  const result=status=>({content:[{type:'text',text:JSON.stringify({status})}],
+    details:{status,...status==='unknown'&&p?.kind==='inter_session'&&{ownerHandoff:true}}});
   return {name:'image_reply',label:'Фото в ответ',
     description:'Отправь фото из Wikimedia Commons в текущий чат по просьбе или когда полезна иллюстрация. subject — короткое общедоступное название объекта без личных данных. generate:true только по прямой просьбе нарисовать. После accepted заверши NO_REPLY, при unavailable объясни кратко, при unknown не повторяй.',
     parameters:{type:'object',additionalProperties:false,required:['subject'],properties:{subject:{type:'string'},count:{type:'integer',minimum:1,maximum:3},generate:{type:'boolean'}}},

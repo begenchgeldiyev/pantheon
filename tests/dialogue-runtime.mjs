@@ -48,13 +48,16 @@ for (const [name, wrapped, target] of [['sessions_send', true, 'main'], ['sessio
   });
 }
 
-test('only an accepted image reply settles the required reply',{skip:!december},()=>{
+test('image replies settle on acceptance or deliberate silence after an uncertain owner hand-off',{skip:!december},()=>{
   for(const status of ['accepted','unknown','unavailable','denied']){
     const {call,result,params}=turn('image_reply',true);
     call.arguments.args={subject:'fried rice'};
     result.details.result={details:{status}};
     assert.equal(silent(params),status==='accepted');
-    if(status==='accepted')assert.equal(continuation(params),null);
+    result.details.result.details.ownerHandoff=true;
+    const settled=status==='accepted'||status==='unknown';
+    assert.equal(silent(params),settled);
+    if(settled)assert.equal(continuation(params),null);
   }
 });
 

@@ -87,4 +87,9 @@ test('a hand-off can use only its own live source and only once',async()=>{
   expect(sent).toHaveLength(0);
   await Promise.all([tool.execute('2',{subject:'fried rice'}),tool.execute('3',{subject:'fried rice'})]);
   expect(sent).toHaveLength(1);
+  const uncertain=bindReply(msg,session,()=>true,async()=>{throw Error('timeout')});
+  const imageReplyId=delegateReply(uncertain,turn.sessionKey);
+  const retry=replyTool({...turn,inputProvenance:{...provenance,imageReplyId}},lookup);
+  expect((await retry.execute('4',{subject:'rice'})).details).toEqual({status:'unknown',ownerHandoff:true});
+  expect((await retry.execute('5',{subject:'rice'})).details.status).toBe('denied');
 });

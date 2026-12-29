@@ -7,6 +7,29 @@ and [gateway boundary](adr/0012-shared-agent-boundary.md), as amended for
 switch and separate owner authorization. An offline pass is evidence about the
 code, not about a Telegram account, a provider subscription or delivery.
 
+## Image replies
+
+Stage the gateway and plugin together. `hestia` operation `photo` takes
+`{subject:"fried_rice"}` for a public example, or adds `count:2` or `count:3`
+for an album. The subject must name a reviewed `terms` key or a built-in
+[dish](../deploy/image-reply.mjs). Add missing dishes to `terms` using public
+names only. If the meal is ambiguous, ask which one. The tool prepares the
+attachment; a successful tool result is not delivery evidence.
+
+Allow HTTPS to `commons.wikimedia.org`, `thumb.wikimedia.org` and `upload.wikimedia.org` for public
+examples. No search key is needed. The optional `generate:true` path needs
+`PANTHEON_IMAGE_API_KEY` in the gateway's private environment and access to
+`api.openai.com` for `gpt-image-1`. It takes one explicit drawing request
+in the current original text or caption, for example «Нарисуй рис с яйцом».
+Only the selected public label goes into the prompt. No key or no result
+means a text response. Never put credentials into `terms` or a template.
+
+Other agents use `image_reply` with a short public subject instead of a key.
+Keep the existing tools policy: the staged gateway requires a native messaging
+or hand-off tool and a bound Telegram turn. Include `image_reply` in any
+explicit run grant that narrows the available tool names. See
+[ADR 0017](adr/0017-telegram-image-replies.md).
+
 ## Private inventory
 
 Use the existing bot, account and Telegram consumer. Independently identify the

@@ -48,6 +48,19 @@ for (const [name, wrapped, target] of [['sessions_send', true, 'main'], ['sessio
   });
 }
 
+test('image replies settle on acceptance or deliberate silence after an uncertain owner hand-off',{skip:!december},()=>{
+  for(const status of ['accepted','unknown','unavailable','denied']){
+    const {call,result,params}=turn('image_reply',true);
+    call.arguments.args={subject:'fried rice'};
+    result.details.result={details:{status}};
+    assert.equal(silent(params),status==='accepted');
+    result.details.result.details.ownerHandoff=true;
+    const settled=status==='accepted'||status==='unknown';
+    assert.equal(silent(params),settled);
+    if(settled)assert.equal(continuation(params),null);
+  }
+});
+
 test('wrapped tools accept unique names only with a canonical receipt', () => {
   for (const name of ['sessions_send', 'message']) {
     const { call, result, params } = turn(name, true);

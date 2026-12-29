@@ -1,0 +1,5 @@
+# Bind image replies to Telegram turns
+
+Keep the native consumer ([ADR 0001](0001-native-telegram-channel.md)). Giving a model a generic media URL or path would undo the distinction between text and trusted attachments in [ADR 0009](0009-native-image-input.md). Instead the gateway owns the bytes and destination. One private Zeus turn can share a single use with an addressed specialist through a ten-minute in-memory reference. Losing this reference on restart is preferable to persisting a reusable sending credential. Hestia keeps its own topic and output receipts.
+
+Use the Commons file search API for public examples. Unlike [public fact research](0016-keyless-zeus-search.md), a JPEG thumbnail needs no reading or summarization by another model. Restrict Hestia to public catalogue keys; this trades coverage for keeping private context off the wire. The optional generator has a separate credential and requires an explicit instruction on the current message. A failed search is never a generation request.

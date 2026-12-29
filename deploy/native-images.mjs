@@ -54,7 +54,7 @@ export function intentionalSilence(attempt) {
   const wrapped = call.name === 'dispatch_action';
   const name = wrapped ? result.details?.tool?.name : call.name;
   const args = wrapped ? call.arguments?.args : call.arguments;
-  if (!args || !['sessions_send', 'message'].includes(name)) return false;
+  if (!args || !['sessions_send', 'message', 'image_reply'].includes(name)) return false;
   if (wrapped && (result.details.tool.id !== `openclaw:core:${name}` ||
       ![name, result.details.tool.id].includes(call.arguments.id?.trim?.()))) return false;
   const envelope = wrapped ? result.details.result : result;
@@ -64,6 +64,8 @@ export function intentionalSilence(attempt) {
     try { receipt = JSON.parse(envelope.content?.[0]?.text); } catch { return false; }
   }
   if (!receipt || receipt.error || receipt.ok === false || receipt.success === false) return false;
+  if (name === 'image_reply') return receipt.status === 'accepted' ||
+    (receipt.status === 'unknown' && receipt.ownerHandoff === true);
   if (name === 'sessions_send') {
     const target = photoTargetAgent(args.sessionKey);
     return !!target && args.timeoutSeconds === 0 && receipt.status === 'accepted' &&

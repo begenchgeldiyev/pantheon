@@ -28,7 +28,10 @@ HOME="$stage" PANTHEON_FIXTURE_PACKAGE="$bundle/node/lib/node_modules/openclaw" 
 The replay calls the pinned SDK decisions on synthetic turns. Pristine
 2026.10.10 requests another answer after accepted calls; the staged build
 honors explicit `NO_REPLY` after a matching single `sessions_send` or Telegram
-`message` send, including `dispatch_action` with `id` and `args`. Acknowledgment
+`message` send, including `dispatch_action` with `id` and `args`. The December
+build also recognizes an accepted [image reply](hestia.md#image-replies).
+On an owner hand-off, an uncertain image submission stays unknown; explicit
+`NO_REPLY` suppresses a second attempt. Acknowledgment
 does not establish processing or delivery. This check is about reply accounting,
 not the task outcome. The [Telegram dispatch replay](vision-profiles.md)
 checks immediate and queued finalization. Suppression of the generic missing-reply
@@ -71,6 +74,9 @@ Hermes persona, replacing conflicting hand-off and failure rules. Do not use
 > Answer the owner directly using the existing `message` route: `action: "send"`,
 > `channel: "telegram"`, `target` set to the configured owner chat ID, and
 > `message` set to your reply. Keep ordinary replies and clarifying questions.
+> For a requested or useful illustration, use `image_reply` with a public subject
+> instead. Keep personal details out of the query. Generate only on explicit
+> request. After `accepted`, end with `NO_REPLY`; never retry an uncertain send.
 >
 > If an authoritative result confirms the owner's task could not be fulfilled,
 > explain it once in Russian in that direct reply. Say what failed and why, if

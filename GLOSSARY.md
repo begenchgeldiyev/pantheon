@@ -73,6 +73,10 @@ _Avoid_: missing reply, failed send, uncertain outcome
 The answering god sees the image itself. When Zeus hands a photo to a specialist, both see the original image independently; a caption or another god's description alone does not count.
 _Avoid_: photo forwarding, caption reading
 
+**Image reply**:
+An agent's answer with a photograph found in a public source or, on explicit request, a generated image. A photo illustrating a suggested meal is an example, not a record of the participants' own dinner.
+_Avoid_: native vision, photo forwarding
+
 **`NO_REPLY`**:
 The silence token that ends a turn so no answering turn is generated. `REPLY_SKIP`, `ANNOUNCE_SKIP` and `HEARTBEAT_OK` belong to the same family.
 _Avoid_: silence mode, empty message, ack

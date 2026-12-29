@@ -83,6 +83,7 @@ function privateTool(cfg,agent,name,args) {
     case 'sessions_send': return /^agent:(zeus|main|seneca):main$/.test(args?.sessionKey) &&
       Object.keys(args).every(k => ['sessionKey','message','timeoutSeconds'].includes(k));
     case 'message': return privateMessage(cfg,args);
+    case 'image_reply': return typeof args?.subject==='string' && Object.keys(args).every(k=>['subject','count','generate'].includes(k));
     case 'web_fetch': return typeof args?.url === 'string' && /^https?:\/\//i.test(args.url);
     case 'web_search': return true;
     case 'photo_calendar_receipt': return agent === 'main';

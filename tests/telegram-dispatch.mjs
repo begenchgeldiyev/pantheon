@@ -299,6 +299,39 @@ test('a refused source retry suppresses the diagnostic only in the private owner
   }
 });
 
+test('image replies follow native Telegram topic routing and lose authority with admission',{skip:!december},async()=>{
+  const {telegramReply}=await load('pantheon-image-reply.mjs');
+  const {r:threadParams}=await load('outbound-params-D0i5PXlU.mjs');
+  const route={agentId:'u_123',sessionKey:'agent:u_123:main',accountId:'default'};
+  const policy={dmPolicy:'allowlist',allowFrom:['123']};
+  const match={channel:'telegram',peer:{kind:'direct',id:'123'}};
+  const cfg={agents:{entries:{u_123:{}}},bindings:[{agentId:'u_123',match}],channels:{telegram:policy}};
+  const msg={message_id:1,chat:{id:123,type:'private'},from:{id:123,is_bot:false}};
+  const source=telegramReply(msg,route,()=>cfg,{},undefined,cfg);
+  assert.ok(source);
+  assert.equal(telegramReply(msg,{...route,accountId:'other'},()=>cfg,{},undefined,cfg),undefined);
+  policy.dmPolicy='disabled';assert.equal(source.current(),false);
+  policy.dmPolicy='allowlist';policy.allowFrom=[];assert.equal(source.current(),false);
+  policy.allowFrom=['accessGroup:members'];
+  cfg.accessGroups={members:{type:'message.senders',members:{telegram:['123']}}};
+  const member=telegramReply(msg,route,()=>cfg,{},undefined,cfg);
+  assert.ok(member.current());
+  cfg.accessGroups.members.members.telegram=[];
+  assert.equal(member.current(),false);
+  const group={...msg,chat:{id:-1001,type:'supergroup'},message_thread_id:999};
+  match.peer={kind:'group',id:'-1001'};
+  policy.groupPolicy='open';
+  for(const [spec,params] of [[{scope:'forum',id:1},{}],[{scope:'forum',id:34},{message_thread_id:34}],
+    [{scope:'direct-messages',id:12},{direct_messages_topic_id:12}]]){
+    let options;
+    const api={async sendPhoto(chat,file,opts){options=opts;return {chat:{id:chat},photo:[{}],message_id:15,
+      message_thread_id:params.message_thread_id,direct_messages_topic:{topic_id:params.direct_messages_topic_id}}}};
+    const reply=telegramReply(group,route,()=>cfg,api,threadParams(spec),cfg);
+    assert.ok(await reply.send([{data:Buffer.from('fixture'),caption:'example'}]));
+    assert.deepEqual(options,{...params,caption:'example'});
+  }
+});
+
 test('spooled owner controls, Telegram Reply through all three agents and calendar deduplication',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'gateway-'));
   t.after(()=>{delete process.env.PANTHEON_PROFILE_FILE;rmSync(dir,{recursive:true,force:true});});
@@ -310,7 +343,7 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const saveInventory=()=>writeFileSync(join(dir,'connections.json'),JSON.stringify(inventory),{mode:0o600});
   saveInventory();
   const cfg={commands:{ownerAllowFrom:['telegram:123']},agents:{entries:{zeus:{default:true},main:{},seneca:{}}},
-    bindings:[{agentId:'zeus',match:{channel:'telegram',accountId:'default'}}],
+    bindings:[{agentId:'zeus',match:{channel:'telegram',peer:{kind:'direct',id:'123'}}}],
     session:{},channels:{telegram:{allowFrom:['123'],dmPolicy:'allowlist'}}};
   if(december && process.env.PANTHEON_FIXTURE_SHARED==='1') {
     cfg.agents.entries.hestia={workspace:join(dir,'workspace-hestia'),tools:{allow:['hestia']}};
@@ -329,7 +362,9 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   setRuntime(createRuntime());
   const message={message_id:1234,date:Math.floor(Date.now()/1000),chat:{type:'private',id:123},from:{id:123,is_bot:false,first_name:'Test'},text:'Подписки'};
   const prompts=[],responses=[];
+  const pictures=[];
   const bot={api:{getChat:async()=>({}),answerCallbackQuery:async()=>true,editMessageReplyMarkup:async()=>true,
+    async sendPhoto(chat,file,options){pictures.push({chat,file,options});return {chat:{id:chat},message_id:901,photo:[{}]};},
     async sendMessage(id,text,opts){assert.equal(id,123);if(opts?.reply_markup)prompts.push(opts.reply_markup.inline_keyboard);else responses.push(text);return {message_id:55};}}};
   const ingress=async(message,allMedia=[],opts={},replyMedia=[])=> (await buildTelegramMessageContext({
     primaryCtx:synthetic({message,update:{update_id:message.message_id,message},me:{id:999,username:'fixture'},getFile(){}},normalizeForum(message,false)),
@@ -339,6 +374,7 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
     historyLimit:0,dmHistoryLimit:0,ackReactionScope:'off',logger:console,resolveGroupActivation:async()=>false,
     resolveGroupRequireMention:()=>false,resolveTelegramGroupConfig:()=>({}),sendChatActionHandler:{sendChatAction:async()=>{}}})).ctxPayload;
   const ctx=await ingress(message);
+  if(december)assert.ok(ctx[Symbol.for('pantheon.image.reply')]);
   assert.equal(ctx.SessionKey,'agent:zeus:main');
   assert.equal(ctx[Symbol.for('pantheon.telegram.origin')]?.message.message_id,1234);
   const effective=ctx[Symbol.for('pantheon.telegram.origin')].effective;
@@ -567,6 +603,40 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const getReplyFromConfig=december?(await load('get-reply-j5D7YrnK.mjs')).t:
     (await (await load('dispatch-from-config.runtime.js')).r()).getReplyFromConfig;
   const {n:readTerminalOutcome}=await load('agent-run-terminal-outcome-BOQC0T2X.mjs');
+  if(december){
+    const originalFetch=globalThis.fetch;
+    const fetch=t.mock.method(globalThis,'fetch',async(url,...args)=>{
+      if(String(url).startsWith('https://commons.wikimedia.org/'))return Response.json({query:{pages:[{
+        title:'File:Rice.jpg',imageinfo:[{mime:'image/jpeg',thumburl:'https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Rice.jpg/1280px-Rice.jpg'}]}]}});
+      if(String(url).startsWith('https://upload.wikimedia.org/'))return new Response(Buffer.from([255,216,255,1,255,217]),{headers:{'content-type':'image/jpeg'}});
+      return originalFetch(url,...args);
+    });
+    action={id:'image_reply',args:{subject:'fried rice'}};
+    ownerOutput='NO_REPLY';
+    await dispatch({ctx:await ingress({...message,message_id:1239,text:'Скинь фото риса'}),cfg,
+      dispatcher:{getQueuedCounts:counts,getFailedCounts:counts,waitForIdle:async()=>{},sendFinalReply(payload){replies.push(payload.text);return true;}}});
+    assert.equal(pictures.length,1,JSON.stringify(requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')));
+    assert.equal(pictures[0].chat,123);
+    assert.match(pictures[0].options.caption,/File:Rice.jpg/);
+    const source=await ingress({...message,message_id:1240,text:'Покажи фото риса'});
+    const send=sender({senderIsOwner:true,pantheonImageReply:source[Symbol.for('pantheon.image.reply')]});
+    const {calls}=await send('seneca','Покажи фото риса');
+    const {inputProvenance,sessionKey}=calls[0];
+    const {prompt}=await receiver(calls[0]);
+    const {agentId,sessionId}=sessions.get(sessionKey),runId=randomUUID();
+    const {t:makeRecorder}=await load('user-turn-transcript-DgrnXALb.mjs');
+    const recorder=makeRecorder({input:{text:prompt,provenance:inputProvenance}});
+    await recorder.persistApproved({target:{agentId,sessionId,sessionKey,config:cfg,cwd:dir,storePath:join(dir,agentId,'sessions.json')}});
+    action={id:'image_reply',args:{subject:'fried rice'}};
+    const result=await run({agentId,sessionId,sessionKey,runId,sessionPersistence:'detached',workspaceDir:dir,config:cfg,
+      provider:'stale',model:'other',thinkLevel:'low',senderIsOwner:true,terminalReplyExpectation:'required',
+      toolsAllow:['message','image_reply'],preparedRunAdmission:admit(cfg,runId,agentId,'fixture'),timeoutMs:30000,
+      prompt,messageProvider:'telegram',inputProvenance,userTurnTranscriptRecorder:recorder});
+    fetch.mock.restore();
+    assert.equal(pictures.length,2,JSON.stringify(requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')));
+    assert.equal(result.meta.terminalReplyKind,'silent-empty',JSON.stringify(result.payloads));
+    assert.equal((await repliesFor(result,undefined,{agentId,inputProvenance})).completion.outcome,'silent');
+  }
   for(const [index,{output,reply,handoff,throwsAfterAcceptance,photo}] of ownerCases.entries()) {
     ownerOutput=output;
     admission=handoff;
@@ -584,7 +654,10 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
         sendFinalReply(payload){finals.push(payload.text);return true;}}});
     if(!handoff)assert.equal(requests.length-beforeTurns,1,JSON.stringify(finals));
     assert.equal(dispatched.length-beforeHandoffs,handoff?1:0);
-    if(handoff)assert.equal(dispatched[beforeHandoffs].sessionKey,'agent:seneca:main');
+    if(handoff){
+      assert.equal(dispatched[beforeHandoffs].sessionKey,'agent:seneca:main');
+      if(december)assert.ok(dispatched[beforeHandoffs].inputProvenance.imageReplyId);
+    }
     if(photo) {
       const request=dispatched[beforeHandoffs];
       assert.equal(request.inputProvenance.telegramInstructionId,String(1241+index));

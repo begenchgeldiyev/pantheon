@@ -9,6 +9,10 @@ Use `sessions_send` with:
 
 After a non-error submission, end with exactly `NO_REPLY` so only the specialist answers. Submission proves neither processing nor delivery. On a submission error in the owner's private Telegram chat, follow **Confirmed task failure** in `AGENTS.md`. If the conditions for a warning are not met, end with exactly `NO_REPLY`; do not resend the hand-off. Elsewhere, report submission errors or uncertainty plainly without claiming success or blindly resending.
 
+## Image replies
+
+When answering directly, use `image_reply` for a requested or useful example. Give only a public subject, never private context. Use `generate:true` only on an explicit request to draw. If no photo is available, say so; never substitute generation. After `accepted`, end with `NO_REPLY`. Never retry an uncertain send.
+
 ## Native photos
 
 Follow the existing routing. Use native photos only after separately approved activation of the staged runtime ([ADR 0009](../../docs/adr/0009-native-image-input.md)). The runtime binds validated photos from the current Telegram owner turn in order, separately from the verbatim caption. Never select photos or supply their paths or IDs. Text is not an attachment source.

@@ -6,7 +6,7 @@ import {Bridge,helper,operations,type Settings} from './bridge.ts';
 import {active} from './admission.ts';
 import {prepareMedia,voiceReply,type MediaContext} from './media.ts';
 import {deliver} from './outbound.ts';
-import {Providers,privateText} from './providers.ts';
+import {Providers,privateText,type Photo} from './providers.ts';
 import {startScheduler,tick} from './scheduler.ts';
 import type {Data,Result,TrustedTurn} from './contracts.ts';
 import {containsLink,type Evidence,type PublicCriteria,type Research} from './research.ts';
@@ -23,11 +23,11 @@ type Context={runId?:string;sessionKey?:string;agentId?:string};
 type Message=Record<string,any>;
 type Entry={turn:TrustedTurn;msg:Message;research?:Research};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;
-  lookup?:AbortController;evidence?:Evidence;failed?:boolean};
+  lookup?:AbortController;evidence?:Evidence;failed?:boolean;photos?:Photo[];generated?:boolean};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
-const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','reaction','suggest'];
+const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest'];
 const guidance=`Действуй только в текущей теме. Время — секунды Unix. Местное время переводи через clock {local:YYYY-MM-DDTHH:mm:ss,zone:Asia/Tomsk или зона места}.
 Вызывай hestia с op и args. При изменении укажи ref и revision из результата. context {} — общие факты.
 calendar.list, budget.list и watch.list {offset?:число} — общие записи, next — следующая страница. Для подтверждения повтори точные op и args из proposal.
@@ -36,6 +36,7 @@ calendar.busy {start,end}, create {start,end,zone,title,kind:cinema/restaurant/b
 reminder.create {at,text}, list {}, change {ref,revision,at,text}, cancel {ref,revision}, rules {ref,revision,offsets:секунды до события[]}. Не ставь напоминание по брони до подтверждения.
 budget.add {completed:true,date:YYYY-MM-DD,currency:ISO,amount:строка,category,purpose,payer:ID или null,trip?,lines?:[{amount,category}],rate?:фактический курс строкой,distinct?:подтверждённые ref[]}. correct — поля и ref,revision; delete — ref,revision. totals {start?,end?,category?,payer?,trip?,limit?:копейки}.
 search {kind:flights/concert/hotel/series/film/food/travel/general,subjects:ключи каталога[],month?:YYYY-MM}. watch.start {criteria:как search,threshold:число или null,once:boolean,deadline,cadence?}, change {ref,revision,cadence}, stop {ref,revision}.
+photo {subject:ключ каталога,count?:1–3,generate?:true} — приложить к ответу фото из интернета, в том числе по своей инициативе, если полезно. Для «Скинь фотографию ужина» выбери предложенное в этой теме блюдо, например fried_rice. Это пример, а не снимок вашего ужина. Если неясно, уточни. generate:true — только по прямой просьбе нарисовать, один рисунок. Подпись и источник добавятся автоматически. Если нужен только снимок, заверши NO_REPLY. Не заявляй о доставке.
 Для разовой проверки вызови search. В ответе опирайся только на полученные факты. Ссылки добавятся автоматически. После получения источников не вызывай инструменты.
 Наблюдения — только по просьбе участника. Порог в целых рублях за перелёт, билет, ночь или всё проживание согласно каталогу. Для вышедшей серии threshold:null. При неоднозначности уточни условия.
 suggest {reason:release/anniversary/opening/shared-interest,subject:ключ,occasion:ключ,expires,text} — уместная инициатива в этой теме. reaction {emoji} вместо текста. Для молчания NO_REPLY.
@@ -101,6 +102,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   // OpenClaw rewrites plugin imports through its TS loader. Use Node's native
   // module cache so scheduled checks see the gateway's live config and revocations.
   const {scheduledResearch,scheduledCurrent,scheduledAuthority}=createRequire(boundary)(boundary);
+  const {imageRequest,illustrate,meals}=createRequire(boundary)('./pantheon-image-reply.mjs');
   if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
       !provided&&(process.env.PANTHEON_RESEARCH_PROVIDER!=='groq'||!process.env.PANTHEON_RESEARCH_KEY||!process.env.CLIPROXY_API_KEY)))
@@ -141,7 +143,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       runs.set(id,{entry,media,timer,ready:false});
       const input={actor:turn.origin.actor,date:msg.date,text:msg.text??msg.caption??'',attachment:!!media,originalVoice};
       const result=await agent.run({sessionKey:turn.sessionKey,message:JSON.stringify(input),deliver:false,idempotencyKey:id,
-        extraSystemPrompt:guidance+`\nУчастники: ${settings.pair.join(', ')}. Каталог: ${JSON.stringify(settings.terms)}`});
+        extraSystemPrompt:guidance+`\nУчастники: ${settings.pair.join(', ')}. Каталог: ${JSON.stringify(settings.terms)}. Дополнительно для photo: ${JSON.stringify(meals)}`});
       if(result.runId!==id || result.sessionKey!==turn.sessionKey)finish(id);
     } catch {finish(id)}
     finally {for(const e of entries)if(e!==entry||!runs.has(id))bridge.close(e.turn)}
@@ -197,8 +199,20 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const {turn,msg}=run.entry;
     if(!run.ready||!input||Object.keys(input).some(k=>!['op','args'].includes(k))||!ops.includes(input.op)||
         !input.args||Object.getPrototypeOf(input.args)!==Object.prototype||!await bridge.current(turn,run.entry.research)||
-        find(ctx)!==run||run.lookup||run.evidence||run.failed)return denied;
+        find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
     const {op,args}=input;
+    if(op==='photo'){
+      const input=imageRequest(args,msg,settings.terms);
+      if(!input)return denied;
+      const lookup=run.lookup=new AbortController();
+      const current=async()=>!lookup.signal.aborted&&await bridge.current(turn,run.entry.research)&&find(ctx)===run;
+      try{
+        run.generated=input.generate;
+        run.photos=await illustrate(input,current);
+        if(!await current())return denied;
+        return run.photos?.length?{status:'ok',data:{attached:run.photos.length}}:{status:'failed',data:{}};
+      }finally{delete run.lookup}
+    }
     if(op==='reaction')return deliver(turn.origin,[{kind:'reaction',emoji:args.emoji}],io);
     if(op==='search'){
       const lookup=run.lookup=new AbortController();
@@ -234,17 +248,20 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const {turn,msg}=run.entry;
     try {
       if(!run.ready||run.lookup||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return;
-      if(!event.success&&!run.failed)return;
+      if(!event.success&&!run.failed&&!run.photos)return;
       let text=run.failed?'Не удалось проверить информацию по источникам.':answer(event.messages);
+      if(run.photos&&!run.photos.length)text=run.generated?'Не удалось создать изображение.':'Не нашла подходящего фото.';
       if(run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
-      if(!text||['NO_REPLY','REPLY_SKIP'].includes(text))return;
+      if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
+      if(!text&&!run.photos?.length)return;
       const voice=!!msg.voice||/ответь голосом|голосовое сообщение/iu.test(msg.text??'');
       let audio:Buffer|undefined;
-      const parts=await voiceReply(voice,text,voice&&(run.evidence||/https?:|\n|\d/.test(text))?text:'',async value=>{
+      const parts=text?await voiceReply(voice,text,voice&&(run.evidence||/https?:|\n|\d/.test(text))?text:'',async value=>{
         if(!await bridge.current(turn,run.entry.research)||find(ctx)!==run)throw Error('Closed turn');
         audio=await provider.synthesize(value);return randomUUID();
-      });
+      }):[];
+      if(run.photos?.length)parts.unshift({kind:'photo',ref:randomUUID()});
       for(const {url} of run.evidence?.sources??[]){
         const last=parts.at(-1);
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
@@ -252,7 +269,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       }
       await deliver(turn.origin,parts,bridge.delivery(async(target,part)=>{
         if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return 'failed';
-        return provider.send(target,part,part.kind==='voice'?audio:undefined);
+        return provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
       }));
     } finally {finish(ctx.runId!)}
   }

@@ -282,9 +282,16 @@ export async function answer(question: string, read: Read, prior?: Context) {
       );
     if (!r.rows?.length) lines.push("Нет закрытых дней.");
   } else {
-    const main = await read({ report: "summary", from, to });
-    const projects = main.ranking?.filter((p) => /^\/projects\/\d+$/.test(p.path)) ?? [];
-    if (/github|гитхаб/.test(text) && /из них|по нему|этого проекта/.test(text)) {
+    const projectFollowUp = /github|гитхаб/.test(text) && /из них|по нему|этого проекта/.test(text);
+    const compare = !projectFollowUp && /сравн|относительно/.test(text);
+    const duration = 1 + (Date.parse(to) - Date.parse(from)) / day;
+    const prev = compare ? { from: shift(from, -duration), to: shift(from, -1) } : undefined;
+    const [main, previous] = await Promise.all([
+      read({ report: "summary", from, to }),
+      prev && read({ report: "summary", ...prev }),
+    ]);
+    if (projectFollowUp) {
+      const projects = main.ranking?.filter((p) => /^\/projects\/\d+$/.test(p.path)) ?? [];
       next.project = prior?.project;
       const project = projects.find((p) => p.path === next.project);
       const stats = main.observed?.pages?.find((p) => p.path === next.project);
@@ -299,10 +306,7 @@ export async function answer(question: string, read: Read, prior?: Context) {
     }
     const focus = text + " " + (subject ?? "");
     lines.push(overview(focus, main, next));
-    if (/сравн|относительно/.test(text)) {
-      const duration = 1 + (Date.parse(to) - Date.parse(from)) / day;
-      const prev = { from: shift(from, -duration), to: shift(from, -1) };
-      const previous = await read({ report: "summary", ...prev });
+    if (prev && previous) {
       if (main.visitors == null || previous.visitors == null)
         lines.push("Нет сопоставимых полных данных за оба периода.");
       else lines.push(`Предыдущий период ${prev.from} — ${prev.to}`, overview(focus, previous));

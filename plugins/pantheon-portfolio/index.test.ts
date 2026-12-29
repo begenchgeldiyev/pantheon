@@ -4,6 +4,28 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OwnerReports, privateRetryLedger, webhook } from "./index";
+import { answer, type Query } from "./queries";
+
+test("comparison starts both periods together and renders the current period first", async () => {
+  const current = Promise.withResolvers<{ visitors: number }>();
+  const calls: Query[] = [];
+  const read = async (q: Query) => {
+    calls.push(q);
+    return q.from === "2026-12-01" ? current.promise : { visitors: 12 };
+  };
+  const pending = answer("Сравни посещаемость 2026-12-01 2026-12-03", read);
+  expect(calls).toEqual([
+    { report: "summary", from: "2026-12-01", to: "2026-12-03" },
+    { report: "summary", from: "2026-11-28", to: "2026-11-30" },
+  ]);
+  current.resolve({ visitors: 25 });
+  const { text, next } = await pending;
+  expect(text).toMatch(/Посетители — 25.*Предыдущий период.*Посетители — 12/s);
+  calls.length = 0;
+  await answer("Сравни переходы на GitHub по нему", read, next);
+  expect(calls).toHaveLength(1);
+});
+
 const owner = "12345";
 const sent: [string, string, string][] = [];
 const sendPrivate = async (account: string, chat: string, text: string) => {

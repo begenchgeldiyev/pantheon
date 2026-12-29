@@ -1,22 +1,21 @@
 """One authenticated gateway request per process. Never accept a tool envelope directly."""
-from base64 import b64decode
 from contextlib import closing
-from io import BytesIO
 import json
 import os
 from pathlib import Path
 import secrets
 import select
-import subprocess
 import sys
 import time
 
-from . import hestia_access as access, hestia_budget as budget, hestia_calendar as calendar
-from . import hestia_jobs as jobs, hestia_media as media, hestia_memory as memory
-from . import hestia_state as state, hestia_watches as watches
+# Every access check starts a fresh process. Load tool dependencies only for
+# the actions that use them; setup still checks the full installation.
+from . import hestia_access as access, hestia_calendar as calendar, hestia_memory as memory, hestia_state as state
 
 
 def hermes(request):
+    import subprocess
+
     path = Path.home()/'hermes-calendar/pantheon-hermes-calendar'
     raw = subprocess.check_output([path], input=json.dumps(request).encode(), timeout=45,
                                   stderr=subprocess.DEVNULL)
@@ -32,9 +31,10 @@ def route(db, scope, source, now):
         return None
     if 'scope' in source:
         if source['scope'] == scope:
+            from . import hestia_jobs as jobs
             return jobs.resolve(db, source, now)
     elif (access._scope(source) == key and source['actor'] in grant['pair'] and
-          jobs._open(db, key, source['topic']) and state.receipt(db, admission(source)) == calendar.result('ok')):
+          memory.is_open(db, scope, source['topic']) and state.receipt(db, admission(source)) == calendar.result('ok')):
         return dict(scope, topic=source['topic'], epoch=grant['epoch'], open=True, current=True)
 
 
@@ -65,8 +65,10 @@ def output(db, scope, request, now):
                 return 'claimed'
             return state.receipt(db, cmd)
         state.submit_in_transaction(db, cmd)
-        if 'scope' in source and not jobs.submit(db, source, now):
-            raise ValueError('stale batch')
+        if 'scope' in source:
+            from . import hestia_jobs as jobs
+            if not jobs.submit(db, source, now):
+                raise ValueError('stale batch')
         return True
 
 
@@ -111,6 +113,7 @@ def invoke(db, scope, request, now):
     if op in ('calendar.list','budget.list','watch.list'):
         return listing(db, scope, src, op, args, now)
     if op == 'clock':
+        from . import hestia_jobs as jobs
         state._fields(args, 'local zone')
         return calendar.result('ok', instant=jobs.local(args['local'], args['zone']))
     if op.startswith('memory.'):
@@ -118,12 +121,15 @@ def invoke(db, scope, request, now):
     if op.startswith('calendar.'):
         return calendar.calendar(db, cmd, hermes)
     if op.startswith('reminder.'):
+        from . import hestia_jobs as jobs
         return jobs.manual(db, cmd, now)
     if op.startswith('watch.'):
+        from . import hestia_watches as watches
         return watches.manage(db, cmd, now, rule=request.get('rule'))
-    if op == 'budget.totals':
-        return calendar.result('ok', **budget.totals(db, scope, args))
     if op.startswith('budget.'):
+        from . import hestia_budget as budget
+        if op == 'budget.totals':
+            return calendar.result('ok', **budget.totals(db, scope, args))
         return budget.record_purchase(db, cmd, request.get('quote'))
     return memory.DENIED
 
@@ -137,7 +143,12 @@ def _confirm_report():
 def dispatch(db, scope, request):
     action = request['action']
     now = int(time.time())
+    if action in ('setup', 'decode'):
+        from . import hestia_media as media
+    if action in ('setup', 'polls', 'report', 'acceptReport', 'suggest'):
+        from . import hestia_watches as watches
     if action == 'setup':
+        from . import hestia_budget as budget
         media.inventory()
         from PIL import Image  # Verify the decoder is installed before admission.
         if hermes({'action':'prepare'}) != calendar.result('ok'):
@@ -175,7 +186,7 @@ def dispatch(db, scope, request):
         with state.write(db):
             saved = memory._active(db, access._scope(scope))
             if (not saved or access._scope(src) != access._scope(scope) or saved['epoch'] != src['epoch'] or
-                    src['actor'] not in saved['pair'] or not jobs._open(db, access._scope(scope), src['topic']) or
+                    src['actor'] not in saved['pair'] or not memory.is_open(db, scope, src['topic']) or
                     state.claim_in_transaction(db, cmd) != 'claimed'):
                 return False
             state.settle_in_transaction(db, cmd, calendar.result('ok'))
@@ -187,8 +198,11 @@ def dispatch(db, scope, request):
     if action == 'invoke':
         return invoke(db, scope, request, now)
     if action == 'decode' and route(db, scope, request['source'], now):
+        from base64 import b64decode
+        from io import BytesIO
         return media.extract(BytesIO(b64decode(request['data'], validate=True)),dict(media.MAXIMUM,mime=request['mime']))
     if action == 'due':
+        from . import hestia_jobs as jobs
         return jobs.due(db, scope, now)
     if action == 'polls':
         return watches.polls(db, scope, now)
@@ -199,7 +213,7 @@ def dispatch(db, scope, request):
                          ' AND ref=? AND revision=? AND lease=? AND deadline>? AND stopped=0',
                          (*key,src['job'],src['revision'],src['occurrence'],now)).fetchone()
         return bool(row and scope == src['scope'] and memory._active(db,key) and grant['epoch']==src['epoch'] and
-                    0<=now-src['occurrence']<120 and jobs._open(db,key,row[0]))
+                    0<=now-src['occurrence']<120 and memory.is_open(db, scope, row[0]))
     if action in ('report','acceptReport') and request['source']['scope'] == scope:
         return watches.observe_watch(db, request['source'], request['observation'], now, preview=action=='report',
                                      confirm=_confirm_report,authority=request.get('authority'))

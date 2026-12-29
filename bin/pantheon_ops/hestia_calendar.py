@@ -11,8 +11,7 @@ else:
     import hestia_state as state
 
 
-def result(status, **data):
-    return dict(status=status,data=data)
+result = state.outcome
 
 
 def init(db):

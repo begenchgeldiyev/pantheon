@@ -87,6 +87,24 @@ test('discovery and hiding do not switch models or leak untracked quotas',async(
   } finally {f.cleanup();}
 });
 
+test('household switch verifies each distinct effort once before and once during publication',async()=>{
+  const f=fixture();
+  try {
+    const checks:string[]=[];
+    const controls=new Controls(f.file,()=>f.rows,async(_,p)=>{
+      checks.push(`${f.read().switching?'during':'before'}:${p.effort}`);
+      return true;
+    });
+    const switchAll=(id:string)=>controls.command('Переведи всех на GPT Personal',id,f.owner,async()=>'',async()=>'',()=>true);
+    await switchAll('10');
+    expect(checks).toEqual(['before:high','during:high']);
+    await f.run('Зевс, поставь себе medium');
+    checks.length=0;
+    await switchAll('11');
+    expect(checks).toEqual(['before:medium','before:high','during:medium','during:high']);
+  } finally {f.cleanup();}
+});
+
 test('agent and household switches verify exact connection and roll back failed readback',async()=>{
   let fail=false; const f=fixture(()=>{if(fail && f.read().profiles.main.connectionId==='id0') throw Error('private');});
   try {

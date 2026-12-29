@@ -75,6 +75,10 @@ def lookup(db, scope, topic_id):
         return {'topic':topic_id,'name':row[0],'open':bool(row[1])}
 
 
+def is_open(db, scope, topic_id):
+    return bool((lookup(db, scope, topic_id) or {}).get('open'))
+
+
 def facts(db, scope):
     key = (scope['account'],scope['forum'])
     with state.write(db):

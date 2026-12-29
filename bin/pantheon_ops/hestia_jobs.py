@@ -133,7 +133,7 @@ def sync_event(db,previous,current,*,notice=None):
 
 
 def _open(db,key,topic):
-    return bool((memory.lookup(db,dict(account=key[0],forum=key[1]),topic) or {}).get('open'))
+    return memory.is_open(db,dict(account=key[0],forum=key[1]),topic)
 
 
 def _fenced(db,key,plan):

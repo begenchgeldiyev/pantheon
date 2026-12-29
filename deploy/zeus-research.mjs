@@ -132,21 +132,33 @@ async function duckDuckGoSources(query,check,guard){
     // Apply the same public citation URL policy before opening any link.
     links.push({url,title:url,snippet:url});
   }}).end(html);
+  // Overlap hosts, never hit one host twice at once or reorder citations.
+  const ranked=guard.sourcesFor(links).slice(0,3);
+  const hosts=Map.groupBy(ranked.entries(),([,{url}])=>new URL(url).hostname);
   const pages=[];
-  for(const {url} of guard.sourcesFor(links).slice(0,3)){
-    await check();
-    let page;
-    try{page=await publicHtml(url,check,guard.signal);}
-    catch(error){
-      if(error instanceof ResearchDenied)throw error;
-      await check();
-      continue; // An unreachable result is not evidence. Never retry its URL.
-    }
-    if(!page)continue;
-    const content=await extract({html:page,extractMode:'text'});
-    if(content?.title&&content.text!==content.title)
-      pages.push({url,title:content.title,snippet:content.text.replace(/\s+/g,' ').trim()});
+  const stop=new AbortController();
+  const signal=AbortSignal.any([guard.signal,stop.signal]);
+  async function current(){
+    signal.throwIfAborted();
+    try{await check();}
+    catch(error){stop.abort(error);throw error;}
+    signal.throwIfAborted();
   }
+  await Promise.all([...hosts.values()].map(async group=>{
+    for(const [rank,{url}] of group){
+      let page;
+      try{page=await publicHtml(url,current,signal);}
+      catch(error){
+        if(error instanceof ResearchDenied)throw error;
+        await current();
+        continue; // An unreachable result is not evidence. Never retry its URL.
+      }
+      if(!page)continue;
+      const content=await extract({html:page,extractMode:'text'});
+      if(content?.title&&content.text!==content.title)
+        pages[rank]={url,title:content.title,snippet:content.text.replace(/\s+/g,' ').trim()};
+    }
+  })).finally(()=>stop.abort());
   return guard.sourcesFor(pages);
 }
 

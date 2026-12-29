@@ -272,7 +272,7 @@ export class OwnerReports {
       } else {
         const result = await answer(
           item.text,
-          (q) => {
+          async (q) => {
             if (!valid()) throw Error("Expired");
             return this.lookup(q);
           },

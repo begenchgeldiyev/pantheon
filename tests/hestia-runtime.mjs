@@ -645,6 +645,50 @@ test('DuckDuckGo Lite: Zeus reads public pages without a search key, snippets, c
   assert.equal(await f.ask(),null);assert.equal(f.bodies.length,4);
 });
 
+test('DuckDuckGo Lite: different hosts overlap, same host waits and citations follow rank',async t=>{
+  const f=await researchFixture(t,shared);
+  f.publicWeb=true;
+  process.env.PANTHEON_RESEARCH_PROVIDER='duckduckgo';
+  const urls=['https://museum.example.org/first','https://museum.example.org/next','https://city.example.org/info'];
+  const results=urls.map(url=>`<a class="result-link" href="${url}">link</a>`).join('');
+  const reply=html=>new Response(html,{headers:{'content-type':'text/html'}});
+  f.text=JSON.stringify({answer:'В 10',citations:[0,1,2]});
+  for(const revoke of [false,true]){
+    const started=Promise.withResolvers(),release=Promise.withResolvers();
+    const opened=[];
+    let cancelledWhileReading=false;
+    f.fetch=async (url,{signal})=>{
+      if(url.startsWith('https://lite.duckduckgo.com/'))return reply(results);
+      opened.push(url);
+      if(url===urls[0]){
+        started.resolve();
+        signal.addEventListener('abort',()=>release.resolve(true),{once:true});
+        cancelledWhileReading=await release.promise;
+      }else if(url===urls[2]){
+        await started.promise;
+        if(revoke)f.allowed=false;
+        else release.resolve();
+      }
+      return reply('<title>Музей</title><p>Открыт с 10</p>');
+    };
+    const lookup=f.ask();
+    await started.promise;
+    const timeout=setTimeout(release.resolve,2000);
+    const result=await lookup;
+    clearTimeout(timeout);
+    assert.deepEqual(opened.slice(0,2).sort(),[urls[0],urls[2]].sort());
+    if(revoke){
+      assert.equal(cancelledWhileReading,true);
+      assert.equal(result,null);
+      assert.equal(opened.length,2);
+    }else{
+      assert.equal(opened[2],urls[1]);
+      assert.deepEqual(result?.sources.map(s=>s.url),urls);
+    }
+    assert.equal(f.bodies.length,1);
+  }
+});
+
 test('DuckDuckGo Lite: failed pages cannot replace evidence or trigger retries, and revocation stops the next page',async t=>{
   const f=await researchFixture(t,shared);
   f.publicWeb=true;

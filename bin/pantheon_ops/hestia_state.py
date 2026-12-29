@@ -153,6 +153,10 @@ def command(value: dict) -> dict:
     return value
 
 
+def outcome(status, **data):
+    return dict(status=status, data=data)
+
+
 def result(value: dict) -> dict:
     _fields(value, 'status data')
     _require(value['status'] in STATUSES and type(value['data']) is dict)

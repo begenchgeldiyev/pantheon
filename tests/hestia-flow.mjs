@@ -750,10 +750,10 @@ test('dinner follow-up produces one receipted photo in the same topic; misses re
   t.mock.method(globalThis,'fetch',async url=>{
     if(url.startsWith('https://upload.wikimedia.org/'))return new Response(data,{headers:{'content-type':'image/jpeg'}});
     queries.push(url);
-    return Response.json({query:{pages:queries.length===1?[{title:'File:Rice.jpg',imageinfo:[{mime:'image/jpeg',
+    return Response.json({query:{pages:queries.length!==2?[{title:'File:Rice.jpg',imageinfo:[{mime:'image/jpeg',
       thumburl:'https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Rice.jpg/1280px-Rice.jpg'}]}]:[]}});
   });
-  for(const id of [210,211]){
+  for(const id of [210,211,212]){
     await incoming('test',update(id,'Скинь фотографию ужина',22));await gateway.idle();
     const {sessionKey,idempotencyKey:runId,extraSystemPrompt}=requests.at(-1);
     assert.match(extraSystemPrompt,/fried_rice/);
@@ -763,13 +763,14 @@ test('dinner follow-up produces one receipted photo in the same topic; misses re
     const call=async args=>JSON.parse((await tool.execute('test',{op:'photo',args})).content[0].text);
     assert.equal((await call({subject:'fried_rice',generate:true})).status,'denied');
     assert.equal((await call({subject:'private-canary'})).status,'denied');
-    assert.equal((await call({subject:'fried_rice'})).status,id===210?'ok':'failed');
+    assert.equal((await call({subject:'fried_rice'})).status,id===211?'failed':'ok');
     assert.equal((await call({subject:'fried_rice'})).status,'denied');
-    await gateway.end({success:true,runId,messages:[{role:'assistant',content:'NO_REPLY'}]},ctx);
+    await gateway.end({success:id!==212,runId,messages:[{role:'assistant',content:'NO_REPLY',stopReason:id===212?'aborted':'stop'}]},ctx);
     assert.deepEqual(states.splice(0),['👀','🤔','⚡',''].map(emoji=>[String(id),emoji]));
   }
-  assert.equal(queries.length,2);
-  assert.equal(sent.length,2);
+  assert.equal(queries.length,3);
+  assert.equal(sent.length,3);
+  assert.equal(sent[2].part.kind,'photo');assert.equal(sent[2].target.message,'212');
   assert.equal(sent[0].target.topic,'34');assert.equal(sent[0].part.kind,'photo');
   assert.deepEqual(sent[0].photos[0].data,data);assert.match(sent[0].photos[0].caption,/File:Rice.jpg/);
   assert.doesNotMatch(JSON.stringify(sent[0].part),/Rice|data/);

@@ -274,13 +274,16 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     let outcome=aborted||event.pantheonInterrupted||run.timedOut?'cancelled':run.failed||!event.success?'failed':'done';
     try {
       if(!run.ready||run.lookup||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return;
-      if(aborted||!event.success&&!run.failed&&!run.photos)return;
+      if(!event.success&&!run.failed&&!run.photos)return;
       let text=run.failed?'Не удалось проверить информацию по источникам.':answer(event.messages);
       if(run.photos&&!run.photos.length)text=run.generated?'Не удалось создать изображение.':'Не нашла подходящего фото.';
       if(run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
       if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
-      if(!text&&!run.photos?.length){outcome=run.answered?'done':'silent';return}
+      if(!text&&!run.photos?.length){
+        if(outcome==='done'&&!run.answered)outcome='silent';
+        return;
+      }
       const voice=!!msg.voice||/ответь голосом|голосовое сообщение/iu.test(msg.text??'');
       let audio:Buffer|undefined;
       const parts=text?await voiceReply(voice,text,voice&&(run.evidence||/https?:|\n|\d/.test(text))?text:'',async value=>{

@@ -656,15 +656,14 @@ test('DuckDuckGo Lite: different hosts overlap, same host waits and citations fo
   for(const revoke of [false,true]){
     const started=Promise.withResolvers(),release=Promise.withResolvers();
     const opened=[];
-    let firstSignal;
+    let cancelledWhileReading=false;
     f.fetch=async (url,{signal})=>{
       if(url.startsWith('https://lite.duckduckgo.com/'))return reply(results);
       opened.push(url);
       if(url===urls[0]){
-        firstSignal=signal;
         started.resolve();
-        signal.addEventListener('abort',release.resolve,{once:true});
-        await release.promise;
+        signal.addEventListener('abort',()=>release.resolve(true),{once:true});
+        cancelledWhileReading=await release.promise;
       }else if(url===urls[2]){
         await started.promise;
         if(revoke)f.allowed=false;
@@ -679,7 +678,7 @@ test('DuckDuckGo Lite: different hosts overlap, same host waits and citations fo
     clearTimeout(timeout);
     assert.deepEqual(opened.slice(0,2).sort(),[urls[0],urls[2]].sort());
     if(revoke){
-      assert.equal(firstSignal.aborted,true);
+      assert.equal(cancelledWhileReading,true);
       assert.equal(result,null);
       assert.equal(opened.length,2);
     }else{

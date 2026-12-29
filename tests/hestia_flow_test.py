@@ -37,7 +37,8 @@ class AccessProcessTest(unittest.TestCase):
             tools = [line.split()[-1] for line in proc.stderr.splitlines() if 'pantheon_ops.hestia_' in line]
             self.assertIn('pantheon_ops.hestia_bridge', tools)
             self.assertFalse(set(tools) & {'pantheon_ops.hestia_media', 'pantheon_ops.hestia_budget',
-                                          'pantheon_ops.hestia_watches'})
+                                          'pantheon_ops.hestia_watches', 'pantheon_ops.hestia_calendar',
+                                          'pantheon_ops.hestia_jobs'})
             return json.loads(proc.stdout)
 
         self.assertEqual(call('grant'), grant)

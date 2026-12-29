@@ -10,7 +10,7 @@ import time
 
 # Every access check starts a fresh process. Load tool dependencies only for
 # the actions that use them; setup still checks the full installation.
-from . import hestia_access as access, hestia_calendar as calendar, hestia_memory as memory, hestia_state as state
+from . import hestia_access as access, hestia_memory as memory, hestia_state as state
 
 
 def hermes(request):
@@ -34,7 +34,7 @@ def route(db, scope, source, now):
             from . import hestia_jobs as jobs
             return jobs.resolve(db, source, now)
     elif (access._scope(source) == key and source['actor'] in grant['pair'] and
-          memory.is_open(db, scope, source['topic']) and state.receipt(db, admission(source)) == calendar.result('ok')):
+          memory.is_open(db, scope, source['topic']) and state.receipt(db, admission(source)) == state.outcome('ok')):
         return dict(scope, topic=source['topic'], epoch=grant['epoch'], open=True, current=True)
 
 
@@ -100,7 +100,7 @@ def listing(db, scope, src, op, args, now):
                 item = json.loads(detail)
                 items.append(dict(ref=ref, revision=rev, amount=item['input']['amount'], **{
                     k:item[k] for k in ('date','purpose','category','currency','payer','trip','kopecks','rate','rateSource')}))
-        return calendar.result('ok', items=items[:20], next=offset+20 if len(items)>20 else None)
+        return state.outcome('ok', items=items[:20], next=offset+20 if len(items)>20 else None)
 
 
 def invoke(db, scope, request, now):
@@ -109,16 +109,17 @@ def invoke(db, scope, request, now):
     if 'actor' not in src or not route(db, scope, src, now):
         return memory.DENIED
     if op == 'context' and not args:
-        return calendar.result('ok', facts=memory.facts(db, scope))
+        return state.outcome('ok', facts=memory.facts(db, scope))
     if op in ('calendar.list','budget.list','watch.list'):
         return listing(db, scope, src, op, args, now)
     if op == 'clock':
         from . import hestia_jobs as jobs
         state._fields(args, 'local zone')
-        return calendar.result('ok', instant=jobs.local(args['local'], args['zone']))
+        return state.outcome('ok', instant=jobs.local(args['local'], args['zone']))
     if op.startswith('memory.'):
         return memory.remember(db, cmd)
     if op.startswith('calendar.'):
+        from . import hestia_calendar as calendar
         return calendar.calendar(db, cmd, hermes)
     if op.startswith('reminder.'):
         from . import hestia_jobs as jobs
@@ -129,7 +130,7 @@ def invoke(db, scope, request, now):
     if op.startswith('budget.'):
         from . import hestia_budget as budget
         if op == 'budget.totals':
-            return calendar.result('ok', **budget.totals(db, scope, args))
+            return state.outcome('ok', **budget.totals(db, scope, args))
         return budget.record_purchase(db, cmd, request.get('quote'))
     return memory.DENIED
 
@@ -145,13 +146,15 @@ def dispatch(db, scope, request):
     now = int(time.time())
     if action in ('setup', 'decode'):
         from . import hestia_media as media
+    if action in ('setup', 'event', 'reconcile'):
+        from . import hestia_calendar as calendar
     if action in ('setup', 'polls', 'report', 'acceptReport', 'suggest'):
         from . import hestia_watches as watches
     if action == 'setup':
         from . import hestia_budget as budget
         media.inventory()
         from PIL import Image  # Verify the decoder is installed before admission.
-        if hermes({'action':'prepare'}) != calendar.result('ok'):
+        if hermes({'action':'prepare'}) != state.outcome('ok'):
             raise ValueError('missing calendar adapter')
         grant = access.configure(db, scope, pair=request['pair'], bot=request['bot'])
         with state.write(db):
@@ -189,7 +192,7 @@ def dispatch(db, scope, request):
                     src['actor'] not in saved['pair'] or not memory.is_open(db, scope, src['topic']) or
                     state.claim_in_transaction(db, cmd) != 'claimed'):
                 return False
-            state.settle_in_transaction(db, cmd, calendar.result('ok'))
+            state.settle_in_transaction(db, cmd, state.outcome('ok'))
             return True
     if action == 'resolve':
         return route(db, scope, request['source'], now)

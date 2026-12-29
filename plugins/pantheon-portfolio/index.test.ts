@@ -104,6 +104,28 @@ test("owner-only one-shot scope, plain questions and fresh follow-up", async () 
   expect(reads.length).toBe(2);
   expect(reads[0]).not.toEqual(reads[1]);
 });
+test("revocation before the second summary also handles a failed first read", async () => {
+  let active = owner;
+  let reads = 0;
+  const adapter = new OwnerReports(
+    () => active,
+    async () => {
+      reads++;
+      active = "999";
+      throw Error("Unavailable");
+    },
+    "default",
+    sendPrivate,
+    memoryRetryLedger(),
+  );
+  const before = sent.length;
+  const clean = adapter.ingress(update("Сравни посещаемость сайта", 6), ctx);
+  await adapter.dispatch({ content: clean.message.text, isGroup: false, messageId: "6" }, ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(reads).toBe(1);
+  expect(sent).toHaveLength(before);
+});
+
 test("strip structured private content, deny impersonation", async () => {
   const adapter = new OwnerReports(
     () => owner,

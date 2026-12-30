@@ -22,16 +22,19 @@ const boundary='/opt/pantheon/runtime/node/lib/node_modules/openclaw/dist/panthe
 const seconds=()=>Math.floor(Date.now()/1000);
 type Context={runId?:string;sessionKey?:string;agentId?:string};
 type Message=Record<string,any>;
-type Entry={turn:TrustedTurn;msg:Message;research?:Research};
+type IssueRequest=(current:()=>Promise<boolean>,signal:AbortSignal)=>Promise<
+  {status:'created';number:number;url:string}|{status:'unknown'|'rejected'|'denied'|'clarify'|'unavailable'}>;
+type Entry={turn:TrustedTurn;msg:Message;research?:Research;issue?:IssueRequest};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
   lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];generated?:boolean;
-  timedOut?:boolean;answered?:boolean;ending?:boolean;tripResult?:string};
+  issueReply?:string;timedOut?:boolean;answered?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
-const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest'];
+const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest','issue.request'];
 const guidance=`Действуй только в текущей теме. Время — секунды Unix. Местное время переводи через clock {local:YYYY-MM-DDTHH:mm:ss,zone:Asia/Tomsk или зона места}.
+issue.request {} — попроси Зевса создать GitHub Issue в Pantheon только по прямой команде владельца «Заведи issue» с описанием задачи. Ответ с результатом добавится автоматически. При denied объясни ограничение. Никогда не повторяй запрос.
 Вызывай hestia с op и args. При изменении укажи ref и revision из результата. context {} — общие факты.
 calendar.list, budget.list и watch.list {offset?:число} — общие записи, next — следующая страница. Для подтверждения повтори точные op и args из proposal.
 memory.add {subject: ID участника или both,kind: preference/date/place/film/plan/expense/joke,value}, correct {ref,revision,value}, forget {ref,revision}.
@@ -165,14 +168,14 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   function queue(entries:Entry[]){
     const task=launch(entries);pending.add(task);void task.finally(()=>pending.delete(task));
   }
-  async function ingress(account:string,update:Record<string,unknown>,research?:Research){
+  async function ingress(account:string,update:Record<string,unknown>,research?:Research,issue?:IssueRequest){
     try {
       if(stopped)return false;
       const turn=await bridge.admit(account,update);
       if(!turn||stopped)return false;
       const msg=structuredClone(update.message as Message);
       if(!msg.text&&!upload(msg)){bridge.close(turn);return false}
-      const entry={turn,msg,research};
+      const entry={turn,msg,research,issue};
       if(msg.media_group_id && upload(msg)){
         const key=JSON.stringify([turn.sessionKey,turn.origin.actor,turn.origin.epoch,msg.media_group_id]);
         const album=albums.get(key);
@@ -213,7 +216,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const {turn,msg}=run.entry;
     if(!run.ready||!input||Object.keys(input).some(k=>!['op','args'].includes(k))||!ops.includes(input.op)||
         !input.args||Object.getPrototypeOf(input.args)!==Object.prototype||!await bridge.current(turn,run.entry.research)||
-        find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
+        find(ctx)!==run||run.lookup||run.issueReply||run.evidence||run.failed||run.photos)return denied;
     const {op,args}=input;
     if(op==='reaction'){
       await run.status.idle();
@@ -223,6 +226,27 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       return result;
     }
     void run.status.setTool();
+    if(op==='issue.request'){
+      const issue=run.entry.issue;
+      if(!issue||turn.origin.actor!==settings.pair[0]||Object.keys(args).length)return denied;
+      const lookup=run.lookup=new AbortController();
+      const current=async()=>!lookup.signal.aborted&&await bridge.current(turn,run.entry.research)&&find(ctx)===run;
+      try{
+        const result=await issue(current,lookup.signal);
+        if(!await current()||result.status==='denied')return denied;
+        if(result.status==='created'){
+          run.issueReply='Зевс создал Issue #'+result.number+'\n'+result.url;
+          return {status:'ok',data:{number:result.number,url:result.url}};
+        }
+        if(result.status==='clarify'){
+          run.issueReply='Повтори «Заведи issue» и опиши в том же сообщении, что нужно изменить, без личных данных.';
+          return {status:'clarify',data:{}};
+        }
+        run.issueReply=result.status==='unknown'?'Не удалось проверить, создана ли Issue. Проверь GitHub перед повтором.':
+          result.status==='rejected'?'GitHub отклонил создание Issue.':'Сейчас не удалось создать Issue через Зевса.';
+        return {status:result.status==='unknown'?'unknown':'failed',data:{}};
+      }finally{delete run.lookup}
+    }
     if(op==='photo'){
       const input=imageRequest(args,msg,settings.terms);
       if(!input)return denied;
@@ -286,14 +310,14 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     let outcome=aborted||event.pantheonInterrupted||run.timedOut?'cancelled':run.failed||!event.success?'failed':'done';
     try {
       if(!run.ready||run.lookup||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return;
-      if(!event.success&&!run.failed&&!run.photos)return;
-      const flight=run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
+      if(!event.success&&!run.failed&&!run.photos&&!run.issueReply)return;
+      const flight=run.issueReply||run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
       if(flight?.query&&!run.evidence&&!run.failed){
         const result=await act(ctx,run,{op:'search',args:{kind:'flights'}});
         if(result.status!=='ok'&&result.status!=='failed')return;
         if(result.status==='failed')outcome=run.timedOut?'cancelled':'failed';
       }
-      let text=flight?flightReply(flight,run.evidence?.answer):run.failed??answer(event.messages);
+      let text=run.issueReply??(flight?flightReply(flight,run.evidence?.answer):run.failed??answer(event.messages));
       if(run.photos&&!run.photos.length)text=run.generated?'Не удалось создать изображение.':'Не нашла подходящего фото.';
       if(!flight&&run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;

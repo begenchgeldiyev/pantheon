@@ -112,3 +112,29 @@ test('a hand-off can use only its own live source and only once',async()=>{
   expect((await retry.execute('4',{subject:'rice'})).details).toEqual({status:'unknown',ownerHandoff:true});
   expect((await retry.execute('5',{subject:'rice'})).details.status).toBe('denied');
 });
+
+test('only Zeus and the addressed specialist can request an issue for this owner message',async()=>{
+  const {issueTool}=await import('../../deploy/image-reply.mjs');
+  const sessionKey='agent:zeus:main';
+  let live=true,calls=0;
+  const source=bindReply(msg,sessionKey,()=>live,async()=>false);
+  source.issue=async()=>{calls++;return {status:'created',number:1}};
+  const direct={sessionKey,pantheonImageReply:source};
+  expect(issueTool(direct)).toBeDefined();
+  expect(issueTool({...direct,sessionKey:'agent:other:main'})).toBeUndefined();
+  expect(issueTool({...direct,inputProvenance:{kind:'internal_system'}})).toBeUndefined();
+  for(const target of ['agent:main:main','agent:seneca:main']){
+    const turn={sessionKey:target,inputProvenance:{kind:'inter_session',sourceSessionKey:sessionKey,
+      sourceChannel:'telegram',sourceTool:'sessions_send',imageReplyId:delegateReply(source,target)}};
+    const tool=issueTool(turn);
+    expect(tool).toBeDefined();
+    expect(issueTool({...turn,sessionKey:'agent:hestia:main'})).toBeUndefined();
+    expect(issueTool({...turn,inputProvenance:{...turn.inputProvenance,sourceChannel:'other'}})).toBeUndefined();
+    expect((await tool.execute('1',{title:'external'})).details.status).toBe('denied');
+    expect((await tool.execute('2',{})).details.status).toBe('created');
+    live=false;
+    expect((await tool.execute('3',{})).details.status).toBe('denied');
+    live=true;
+  }
+  expect(calls).toBe(2);
+});

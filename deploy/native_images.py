@@ -14,6 +14,7 @@ HELPERS = {
     'pantheon-telegram-reactions.mjs': 'telegram-reactions.mjs',
     'pantheon-hestia-runtime.mjs': 'hestia-runtime.mjs',
     'pantheon-zeus-research.mjs': 'zeus-research.mjs',
+    'pantheon-github-issue.mjs': 'github-issue.mjs',
     'pantheon-image-reply.mjs': 'image-reply.mjs',
 }
 VERSION = '2026.12.20'
@@ -324,6 +325,7 @@ PATCHES = {
         _before('const buildTelegramMessageContext=async(', '''
           import {ownerReaction} from './pantheon-telegram-reactions.mjs';
           import {acceptsProfiles,sharedStatus} from './pantheon-agent-profiles.mjs';
+          import {issueRequest} from './pantheon-github-issue.mjs';
           import {telegramReply} from './pantheon-image-reply.mjs';
           import {a as imageConfig} from './runtime-snapshot-CHOx-IX-.mjs';
           import {originalTelegramMessage,telegramImages,telegramPhotoInput} from './pantheon-native-images.mjs';'''),
@@ -333,6 +335,10 @@ PATCHES = {
           if(original && !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages &&
              original.message_id===k.message_id && original.chat.id===k.chat.id && original.from?.id===k.from?.id)
             $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f);
+          const replySource=$[Symbol.for('pantheon.image.reply')];
+          if(replySource && G.sessionKey==='agent:zeus:main' && original.chat.type==='private' &&
+             originalTelegramMessage(original,k) && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from.id}`))
+            replySource.issue=issueRequest(original,G.accountId,imageConfig);
           if(process.env.PANTHEON_PROFILE_FILE && original && G.agentId==='zeus' && !j &&
              !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages && originalTelegramMessage(original,k) &&
              original.message_id===k.message_id && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {
@@ -492,7 +498,7 @@ PATCHES = {
         'c51b0fe382dadc72d2c165460614a078fb9507ab763acd58e7c2be7a773a83d2',
         _before('async function runEmbeddedAttemptOwned(e,t,n,r){', '''
           import {profileOptions} from './pantheon-agent-profiles.mjs';
-          import {replyTool} from './pantheon-image-reply.mjs';
+          import {replyTool,issueTool} from './pantheon-image-reply.mjs';
           import {createNativePhotoHandoff,isNativePhotoProvenance,isPhotoRequiredProvenance,
             photoReceiptTool,unavailablePhotoNotice} from './pantheon-native-images.mjs';
           import {p as persistedFacts,s as imageFact} from './media-facts-BVajJWo5.mjs';'''),
@@ -505,6 +511,8 @@ PATCHES = {
           const receipt=photoReceiptTool(e.setup.sessionAgentId,t.inputProvenance,t.config);
           const imageReply=replyTool(t);
           if(imageReply && f.some(tool=>tool.name==='message'||tool.name==='sessions_send'))f.push(imageReply);
+          const issue=issueTool(t);
+          if(issue && f.some(tool=>tool.name==='message'||tool.name==='sessions_send'))f.push(issue);
           if(receipt && f.some(tool=>tool.name==='exec')) f.push(receipt);'''),
         _before('const ce=m.getCompactionReserveTokens();const le=projectAgentRunAttemptTerminal(', '''
           const handoff=n.pantheonPhotoHandoff;

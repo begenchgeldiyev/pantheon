@@ -17,27 +17,27 @@ Only the owner can authorize a write to `begenchgeldiyev/pantheon`. Keep other s
 
 ### 1. Bind one instruction to one attempt
 
-- [ ] In `plugins/pantheon-dialogue/issues.test.ts` exercise duplicate calls, bad receipts,
+- [x] In `plugins/pantheon-dialogue/issues.test.ts` exercise duplicate calls, bad receipts,
   rejection, lost responses, and unsafe input with a fake writer. Start with
   `expect((await request()).status).toBe('created')` and verify one POST.
-- [ ] Run `bun test plugins/pantheon-dialogue/issues.test.ts` before and after adding
+- [x] Run `bun test plugins/pantheon-dialogue/issues.test.ts` before and after adding
   `deploy/github-issue.mjs`. Bind `issueRequest(message, account, ...)` to the
   Telegram source and let its closure check the live turn. Persist an exclusive
   attempt file and atomically replace it with the validated result.
-- [ ] Commit the issue writer and passing cases.
+- [x] Commit the issue writer and passing cases.
 
 ### 2. Route the four agents through the same Zeus operation
 
-- [ ] In `plugins/pantheon-hestia/image-reply.test.ts` check delegated authority
+- [x] In `plugins/pantheon-hestia/image-reply.test.ts` check delegated authority
   with `expect(issueTool(turn)).toBeDefined()` and reject mismatched recipients.
   In `tests/hestia-flow.mjs` exercise a forum command with the loopback Zeus fixture.
-- [ ] In `deploy/zeus-research.mjs` reuse the pinned, tool-free completion path.
+- [x] In `deploy/zeus-research.mjs` reuse the pinned, tool-free completion path.
   Wire the request into `deploy/image-reply.mjs`, `deploy/telegram-boundary.mjs`,
   `deploy/hestia-runtime.mjs`, `deploy/native_images.py` and
   `plugins/pantheon-hestia/index.ts`. Use `request_issue {}` for private turns
   and `hestia {op:"issue.request",args:{}}` for the original topic.
-- [ ] Stage the helper through `deploy/container/Dockerfile` and its ignore file.
+- [x] Stage the helper through `deploy/container/Dockerfile` and its ignore file.
   Document the private token, manual persona updates, failure handling and rollback
   in `docs/dialogue.md` and the Zeus and Seneca tool templates.
-- [ ] Run `bin/check-fixtures` and the disconnected Telegram and Hestia replays in
+- [x] Run `bin/check-fixtures` and the disconnected Telegram and Hestia replays in
   `docs/hestia-runtime.md`. Check the clean diff and commit the integration.

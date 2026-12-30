@@ -33,6 +33,7 @@ deploy/**
 !deploy/hestia-runtime.mjs
 !deploy/zeus-research.mjs
 !deploy/image-reply.mjs
+!deploy/github-issue.mjs
 !deploy/releases.json
 !deploy/container/
 deploy/container/**

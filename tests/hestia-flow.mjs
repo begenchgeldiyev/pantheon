@@ -1108,3 +1108,55 @@ test('a later yes cannot jump over a pending voice correction',async t=>{
   assert.equal((await b.plan(yes,'calendar.create',plan,io)).status,'clarify');
   b.close(pending);
 });
+
+test('only the forum owner can ask isolated Zeus for a Pantheon issue, with one link in the original topic',async t=>{
+  const {gateway,home,requests,incoming,toolFor,sent,search,native}=await stagedGateway(t,true);
+  const {O:set}=await native('runtime-snapshot-CHOx-IX-');
+  search.cfg.commands={ownerAllowFrom:['telegram:11']};set(search.cfg);
+  const file=process.env.PANTHEON_GITHUB_TOKEN_FILE=join(home,'github-token');
+  writeFileSync(file,'fixture-token',{mode:0o600});
+  t.after(()=>{delete process.env.PANTHEON_GITHUB_TOKEN_FILE});
+  const posts=[];
+  const draft={title:'Исправление плательщика',body:'Разрешить менять плательщика после записи покупки.'};
+  search.text=JSON.stringify(draft);
+  const url='https://github.com/begenchgeldiyev/pantheon/issues/27';
+  const original=globalThis.fetch;
+  t.mock.method(globalThis,'fetch',async(target,init)=>{
+    if(!String(target).startsWith('https://api.github.com/'))return original(target,init);
+    posts.push({target,init});return Response.json({number:27,html_url:url},{status:201});
+  });
+  for(const actor of [22,11]){
+    const text='Заведи issue, чтобы можно было исправить плательщика после покупки';
+    const event=update(960+actor,text,actor);
+    event.message.reply_to_message={text:'private-canary'};
+    await incoming('test',event);await gateway.idle();
+    const {sessionKey,idempotencyKey:runId}=requests.at(-1);
+    const ctx={sessionKey,runId,agentId:'hestia'};
+    const tool=await toolFor(ctx);
+    assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:text}]}));
+    const call=async args=>JSON.parse((await tool.execute(crypto.randomUUID(),{op:'issue.request',args})).content[0].text);
+    assert.equal((await call({repo:'other'})).status,'denied');
+    const result=await call({});
+    assert.equal(result.status,actor===11?'ok':'denied');
+    if(actor===11)assert.equal(result.data.url,url);
+    await gateway.end({runId,success:true,messages:[{role:'assistant',content:'NO_REPLY'}]},ctx);
+  }
+  assert.equal(posts.length,1);assert.deepEqual(JSON.parse(posts[0].init.body),draft);
+  assert.equal(search.bodies.length,1);
+  assert.equal(search.bodies[0].model,'pantheon-zeus');
+  assert.doesNotMatch(JSON.stringify(search.bodies),/private-canary|fixture-token|owner-canary|sharedFacts/);
+  assert.equal(sent.length,1);assert.equal(sent[0].target.topic,'34');assert.ok(sent[0].part.text.includes(url));
+
+  // Revoke ownership during the isolated draft. No GitHub write or late reply.
+  const text='Заведи issue про экспорт расходов';
+  await incoming('test',update(999,text,11,1));await gateway.idle();
+  const {sessionKey,idempotencyKey:runId}=requests.at(-1);
+  const ctx={sessionKey,runId,agentId:'hestia'};
+  const tool=await toolFor(ctx);
+  assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:text}]}));
+  search.onModel=()=>set({...search.cfg,commands:{ownerAllowFrom:[]}});
+  const outcome=await tool.execute(crypto.randomUUID(),{op:'issue.request',args:{}});
+  assert.equal(JSON.parse(outcome.content[0].text).status,'denied');
+  await gateway.end({runId,success:true,messages:[{role:'assistant',content:'Готово'}]},ctx);
+  assert.equal(search.bodies.length,2);assert.equal(posts.length,1);assert.equal(sent.length,1);
+});

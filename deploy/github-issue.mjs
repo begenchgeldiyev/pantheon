@@ -4,6 +4,7 @@ import {dirname,isAbsolute,join} from 'node:path';
 
 const repo='begenchgeldiyev/pantheon';
 const command=/^(?:(?:зевс|гермес|сенека|гестия|zeus|hermes|seneca|hestia)[, ]+\s*)?(?:(?:пожалуйста|please)[, ]+\s*)?(?:(?:заведи|создай|открой|оформи|добавь|зарегистрируй|create|open|file)\s+(?:an?\s+)?(?:github[ -])?(?:issue|ишью|иссу)|\/issue)(?=$|[\s:,.!—-])[\s:,.!—-]*/iu;
+const pending=new Map();
 const denied={status:'denied'};
 const unknown={status:'unknown'};
 const clarify={status:'clarify'};
@@ -19,7 +20,7 @@ function taskFor(message){
        ['sender_chat','via_bot','edit_date','business_connection_id','is_automatic_forward'].includes(k))||
      message.entities?.some(e=>['blockquote','expandable_blockquote','pre','code','text_link'].includes(e.type)))return;
   const text=message.text.trim();
-  if(command.test(text))return text.replace(command,'').trim();
+  if(command.test(text))return text.replace(command,'').trim().replace(/\s+/gu,' ');
 }
 
 function publishable(text,limit){
@@ -92,8 +93,12 @@ export function issueRequest(message,account,live,{
   return async(current=()=>true,abort)=>{
     const timeout=AbortSignal.timeout(60000);
     const signal=abort?AbortSignal.any([abort,timeout]):timeout;
-    const active=async()=>await current()===true&&!signal.aborted&&!!authorized();
-    let attempted=false;
+    const permitted=async()=>await current()===true&&!abort?.aborted&&!!authorized();
+    const active=async()=>await permitted()&&!timeout.aborted;
+    async function resultFor(write){
+      const result=await write;
+      return await permitted()?result:denied;
+    }
     try{
       if(!await active())return denied;
       if(!publishable(task,1200)||/^(?:про )?(?:это|этом|этому|этот баг|об этом|this|it)[.!]?$/iu.test(task))return clarify;
@@ -103,13 +108,16 @@ export function issueRequest(message,account,live,{
       const st=lstatSync(directory);
       if(!st.isDirectory()||st.uid!==process.getuid()||st.mode&0o077)return unavailable;
       const file=join(directory,key+'.json');
+      if(pending.has(file))return await resultFor(pending.get(file));
       const known=previous(file);
       if(known)return known;
       if(!tokenFile||!isAbsolute(tokenFile))return unavailable;
       const token=privateText(tokenFile);
       if(!/^[a-zA-Z0-9_.-]+$/.test(token))return unavailable;
       const proposal=await draft(task,authorized,active,signal);
-      if(!await active()||privateText(tokenFile)!==token)return denied;
+      if(!await permitted()||privateText(tokenFile)!==token)return denied;
+      if(timeout.aborted)return unavailable;
+      if(pending.has(file))return await resultFor(pending.get(file));
       if(!proposal||!publishable(proposal.title,180)||!publishable(proposal.body,2000)||
          Object.keys(proposal).some(k=>k!=='title'&&k!=='body'))return clarify;
       // Exclusive creation elects one writer across sessions and processes.
@@ -118,13 +126,15 @@ export function issueRequest(message,account,live,{
         if(error.code==='EEXIST')return previous(file)??unknown;
         throw error;
       }
-      attempted=true;
-      const result=await submit(post,token,proposal,signal);
-      if(result!==unknown)persist(file,result,true);
-      return await active()?result:denied;
+      const write=submit(post,token,proposal,signal).then(result=>{
+        if(result!==unknown)persist(file,result,true);
+        return result;
+      }).catch(()=>unknown).finally(()=>pending.delete(file));
+      pending.set(file,write);
+      return await resultFor(write);
     }catch{
-      if(!await active().catch(()=>false))return denied;
-      return attempted?unknown:unavailable;
+      if(!await permitted().catch(()=>false))return denied;
+      return unavailable;
     }
   };
 }

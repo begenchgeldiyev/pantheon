@@ -1,6 +1,7 @@
 // This module runs in the staged gateway, before the ordinary plugin dispatch.
 import {a as snapshot} from './runtime-snapshot-CHOx-IX-.mjs';
 import {o as normalizeTarget, s as parseTarget} from './targets-CsXx-Ab0.mjs';
+import {issueRequest} from './pantheon-github-issue.mjs';
 import {researchAuthority,zeusResearch} from './pantheon-zeus-research.mjs';
 
 function forums(config) {
@@ -50,13 +51,21 @@ export async function admitTelegram(config, accountId, update) {
   const admit = globalThis[Symbol.for('pantheon.telegram.admission')];
   if(typeof admit !== 'function')return false;
   const forum=String(chat.id);
-  const research=zeusResearch(config,()=>{
+  const liveForum=()=>{
     const live=snapshot();
     const current=live && forums(live);
     return current?.length===1 && current[0].accountId===accountId && current[0].peer?.kind==='group' &&
       String(current[0].peer.id)===forum && globalThis[Symbol.for('pantheon.telegram.admission')]===admit ? live : null;
-  });
-  return await admit(accountId, update, research) === true;
+  };
+  const owner='telegram:'+event.from?.id;
+  const ownerForum=()=>{
+    const cfg=liveForum();
+    return cfg?.agents?.entries?.hestia&&cfg.commands?.ownerAllowFrom?.includes(owner)?cfg:null;
+  };
+  const issue=name==='message'&&config.commands?.ownerAllowFrom?.includes(owner)?
+    issueRequest(event,accountId,ownerForum):undefined;
+  // Bridge.current also checks this binding during final reply and delivery.
+  return await admit(accountId,update,zeusResearch(config,issue?ownerForum:liveForum),issue)===true;
 }
 
 export function protectedTurn(sessionKey) {

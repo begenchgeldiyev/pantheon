@@ -9,14 +9,15 @@ private chat.
 
 ## Who can request publication
 
-The proposed default is an explicit owner instruction in the current Telegram
+Publication requires an explicit owner instruction in the current Telegram
 message. A clear request authorizes creation immediately. A complaint, a
 question about a feature, a forwarded instruction or a background check does
 not. If the intended change is unclear, ask what to file before proceeding.
 Keep the other participant's ordinary Hestia permissions unchanged.
 
-The responding agent summarizes the problem and desired behavior in terms
-appropriate for the repository. Leave out names, identifiers, private
+The responding agent requests an issue with no free-form arguments. The
+gateway takes the task from the current command. Zeus summarizes the problem
+and desired behavior in terms appropriate for the repository. Leave out names, identifiers, private
 examples, credentials, attachments and conversation history. For the example
 above, describe changing the payer of a recorded purchase without naming the
 buyer or including a receipt. If the task cannot be described safely, ask

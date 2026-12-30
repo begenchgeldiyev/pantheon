@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test';
-import {mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
+import {chmodSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {issueRequest} from '../../deploy/github-issue.mjs';
@@ -28,7 +28,7 @@ test('one durable attempt per Telegram instruction, including simultaneous reque
   const {bind,calls,inputs,dir}=fixture();
   const request=bind({...message,reply_to_message:{text:'private example'}});
   const results=await Promise.all([request(),bind()()]);
-  expect(results.some(r=>r.status==='created')).toBe(true);
+  expect(results.map(r=>r.status)).toEqual(['created','created']);
   expect(await bind()()).toMatchObject({status:'created',number:27,url:receipt.html_url});
   expect(calls).toHaveLength(1);
   expect(inputs.every(t=>t===task)).toBe(true);
@@ -74,4 +74,39 @@ test('uncertain and rejected attempts survive replay without disclosing provider
     }
     expect(count).toBe(1);
   }
+});
+
+test('a revoked caller cannot read a late success, the next authorized replay can',async()=>{
+  const {bind,options,calls}=fixture();
+  let allowed=true;
+  const post=options.post;
+  options.post=async(...args)=>{allowed=false;return post(...args)};
+  expect((await bind()(()=>allowed)).status).toBe('denied');
+  expect((await bind()()).status).toBe('created');
+  expect(calls).toHaveLength(1);
+});
+
+test('invalid token permissions, a missing token, and an aborted turn fail closed',async()=>{
+  const {bind,options,inputs,calls}=fixture();
+  options.tokenFile+='.missing';
+  expect((await bind()()).status).toBe('unavailable');
+  writeFileSync(options.tokenFile,'fixture-token');chmodSync(options.tokenFile,0o644);
+  expect((await bind()()).status).toBe('unavailable');
+  expect((await bind()(()=>true,AbortSignal.abort())).status).toBe('denied');
+  expect(inputs).toHaveLength(0);expect(calls).toHaveLength(0);
+});
+
+test('independent forum commands keep distinct receipts even for identical descriptions',async()=>{
+  const {bind,calls,options}=fixture();
+  const forum={...message,chat:{type:'supergroup',id:-456,is_forum:true}};
+  const original=options.post;
+  options.post=async(...args)=>{
+    const response=await original(...args);
+    return calls.length===1?response:Response.json({number:28,html_url:receipt.html_url.replace('/27','/28')},{status:201});
+  };
+  const requests=[34,35].map(id=>bind({...forum,message_thread_id:id,message_id:id+1}));
+  for(const request of requests)expect((await request()).status).toBe('created');
+  expect((await requests[1]()).number).toBe(28);
+  expect((await requests[0]()).number).toBe(27);
+  expect(calls).toHaveLength(2);
 });

@@ -149,7 +149,7 @@ export function delegateReply(source,session){
   return id;
 }
 
-export function replyTool(turn,lookup=illustrate){
+function sourceFor(turn){
   const {inputProvenance:p,sessionKey}=turn;
   let source=turn.pantheonImageReply;
   const delegated=p?.kind==='inter_session';
@@ -159,7 +159,28 @@ export function replyTool(turn,lookup=illustrate){
        p.sourceTool!=='sessions_send'||p.sourceChannel!=='telegram')return;
     source=ticket.source;
   }else if(p&&p.kind!=='external_user'||source?.session!==sessionKey)return;
-  if(!source||source.used||!source.current(delegated))return;
+  if(!source||!source.current(delegated))return;
+  return source;
+}
+
+export function issueTool(turn){
+  const source=sourceFor(turn);
+  if(!source?.issue||source.session!=='agent:zeus:main'||!source.current(true))return;
+  return {name:'request_issue',label:'Задача для Pantheon',
+    description:'Попроси Зевса создать GitHub Issue в begenchgeldiyev/pantheon по явной команде владельца. Текст берётся из текущего сообщения. При created ответь номером и ссылкой url. При clarify попроси повторить команду с публичным описанием. При unknown сообщи о неопределённом результате. Не повторяй запрос.',
+    parameters:{type:'object',properties:{},additionalProperties:false},
+    async execute(_,args,signal){
+      const live=()=>!signal?.aborted&&source.current(true);
+      const result=args&&Object.getPrototypeOf(args)===Object.prototype&&!Object.keys(args).length&&live()?
+        await source.issue(live,signal):{status:'denied'};
+      return {content:[{type:'text',text:JSON.stringify(result)}],details:result};
+    }};
+}
+
+export function replyTool(turn,lookup=illustrate){
+  const source=sourceFor(turn);
+  const delegated=turn.inputProvenance?.kind==='inter_session';
+  if(!source||source.used)return;
   const result=status=>({content:[{type:'text',text:JSON.stringify({status})}],
     details:{status,...status==='unknown'&&delegated&&{ownerHandoff:true}}});
   return {name:'image_reply',label:'Фото в ответ',

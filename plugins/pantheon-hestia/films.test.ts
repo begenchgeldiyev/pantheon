@@ -26,13 +26,19 @@ function listing(snippet:string,answer=snippet,title='Киноафиша'):Resea
 // helper RPC, native host, research transport and Telegram sink are local fakes.
 let gateway:Awaited<ReturnType<typeof start>>;
 afterEach(()=>gateway?.stop());
-async function fixture(timestamp='2026-12-30T18:00Z'){
+async function fixture(timestamp='2026-12-30T18:00Z',first:{
+  receipt?:Awaited<ReturnType<Providers['send']>>;settle?:()=>Promise<void>;voice?:boolean;
+}={}){
   const grant={...scope,pair:settings.pair,bot:'33',epoch:1,verified:true,ownerPaused:false,membershipPaused:false};
   const writes:string[]=[],queries:string[]=[],sent:{target:object;part:{kind:string;text:string}}[]=[];
   const bridge=new Bridge(async({action,source,command}:any)=>{
     switch(action){
       case 'setup':case 'observe':case 'grant':return grant;
-      case 'begin':case 'topic':case 'discover':case 'admit':case 'submit':case 'settle':return true;
+      case 'begin':case 'topic':case 'discover':case 'admit':case 'submit':return true;
+      case 'settle':
+        if(sent.length===1)await first.settle?.();
+        return true;
+      case 'decode':return {images:[],audio:'fixture'};
       case 'resolve':return source.epoch===grant.epoch&&{...scope,topic:source.topic,epoch:grant.epoch,open:true,current:true};
       case 'claim':return 'claimed';
       case 'invoke':
@@ -47,15 +53,20 @@ async function fixture(timestamp='2026-12-30T18:00Z'){
   let ctx:{sessionKey:string;runId:string;agentId:string},id=100;
   gateway=await start({run:async r=>ctx={sessionKey:r.sessionKey,runId:r.idempotencyKey,agentId:'hestia'}},
     {settings,ready:async()=>true,check:async()=>({count:3,members:['11','22','33']}),
-      send:async(target,part)=>{
-        if(part.kind!=='text')throw Error('Unexpected media');
-        sent.push({target,part});return 'sent';
+      read:async()=>'fixture',transcribe:async()=>open,synthesize:async text=>Buffer.from(text),
+      send:async(target,part,audio)=>{
+        if(part.kind==='voice'&&audio)sent.push({target,part:{kind:'voice',text:audio.toString()}});
+        else if(part.kind==='text')sent.push({target,part});
+        else throw Error('Unexpected media');
+        return sent.length===1?first.receipt??'sent':'sent';
       }} as Providers,bridge,undefined,native);
 
   async function begin(text:string,research:Research=async()=>null,topic=34,actor=11){
     const message=++id;
-    const update={update_id:id+100,message:{message_id:id,date:Date.parse(timestamp)/1000,
-      chat:{id:-100111,type:'supergroup',is_forum:true},from:{id:actor,is_bot:false},text,
+    const voice=first.voice&&id===101;
+    const update={update_id:id+100,message:{message_id:id,date:Math.floor(Date.parse(timestamp)/1000),
+      chat:{id:-100111,type:'supergroup',is_forum:true},from:{id:actor,is_bot:false},
+      ...(voice?{voice:{file_id:'fixture'}}:{text}),
       ...(topic===1?{}:{message_thread_id:topic,is_topic_message:true})}};
     const lookup:Research=Object.assign(async(...args:Parameters<Research>)=>{queries.push(args[0]);return research(...args)},
       {current:research.current});
@@ -75,7 +86,7 @@ async function fixture(timestamp='2026-12-30T18:00Z'){
         expect(sent).toHaveLength(before+1);
         const {target,part}=sent[before];
         expect(target).toEqual({...scope,topic:topic===1?'general':String(topic),message:String(message)});
-        expect(part.kind).toBe('text');
+        expect(part.kind).toBe(voice?'voice':'text');
         expect(part.text).not.toMatch(/Маяке|23:45|рейтинг|Netflix|evil|canary/iu);
         return part.text;
       },
@@ -89,6 +100,40 @@ function titles(reply:string){
   expect(names.length).toBeGreaterThanOrEqual(2);
   return names;
 }
+
+test('a refusal admitted during settlement excludes acknowledged picks',async()=>{
+  const settling=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const {begin}=await fixture(undefined,{receipt:{sent:42},settle:()=>{settling.resolve();return release.promise}});
+  const first=(await begin(open)).end();
+  await settling.promise;
+  const second=await begin(refine).finally(()=>release.resolve());
+  const rejected=titles((await first)!);
+  expect(rejected).toContain('Достать ножи');
+  expect(await second.call()).toBe('failed');
+  const reply=(await second.end())!;
+  expect(reply).toContain('Зарубежные');
+  expect(titles(reply).some(title=>rejected.includes(title))).toBeFalse();
+});
+
+test.each(['text','voice'])('acknowledged %s picks survive a settlement exception',async kind=>{
+  // Voice inputs must be within the media retention window.
+  const {begin}=await fixture(new Date().toISOString(),{
+    voice:kind==='voice',settle:async()=>{throw Error('settlement unavailable')},
+  });
+  const rejected=titles((await (await begin(open)).end())!);
+  expect(rejected).toContain('Достать ножи');
+  const second=await begin(refine);
+  expect(await second.call()).toBe('failed');
+  const reply=(await second.end())!;
+  expect(reply).toContain('Зарубежные');
+  expect(titles(reply).some(title=>rejected.includes(title))).toBeFalse();
+});
+
+test.each(['failed','unknown',{sent:0},{sent:1.5}] as const)('unacknowledged picks stay eligible (%j)',async receipt=>{
+  const {begin}=await fixture(undefined,{receipt});
+  expect(titles((await (await begin(open)).end())!)).toContain('Достать ножи');
+  expect(titles((await (await begin(refine)).end())!)).toContain('Достать ножи');
+});
 
 test('an open question and two refusals get distinct picks despite missing listings',async()=>{
   const {begin,queries,writes}=await fixture();

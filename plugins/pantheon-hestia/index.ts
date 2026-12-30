@@ -355,12 +355,19 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const run=ctx.runId && runs.get(ctx.runId);
     return run && !run.ending && !stopped && ctx.agentId==='hestia' && ctx.sessionKey===run.entry.turn.sessionKey?run:undefined;
   }
-  function runDelivery(ctx:Context,run:Run,audio?:Buffer,summary?:string){
+  function runDelivery(ctx:Context,run:Run,audio?:Buffer,summary?:string,pendingTitles?:string[]){
     return bridge.delivery(async(target,part)=>{
       if(find(ctx)!==run||!await bridge.current(run.entry.turn,run.entry.research)||find(ctx)!==run)return 'failed';
       // Another edit can arrive during the delivery checks or the photo upload.
       if(summary&&part.kind!=='photo'&&bridge.flight(run.entry.turn,true)?.clarify!==summary)return 'failed';
-      return provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
+      const result=await provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
+      // A refusal can arrive before settlement. Voice and its text copy share one list.
+      if(pendingTitles&&(part.kind==='text'||part.kind==='voice')&&
+          (result==='sent'||typeof result==='object'&&Number.isSafeInteger(result.sent)&&result.sent>0)){
+        run.films?.shown.push(...pendingTitles);
+        pendingTitles=undefined;
+      }
+      return result;
     });
   }
   async function replyLimits({turn,research}:Entry){
@@ -651,8 +658,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
         else parts.push({kind:'text',text:url});
       }
-      const receipt=await deliver(turn.origin,parts,runDelivery(ctx,run,audio,reply?.clarify));
-      if(receipt.status==='ok'&&film)run.films?.shown.push(...film.titles);
+      const receipt=await deliver(turn.origin,parts,runDelivery(ctx,run,audio,reply?.clarify,film?.titles));
       if(receipt.status==='failed')outcome='failed';
     } finally {run.ending=true;await run.status.finish(outcome);finish(ctx.runId!)}
   }

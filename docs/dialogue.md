@@ -169,9 +169,11 @@ same private state. Inspect the ordered images independently. A clear «Доба
 a forward or incomplete images. A Reply to a photo uses the current instruction
 ID, including when the quoted photo belongs to an album.
 
-Call the appropriate tool directly or via `dispatch_action` with its bare name
-or `openclaw:core:` prefix and the same `args`. If unavailable, stop before
-writing. Treat each of the following as a separate step.
+Call the appropriate receipt tool directly or via `dispatch_action` with its bare
+name or `openclaw:core:` prefix and the same `args`. If unavailable, stop before
+writing. For Google Calendar calls via `dispatch_action`, use the tool's
+catalog ID, for example `mcp:google-calendar:google-calendar__list-events`.
+Treat each of the following as a separate step.
 
 1. Read the current calendar and check conflicts for every affected interval
    in Asia/Tomsk. Resolve the exact event ID, date, duration and occurrence.

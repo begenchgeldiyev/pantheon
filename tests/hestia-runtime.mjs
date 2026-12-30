@@ -229,9 +229,16 @@ test('deferred calls use actual plugin identity and preserve the private hand-of
   assert.deepEqual(calls,['hestia','dispatch_action']);
 });
 
-test('only Hermes can use private calendar tools across the shared boundary',async t=>{
-  const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz');
+async function executeWrapped(tool,args,deferred) {
+  const toolCallId=crypto.randomUUID();
+  if(!deferred)return tool.execute(toolCallId,args);
   const {h:prepare}=await load('internal-hooks-CiEqVvOa');
+  const execution=await prepare(tool)({toolCallId,args});
+  try{return await execution.execute();}finally{execution.dispose();}
+}
+
+test('only Hermes can use private calendar receipts across the shared boundary',async t=>{
+  const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz');
   const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
   const config={...shared,agents:{entries:{...shared.agents.entries,main:{},seneca:{}}}};
   setConfig(config);
@@ -245,20 +252,13 @@ test('only Hermes can use private calendar tools across the shared boundary',asy
         calls++;
         return {content:[{type:'text',text:'fixture'}]};
       }},{agentId,sessionKey:agentId==='hestia'?sessionKey:`agent:${agentId}:main`,config});
-      const toolCallId=crypto.randomUUID();
-      if(!deferred)return tool.execute(toolCallId,args);
-      const execution=await prepare(tool)({toolCallId,args});
-      try{return await execution.execute();}finally{execution.dispose();}
+      return executeWrapped(tool,args,deferred);
     };
     for(const [id,args] of [
       ['calendar_receipt',{action:'prepare',calendar:'primary',item:'move',operation:'update'}],
       ['calendar_receipt',{action:'verify_label',calendar:'primary',item:'mail',label:'work',
         event:{id:'two',summary:'Разбор почты',colorId:'9'}}],
       ['photo_calendar_receipt',{action:'status',calendar:'primary',item:'photo'}],
-      ['google-calendar__list-events',{calendarId:'primary'}],
-      ['google-calendar__get-event',{calendarId:'primary',eventId:'one'}],
-      ['google-calendar__update-event',{calendarId:'primary',eventId:'one'}],
-      ['google-calendar__create-event',{calendarId:'primary',summary:'Чтение'}],
     ]){
       const before=calls;
       for(const agent of ['hestia','zeus','seneca'])
@@ -274,6 +274,76 @@ test('only Hermes can use private calendar tools across the shared boundary',asy
         await assert.rejects(invoke(agent,'exec',{command}),/shared agent boundary/i);
     }
     assert.equal(calls,before);
+  }
+});
+
+test('calendar MCP catalog IDs and short names dispatch only for Hermes',async t=>{
+  const {n:createTools,t:applyCatalog}=await load('tool-search-B7S27R09');
+  const {d:createCatalogRef}=await load('tool-contract-error-Bja1t-Z7');
+  const {c:metadata}=await load('tool-metadata-CJE5oUB-');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
+  const config={...shared,agents:{entries:{...shared.agents.entries,main:{},seneca:{}}},
+    tools:{toolSearch:{enabled:true,mode:'tools'}}};
+  setConfig(config);
+  t.after(clear);
+  const operations=[
+    ['list-events',{calendarId:'primary'}],
+    ['get-event',{calendarId:'primary',eventId:'one'}],
+    ['create-event',{calendarId:'primary',summary:'Чтение'}],
+    ['update-event',{calendarId:'primary',eventId:'one',summary:'Чтение'}],
+  ];
+  for(const agentId of ['main','hestia','zeus','seneca']){
+    const ctx={agentId,sessionKey:agentId==='hestia'?sessionKey:`agent:${agentId}:main`,config};
+    const calls=[];
+    const providers=operations.map(([toolName])=>{
+      const tool={name:'google-calendar__'+toolName,description:'fixture',parameters:{type:'object'},
+        async execute(_,args){
+          calls.push([toolName,args]);
+          return {content:[{type:'text',text:'fixture'}]};
+        }};
+      metadata(tool,{pluginId:'bundle-mcp',mcp:{serverName:'google-calendar',
+        safeServerName:'google-calendar',operation:'tool',toolName}});
+      return tool;
+    });
+    // Let the pinned catalog derive IDs from MCP metadata and wrap both layers.
+    const catalogRef=createCatalogRef();
+    const controls=createTools({...ctx,catalogRef});
+    const {tools}=applyCatalog({config,catalogRef,toolHookContext:ctx,tools:[...controls,...providers]});
+    const dispatch=tools.find(tool=>tool.name==='dispatch_action');
+    assert.ok(dispatch);
+    for(const [toolName,args] of operations){
+      const name='google-calendar__'+toolName;
+      const entry=catalogRef.current.entries.find(item=>item.name===name);
+      assert.equal(entry?.id,'mcp:google-calendar:'+name);
+      for(const deferred of [false,true]){
+        for(const [tool,input] of [[entry.tool,args],[dispatch,{id:entry.id,args}],[dispatch,{id:name,args}]]){
+          if(agentId==='main'){
+            await executeWrapped(tool,input,deferred);
+            assert.deepEqual(calls.splice(0),[[toolName,args]]);
+          }else{
+            await assert.rejects(executeWrapped(tool,input,deferred),/shared agent boundary/i,
+              `${agentId} must not call ${input.id??tool.name}`);
+            assert.deepEqual(calls,[]);
+          }
+        }
+      }
+    }
+    if(agentId!=='main')continue;
+    const {id,name}=catalogRef.current.entries.find(item=>item.name==='google-calendar__list-events');
+    const args={calendarId:'primary'};
+    for(const input of [
+      {id:'mcp:other:'+name,args},
+      {id:'mcp:google-calendar:other__list-events',args},
+      {id:id+':exec',args},
+      {id:'mcp:google-calendar:calendar_receipt',args},
+      {id:'mcp:google-calendar:exec',args:{command:'/home/openclaw/bin/remind-list'}},
+      {id:'mcp:google-calendar:dispatch_action',args:{id,args}},
+      {id:'dispatch_action',args:{id,args}},
+      {id:'openclaw:core:dispatch_action',args:{id:'exec',args:{command:'id'}}},
+      {id,args,command:'id'},
+    ])for(const deferred of [false,true])
+      await assert.rejects(executeWrapped(dispatch,input,deferred),/shared agent boundary/i,input.id);
+    assert.deepEqual(calls,[]);
   }
 });
 

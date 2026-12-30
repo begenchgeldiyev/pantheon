@@ -128,6 +128,20 @@ function fareDetails(text:string){
     .replace(/(?<!\p{L})(?:и|или|либо)(?!\p{L})|[,\s]/gu,'');
 }
 
+const assentPrefix=/^(?:да|ага|ок|окей|ok|хорошо|верно)[, :\p{Pd}]+/u;
+function revisionStart(text:string){
+  const body=text.replace(assentPrefix,'');
+  return /^(?:а нет|нет|не|лучше|точнее|поправка|поменяй|исправь)(?!\p{L})/u.test(body)||
+    body!==text&&/^(?:но|однако|только)(?!\p{L})/u.test(body);
+}
+
+// Separate explicit revisions before the list parser can discard a clause
+// or count its replacement as another candidate for the original request.
+function instructions(text:string){
+  return text.replace(/(?:[,:]| \p{Pd}) ?/gu,(separator,index)=>
+    revisionStart(text.slice(index+separator.length))?';':separator).split(/(?:[!?;]|\.(?!\d))+/u);
+}
+
 // Only the participant's flight instruction can start a request. Later
 // instructions cannot fill gaps in the route or supply a calendar date.
 export function flightFields(input:string,names:PublicNames):Fields|undefined {
@@ -139,11 +153,12 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
     return /(?<!\p{L})(?:авиабилет|билет|рейс|перелет)/u.test(clause);
   });
   if(!request||/(?<!\p{L})(?:не|нельзя|отмени) $/u.test(words.slice(0,request.index)))return;
-  const [first,...rest]=words.slice(request.index).split(/(?:[!?;]|\.(?!\d))+/u);
+  const [first,...rest]=instructions(words.slice(request.index));
   const [path,...clauses]=flightText(first).split(/,| (?:и|а|но) /u);
   let sentence=path;
   for(const part of clauses){
     const clause=part.trim();
+    if(clause==='пожалуйста')continue;
     const shape=dateShape(clause);
     const dateOnly=/^(?:на|вылет) [#~](?: или (?:[#~]|20\d\d))*(?: года)?$/u.test(shape)||
       /^или [#~](?: года)?$/u.test(shape)&&/[#~](?: года)?$/u.test(dateShape(sentence));
@@ -151,9 +166,12 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
       // An unsupported alternative may veto a field, never contribute names
       // or other details from an unrelated clause.
       const choice=clause.search(alternative);
-      if(choice<0)break;
       const left=clause.slice(0,choice).replace(/[ (]+$/u,'');
-      if(!fareDetails(left)&&!/^(?:на|вылет) [#~](?: года)?$/u.test(dateShape(left)))break;
+      if(choice<0||!fareDetails(left)&&!/^(?:на|вылет) [#~](?: года)?$/u.test(dateShape(left))){
+        // Subsequent corrections may belong to this unrelated instruction.
+        rest.length=0;
+        break;
+      }
       sentence+=' '+left+' или';
       continue;
     }
@@ -177,7 +195,7 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
   for(const part of rest){
     const correction=part.trim();
     if(/^не (?:веди|учитывай|записывай) /u.test(correction))break;
-    if(!/^(?:нет|не|лучше|точнее|поправка|поменяй|исправь|дата вылета|вылет)(?!\p{L})/u.test(correction))break;
+    if(!revisionStart(correction)&&!/^(?:дата вылета|вылет)(?!\p{L})/u.test(correction))break;
     const edit=reviseFlight(fields,correction,names);
     fields={...(edit??{...fields,unclear:true}),revised:true};
   }
@@ -188,7 +206,8 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
 // A city mentioned in an unrelated request is never an edit.
 export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields|undefined {
   const text=flightText(normalize(input).replace(/[.!?]+$/u,'').replace(/[, ]+пожалуйста$/u,'')
-    .replace(/^(?:(?:нет|лучше|точнее|поправка|тогда|давай|поменяй|исправь|пожалуйста)[:, ]+)+/u,''));
+    .replace(assentPrefix,'')
+    .replace(/^(?:(?:а нет|нет|но|однако|только(?! взрослые)|лучше|точнее|поправка|тогда|давай|поменяй|исправь|пожалуйста)[:, \p{Pd}]+)+/u,''));
   // Reject X first. A bare replacement can then fill that particular gap.
   if(text.startsWith('не ')){
     const [rejected,replacement]=text.slice(3).split(/,? а /u);

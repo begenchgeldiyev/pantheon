@@ -218,21 +218,34 @@ test('conflicting years in grouped alternatives cannot supply a year for a short
   }
 });
 
-test('an immediate correction revises a complete request and requires confirmation',async()=>{
+const withBags=expected.replace('05-19','05-18').replace('без багажа','с багажом');
+const itineraryWithBags=itinerary.replace('05-19','05-18').replace('без багажа','с багажом');
+for(const [suffix,query] of [
+  ['. Нет, на 19 мая',expected],[', нет, на 19 мая',expected],[', нет, с багажом',withBags],
+  [' — нет, не 18-го, а 19-го',expected],['; поправка: с багажом',withBags],
+  ['.\nНет, на 20 мая. Точнее, на 19 мая',expected],[', да, но на 19 мая',expected],
+  [', пожалуйста. Нет, на 19 мая',expected],[', а нет, на 20 мая, точнее, на 19 мая',expected],
+]){
+  test(`an immediate correction requires confirmation: ${suffix}`,async()=>{
+    const {open,blocked,response,search,queries}=await fixture();
+    const first=await open(complete+suffix+'. Встреча в Коломбо на 20 мая 2028.');
+    await blocked(first);
+    expect(response(first)).toContain(query===expected?itinerary:itineraryWithBags);
+    expect((await search(await open(approval(response(first))))).status).toBe('ok');
+    expect(queries).toEqual([query]);
+  });
+}
+
+test('an unparsed retraction blocks dispatch but unrelated instructions do not revise the flight',async()=>{
   const {open,blocked,response,search,queries}=await fixture();
-  const first=await open(complete+'. Нет, на 19 мая. Встреча в Коломбо на 20 мая 2028.');
-  await blocked(first);
-  expect(response(first)).toContain(itinerary);
-  expect((await search(await open(approval(response(first))))).status).toBe('ok');
-  expect(queries).toEqual([expected]);
-  const invalid=await open(complete+'. Нет, на другую дату.');
-  await blocked(invalid);
-  expect(response(invalid)).not.toContain('Подтверждаю поиск');
-  const repeated=await open(complete+'.\nНет, на 20 мая. Точнее, на 19 мая.');
-  await blocked(repeated);
-  expect(response(repeated)).toContain(itinerary);
-  for(const sentence of ['Встреча в Коломбо на 20 мая 2028.','Не записывай цену билетов.']){
-    const adjacent=await open(complete+'. '+sentence);
+  for(const suffix of ['. Нет, на другую дату.',', нет, на другую дату.',', нет']){
+    const invalid=await open(complete+suffix);
+    await blocked(invalid);
+    expect(response(invalid)).not.toContain('Подтверждаю поиск');
+  }
+  for(const sentence of ['. Встреча в Коломбо на 20 мая 2028.','. Не записывай цену билетов.',
+    ', не записывай цену билетов.',', запиши встречу в Коломбо, нет, на 19 мая']){
+    const adjacent=await open(complete+sentence);
     expect((await search(adjacent)).status).toBe('ok');
     expect(queries.at(-1)).toBe(expected.replace('05-19','05-18'));
   }
@@ -360,21 +373,34 @@ test('one-shot lookup keeps an explicit independent trip and unrelated operation
   expect(queries).toEqual([expected.replace('05-19','05-18')]);
 });
 
-test('the provider guard also rejects an edit between claiming a version and its first external request',async()=>{
-  const {bridge,open,reply,blocked}=await fixture();
-  await reply(start);
-  const code=approval(await reply('В Сочи'));
-  const turn=await open(code);
-  let live=true;
-  const result=await bridge.search(turn,{kind:'general',subjects:['tea']},async(_,guard)=>{
-    await reply('Нет, на 19 мая');
-    live=await guard.current();
-    return null;
-  },new AbortController().signal);
-  expect(live).toBeFalse();
-  expect(result.status).toBe('denied');
-  await blocked(await open(code));
-});
+for(const [edit,query] of [
+  ['Нет, на 19 мая',expected],['Да, но на 19 мая',expected],['Да, но с багажом',withBags],
+  ['Да но лучше на 19-е',expected],['Да, только с багажом',withBags],['Ок, но не 18, а 19 мая',expected],
+  ['Да, но только на 19 мая',expected],['Да, лучше с багажом',withBags],['Да, однако на 19 мая',expected],
+]){
+  test(`a revision invalidates the provider guard and resubmitted code: ${edit}`,async()=>{
+    const {bridge,open,reply,blocked,response,search,queries}=await fixture();
+    await reply(start);
+    const code=approval(await reply('В Сочи'));
+    const turn=await open(code);
+    let live=true;
+    let revised!:TrustedTurn;
+    const result=await bridge.search(turn,{kind:'general',subjects:['tea']},async(_,guard)=>{
+      revised=await open(edit);
+      live=await guard.current();
+      return null;
+    },new AbortController().signal);
+    expect(live).toBeFalse();
+    expect(result.status).toBe('denied');
+    await blocked(revised);
+    await blocked(await open(code));
+    expect(response(revised)).toContain(query===expected?itinerary:itineraryWithBags);
+    const current=approval(response(revised));
+    expect(current).not.toBe(code);
+    expect((await search(await open(current))).status).toBe('ok');
+    expect(queries).toEqual([query]);
+  });
+}
 
 test('only original route edits change the draft, and an unknown city clears the old destination',async()=>{
   const {open,reply,blocked,queries}=await fixture();

@@ -18,7 +18,7 @@ const attempted=/(?:подтверждаю|подтверди|подтвержд
 const flightIntent=/(?:билет|рейс|перелет)/u;
 const seller=/(?:альфа[\p{Pd} ]?тр[аеэ]вел|alfa travel)/u;
 const cancelReply=/^(?:отмена|отмени|хватит|стоп|не надо|не нужно|уже не надо|передумал[аи]?|забудь)(?: поиск| искать)?[.!]?$/u;
-const assent=/^(?:да|ага|конечно|давай(?:те)?|ок|окей|ok|поехали|верно|правильно|договорились|подходит)(?!\p{L})/u;
+const assent=/^(?:да|ага|конечно|давай(?:те)?|ок|окей|ok|хорошо|поехали|верно|правильно|договорились|подходит)(?!\p{L})/u;
 const approval=/(?<![\p{L}\d])(?:подтверждаю|подтверждаем|одобряю|соглас(?:ен|на|ны)|код [a-z0-9]+|[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})(?![\p{L}\d])/u;
 const flightSubject=/(?<!\p{L})(?:авиабилет|билет(?!ы? (?:на концерт|в кино|в театр))|рейс|перелет|вылет|маршрут|аэропорт|багаж|поиск|вариант|параметр|услови)/u;
 const lookup=/^(?:ищи|проверь|найди|поищи|посмотри|сравни|покажи)(?: (.*))?$/u;
@@ -37,9 +37,19 @@ function startsWithCity(words:string,names:PublicNames){
 // a separate task. Without assent, guard flight subjects and constraints.
 function draftReply(text:string,names:PublicNames){
   const words=(text.match(/[\p{L}\d]+/gu)??[]).join(' ').replace(/^(?:гестия |пожалуйста |я |все )+/u,'');
-  const request=words.replace(assent,'').replace(/^нет(?!\p{L})/u,'').trim().replace(/^(?:пожалуйста |я )+/u,'');
+  // Check a qualification for a separate command before treating it as
+  // an objection. Only reviseFlight may extract replacement fields.
+  const [lead,condition]=words.split(/ (?:но|однако|только)(?: |$)/u,2);
+  const qualified=condition!==undefined&&(lead.split(' ').every(word=>assent.test(word))||approval.test(lead));
+  const request=(qualified?condition:words.replace(assent,'')).replace(/^нет(?!\p{L})/u,'').trim().replace(/^(?:пожалуйста |я )+/u,'');
   const flight=flightSubject.test(request);
   const search=request.match(lookup),confirm=approval.test(words);
+  if(qualified){
+    const subject=search?.[1]??(edit.test(request)?request.replace(edit,''):'');
+    if(independent.test(request)||separateSubject.test(subject)||
+      /^(?:дат[ау] |время )?(?:встреч|напоминани|событи)/u.test(subject))return;
+    return 'reject';
+  }
   if(!confirm){
     if(search){
       const subject=search[1]??'';
@@ -104,8 +114,12 @@ export class FlightDrafts {
       return;
     }
     const alfa=flightIntent.test(text)&&seller.test(text);
-    if(saved&&cancelReply.test(text)||cancelled.test(text)&&(saved||alfa||text.includes('поиск'))){
-      if(original&&fresh&&later&&saved){
+    // Any participant can decline a search on this turn. Only the
+    // initiator can cancel their version, including a pending confirmation.
+    const cancel=cancelled.exec(text);
+    if(active&&cancelReply.test(text)||cancel&&(active||alfa||text.includes('поиск'))){
+      const unrelated=cancel&&separateSubject.test(text.slice(cancel.index+cancel[0].length).trim());
+      if(original&&fresh&&later&&saved&&!unrelated){
         this.drafts.delete(id);
         record({clarify:'Поиск отменён.'});
       }else record();

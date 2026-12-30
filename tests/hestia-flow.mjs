@@ -1367,12 +1367,14 @@ test('Alfa: collect only the destination, revise the date and search exactly the
   await check.end('NO_REPLY');
 });
 
-test('Alfa: foreign assent and incomplete confirmations cannot search or write records',async t=>{
+test('Alfa: foreign replies and incomplete confirmations cannot search or write records',async t=>{
   const {open,reply,queries}=await alfaFlow(t);
   await reply(kazan);
   const current=confirmation(await reply('В Сочи'));
   const code=current.split(' ').at(-1);
   for(const [actor,text] of [[22,'Да, подтверждаю'],[22,'Ок, давай искать!'],[22,code],
+    [22,'Не ищи'],[22,'Отмена'],[22,'Отмени поиск'],[22,'Да, но мне не подходит этот день'],
+    [11,'Да'],[11,'Не ищи музеи Томска'],
     [22,'Да, подтверждаю маршрут'],[22,'Да, с этими условиями всё отлично'],[22,'Маршрут подтверждаю!'],
     [22,'Да, проверь эти билеты'],[22,'Подходит, вот код '+code],[11,'Согласен со всеми условиями'],
     [22,'В Коломбо'],[22,'Нет, маршрут мне совсем не подходит'],[22,'Да, ищи в Сочи'],
@@ -1385,12 +1387,14 @@ test('Alfa: foreign assent and incomplete confirmations cannot search or write r
     await turn.end('NO_REPLY');
     assert.deepEqual(queries,[],text);
   }
-  const other=await open('Да, проверь музеи Томска',{actor:22});
-  assert.deepEqual((await other.call('budget.list',{})).data.items,[]);
-  assert.equal((await other.call('search',museum)).status,'ok');
-  await other.end('NO_REPLY');
+  for(const [actor,text] of [[22,'Да, проверь музеи Томска'],[11,'Да, но проверь музеи Томска']]){
+    const other=await open(text,{actor});
+    assert.deepEqual((await other.call('budget.list',{})).data.items,[]);
+    assert.equal((await other.call('search',museum)).status,'ok');
+    await other.end('NO_REPLY');
+  }
   await reply(current);
-  assert.deepEqual(queries,['информация Томск',sochiQuery.replace('05-19','05-18')]);
+  assert.deepEqual(queries,['информация Томск','информация Томск',sochiQuery.replace('05-19','05-18')]);
 });
 
 test('Alfa: invalid confirmations block general search and overlapping confirmations dispatch once',async t=>{
@@ -1428,7 +1432,7 @@ test('Alfa: the same initiator can collect and confirm two routes in separate to
 test('Alfa: correction and cancellation supersede admitted confirmations before dispatch',async t=>{
   const {open,reply,blocked,sent,queries}=await alfaFlow(t);
   await reply(kazan);
-  for(const correction of ['Нет, маршрут мне совсем не подходит','Вылет: позже']){
+  for(const correction of ['Нет, маршрут мне совсем не подходит','Вылет: позже','Да, но мне не подходит этот день']){
     const old=confirmation(await reply('В Сочи'));
     const rejected=await open(old);
     await blocked(correction);

@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 
 const household = ['zeus', 'main', 'seneca'];
@@ -93,17 +93,52 @@ function observeResponse(profile, resolved, status) {
   } catch { /* An invalid or revoked profile cannot authorize a switch. */ }
 }
 
-export function profileFor(agentId, cfg) {
-  const file = process.env.PANTHEON_PROFILE_FILE;
-  if (agentId !== 'hestia' && (file === undefined || !household.includes(agentId))) return;
+function readSnapshot(file) {
   const state = readPrivate(file);
   const rows = readPrivate(join(dirname(file), 'connections.json'));
-  const registry = cfg?.models?.providers;
-  if (agentId !== 'hestia') return verifyInventory(state, rows, resolveProfile(state, agentId, registry));
-  if (cfg && !registry) return unavailable();
+  return {state, rows};
+}
+
+function activeSharedProfile(state, rows, registry) {
   // Revocation or invalid inventory is not a reason to try another credential.
   for (const p of sharedRoutes(state, registry)) verifyInventory(state, rows, p);
   return selectSharedProfile(state, registry, health, Date.now());
+}
+
+export function profileFor(agentId, cfg) {
+  const file = process.env.PANTHEON_PROFILE_FILE;
+  if (agentId !== 'hestia' && (file === undefined || !household.includes(agentId))) return;
+  const {state, rows} = readSnapshot(file);
+  const registry = cfg?.models?.providers;
+  if (agentId !== 'hestia') return verifyInventory(state, rows, resolveProfile(state, agentId, registry));
+  if (cfg && !registry) return unavailable();
+  return activeSharedProfile(state, rows, registry);
+}
+
+function quotaIdentifier(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(id) && !Object.hasOwn(Object.prototype, id);
+}
+
+export function sharedQuotaSource(cfg) {
+  try {
+    const registry = cfg?.models?.providers;
+    if (!registry) return null;
+    const file = process.env.PANTHEON_PROFILE_FILE;
+    const {state, rows} = readSnapshot(file);
+    if (state.removing || lstatSync(file+'.lock', {throwIfNoEntry:false})) return null;
+    const {connectionId, generation, route, revision} = activeSharedProfile(state, rows, registry);
+    const row = rows.find(r=>r.id === connectionId);
+    if (!quotaIdentifier(connectionId) || !quotaIdentifier(generation) || typeof row.name !== 'string' || !row.name.trim()) return null;
+    // Mirror the private controls' first-use defaults without publishing a snapshot.
+    const tracked = state.tracking == null ? ['GPT Team','GPT Personal','Kimi Pro'].includes(row.name)
+      : !Array.isArray(state.tracking) && state.tracking[connectionId] === 'tracked';
+    if (!tracked) return null;
+    const key = row.quotaName ?? row.name;
+    if (typeof key !== 'string' || !/^[\p{L}\d ._()+/-]{1,72}$/u.test(key) || !/[\p{L}\d]/u.test(key) ||
+        key !== key.trim() || /^(?:Сбросы|Осталось лимитов|Лимиты|Недоступно)$/iu.test(key) ||
+        rows.some(r=>r !== row && (r.quotaName ?? r.name) === key)) return null;
+    return {key, connectionId, generation, route, revision};
+  } catch { return null; }
 }
 
 export function sharedStatus(cfg) {

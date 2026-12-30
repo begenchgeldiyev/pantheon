@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdtempSync, writeFileSync, chmodSync, rmSync} from 'node:fs';
+import {mkdtempSync, readFileSync, writeFileSync, chmodSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {profileFor, pinRun, verifyAttempt, profileOptions} from '../deploy/agent-profiles.mjs';
+import {profileFor, pinRun, verifyAttempt, profileOptions, sharedQuotaSource} from '../deploy/agent-profiles.mjs';
 import * as profiles from '../deploy/agent-profiles.mjs';
 
 test('quota failover returns to primary; invalid routes, permissions and generations never fail over',async t=>{
@@ -15,6 +15,9 @@ test('quota failover returns to primary; invalid routes, permissions and generat
   const state={version:1,revision:1,profiles:{zeus:p,main:p,seneca:p}};
   const save=()=>writeFileSync(file,JSON.stringify(state),{mode:0o600});
   const rows=[p,reserve].map(m=>({id:m.connectionId,generation:m.generation,models:[{...m,tools:true,images:true,efforts:['high']}]}));
+  rows[0].name='GPT Team';
+  rows[1].name='GPT Personal';
+  rows[1].quotaName='Personal (backup)';
   const inventory=()=>writeFileSync(join(dir,'connections.json'),JSON.stringify(rows),{mode:0o600});
   const models=[p,reserve].map(m=>({id:m.route,provider:'proxy',api:'openai-responses',reasoning:true,input:['text','image']}));
   const registry={proxy:{api:'openai-responses',models}};
@@ -22,6 +25,7 @@ test('quota failover returns to primary; invalid routes, permissions and generat
   const run=()=>pinRun({agentId:'hestia',sessionKey:'agent:hestia:telegram:group:-100111:topic:34'},cfg);
   inventory();save();
   assert.throws(run);
+  assert.equal(sharedQuotaSource(cfg),null);
   state.shared={mode:'individual',primary:p,reserves:[reserve],paused:false,calendarEnabled:true};save();
   const health={[p.route]:{reason:'quota',until:20,generation:'v1'}};
   assert.equal(profiles.selectSharedProfile(state,registry,health,10).route,reserve.route);
@@ -47,18 +51,81 @@ test('quota failover returns to primary; invalid routes, permissions and generat
   globalThis[hook]=async(ctx,body)=>{assert.equal(ctx.runId,'shared-run');body.input.push({role:'user'});return true};
   try {assert.deepEqual((await payload()).input,[{role:'user'}])} finally {delete globalThis[hook]}
   assert.equal(run().model,p.route);
+  assert.deepEqual(sharedQuotaSource(cfg),{key:'GPT Team',connectionId:'team',generation:'v1',route:p.route,revision:1});
   await options.onResponse({status:504},models[0]);
   assert.deepEqual(observed,[429,429,401,503,504]);
   const next=run();
   assert.equal(next.model,reserve.route);
+  assert.deepEqual(sharedQuotaSource(cfg),{key:'Personal (backup)',connectionId:'backup',generation:'v2',route:reserve.route,revision:1});
+  state.tracking={team:'tracked',backup:'hidden'};save();
+  assert.equal(sharedQuotaSource(cfg),null);
+  delete state.tracking;save();
   assert.equal(pinRun({agentId:'zeus'},cfg).model,p.route);
   verifyAttempt(next.pantheonProfile,models[1],{model:reserve.route,reasoning:{effort:'high'}});
   rows[0].generation='revoked';inventory();
   assert.throws(run);
+  assert.equal(sharedQuotaSource(cfg),null);
   rows[0].generation='v1';rows[1].generation='revoked';inventory();
+  assert.equal(sharedQuotaSource(cfg),null);
   assert.throws(()=>verifyAttempt(next.pantheonProfile,models[1],{model:reserve.route,reasoning:{effort:'high'}}));
   rows[1].generation='v2';inventory();state.shared.paused=true;save();
   assert.throws(run);
+  assert.equal(sharedQuotaSource(cfg),null);
+});
+
+test('shared quota reads one private snapshot and respects tracking, identity and fences', t=>{
+  const dir=mkdtempSync(join(tmpdir(),'shared-quota-'));
+  t.after(()=>{delete process.env.PANTHEON_PROFILE_FILE;rmSync(dir,{recursive:true});});
+  const file=process.env.PANTHEON_PROFILE_FILE=join(dir,'profiles.json');
+  const inventory=join(dir,'connections.json');
+  const p={connectionId:'kimi',generation:'v3',model:'kimi',route:'pantheon-kimi',provider:'proxy',effort:'high'};
+  const state={version:1,revision:7,profiles:{zeus:p,main:p,seneca:p},
+    shared:{mode:'individual',primary:p,reserves:[],paused:false,calendarEnabled:true}};
+  const row={id:'kimi',generation:'v3',name:'Kimi Pro',quotaName:'Kimi',models:[{...p,tools:true,images:true,efforts:['high']}]};
+  const rows=[row,{id:'other',generation:'v4',name:'Other',models:[]}];
+  const cfg={models:{providers:{proxy:{api:'openai-responses',models:[{id:p.route,reasoning:true,input:['text','image']}]}}}};
+  const save=()=>{
+    writeFileSync(file,JSON.stringify(state),{mode:0o600});
+    writeFileSync(inventory,JSON.stringify(rows),{mode:0o600});
+  };
+  const expected={key:'Kimi',connectionId:'kimi',generation:'v3',route:p.route,revision:7};
+  save();
+  assert.deepEqual(sharedQuotaSource(cfg),expected);
+  assert.equal(readFileSync(file,'utf8'),JSON.stringify(state));
+  assert.equal(readFileSync(inventory,'utf8'),JSON.stringify(rows));
+  for (const invalid of [undefined,{}, {models:{providers:{}}}]) assert.equal(sharedQuotaSource(invalid),null);
+  for (const tracking of [{},{kimi:'hidden'},{kimi:'ignored'},{kimi:'stopped'}]) {
+    state.tracking=tracking;save();
+    assert.equal(sharedQuotaSource(cfg),null);
+  }
+  delete state.tracking;row.name='New plan';save();
+  assert.equal(sharedQuotaSource(cfg),null);
+  state.tracking={kimi:'tracked',other:'hidden'};save();
+  assert.deepEqual(sharedQuotaSource(cfg),expected);
+  delete row.name;save();
+  assert.equal(sharedQuotaSource(cfg),null);
+  row.name='New plan';
+  p.generation=row.generation=3;save();
+  assert.equal(sharedQuotaSource(cfg),null);
+  p.generation=row.generation='v3';
+  for (const key of ['Other','','  ','Kimi\nOther','**Kimi**','Сбросы','Осталось лимитов',17]) {
+    row.quotaName=key;save();
+    assert.equal(sharedQuotaSource(cfg),null);
+  }
+  row.quotaName='Kimi';
+  for (const fence of ['blocked','switching','removing']) {
+    state[fence]=true;save();
+    assert.equal(sharedQuotaSource(cfg),null);
+    delete state[fence];
+  }
+  save();
+  writeFileSync(file+'.lock','',{mode:0o600});
+  assert.equal(sharedQuotaSource(cfg),null);
+  assert.equal(profileFor('hestia',cfg).route,p.route);
+  rmSync(file+'.lock');
+  assert.deepEqual(sharedQuotaSource(cfg),expected);
+  chmodSync(inventory,0o644);
+  assert.equal(sharedQuotaSource(cfg),null);
 });
 
 test('outgoing projection omits unrelated history and denies tools on incomplete media',async()=>{

@@ -4,6 +4,7 @@ import {o as normalizeTarget, s as parseTarget} from './targets-CsXx-Ab0.mjs';
 import {n as defaultTelegramAccount} from './account-selection-UmyVcX3v.mjs';
 import {c as metadata, j as setMetadata, m as hostNotice, o as copyMetadata, x as terminalContent} from './reply-payload-ZGNrJSsP.mjs';
 import {researchAuthority,zeusResearch} from './pantheon-zeus-research.mjs';
+import {sharedQuotaSource} from './pantheon-agent-profiles.mjs';
 
 function forums(config) {
   return (config.bindings ?? []).filter(b => b.agentId?.trim().toLowerCase() === 'hestia' &&
@@ -22,6 +23,12 @@ function scheduledConfig({account,forum},admit){
 
 export function scheduledCurrent(scope,admit){
   return scheduledConfig(scope,admit)!==null;
+}
+
+// Use the gateway's live registry and the same process-local route cooldowns as pinRun.
+export function forumQuotaSource(scope,admit){
+  const cfg=scheduledConfig(scope,admit);
+  return cfg?sharedQuotaSource(cfg):null;
 }
 
 export function scheduledAuthority(scope,admit){

@@ -87,6 +87,46 @@ class CalendarTest(unittest.TestCase):
     def settle(self, ready, **kwargs):
         return self.run_item('settle', request='msg5', item='check', related=ready['write'], **kwargs)
 
+    def test_lunch_staged_first_waits_for_shortening_even_with_approved_overlap(self):
+        for end, outcome in [('12:30', 'verified'), ('12:30', 'failed'), ('12:30', 'unknown'),
+                             ('12:45', 'verified')]:
+            with self.subTest(end=end, outcome=outcome):
+                self.db = self.root / f'reverse-{end}-{outcome}.sqlite'
+                self.events = [self.book]
+                lunch = self.run_item('stage', **self.lunch, operation='create', summary='Обед',
+                                      events=self.events, **self.window('12:30', '13:00'))
+                pair = self.run_item('stage', related=self.lunch, revision=lunch['revision'],
+                                     operation='update', event=self.book, events=self.events,
+                                     **self.window('12:00', end))
+                approval = end == '12:45'
+                self.assertEqual(pair['conflicts'], [self.window('12:30', end)] if approval else [])
+                first = self.advance(pair, approved=approval)
+                self.assertEqual(first['write'], self.first)
+                if outcome == 'verified':
+                    self.events = [dict(self.book, **first['fields'])]
+                    settled = self.settle(first, event=self.events[0])
+                    self.assertNotIn('fields', self.advance(settled, events=[self.book]))
+                    self.assertEqual(self.advance(settled)['write'], self.lunch)
+                else:
+                    evidence = dict(rejected=True) if outcome == 'failed' else dict(error='timeout')
+                    settled = self.settle(first, **evidence)
+                    self.assertEqual(settled['status'], outcome)
+                    self.assertNotIn('fields', self.advance(settled, related=self.lunch, approved=True))
+
+    def test_swap_cannot_start_while_each_move_needs_the_other_slot(self):
+        self.events = [self.book, self.call]
+        move = self.run_item('stage', operation='update', event=self.book, events=self.events,
+                             **self.window('13:00', '14:00'))
+        swap = self.run_item('stage', **self.latest, related=self.first, revision=move['revision'],
+                             operation='update', event=self.call, events=self.events,
+                             **self.window('12:00', '13:00'))
+        self.assertEqual(swap['conflicts'], [])
+        for ref in (self.first, self.latest):
+            result = self.advance(swap, related=ref, approved=True)
+            self.assertEqual(result['status'], 'blocked')
+            self.assertNotIn('fields', result)
+        self.assertEqual(self.run_item('inspect', related=self.first), swap)
+
     def test_approval_applies_only_to_shown_final_pair_and_once(self):
         lunch = self.stage_pair(self.call)
         final = self.correct_lunch(lunch['revision'])

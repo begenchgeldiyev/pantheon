@@ -221,6 +221,12 @@ def times(window):
     return f'{start:{fmt}}–{end:{fmt}}'
 
 
+def overlap(a, b):
+    start, end = max(a['start'], b['start']), min(a['end'], b['end'])
+    if start < end:
+        return dict(start=start, end=end)
+
+
 def snapshot_conflicts(members, events):
     """Bind consent to the exact overlapping pairs, even for equal overlap windows."""
     if not isinstance(events, list):
@@ -252,9 +258,8 @@ def snapshot_conflicts(members, events):
     external = [([key, window], window) for key, (_, window) in sorted(busy.items())]
     for i, (ref, a) in enumerate(final):
         for other, b in final[i + 1:] + external:
-            start, end = max(a['start'], b['start']), min(a['end'], b['end'])
-            if start < end:
-                conflicts.append((ref, other, dict(start=start, end=end)))
+            if window := overlap(a, b):
+                conflicts.append((ref, other, window))
     return json.dumps(conflicts)
 
 
@@ -375,6 +380,21 @@ def stage(db, group, member, key, item, now):
     return group.response(now)
 
 
+def next_write(members):
+    """A final overlap can be approved. Extra overlap with an unmoved event cannot."""
+    pending = [m for m in members if m.status == 'staged']
+    updates = [m for m in pending if m.plan['operation'] == 'update']
+    for candidate in pending:
+        for other in updates:
+            if candidate is other:
+                continue
+            occupied = overlap(candidate.fields, other.plan['original'])
+            if occupied and overlap(occupied, other.fields) != occupied:
+                break
+        else:
+            return candidate
+
+
 def advance(db, group, item, now):
     # Consume exactly one permission. A changed conflict invalidates the shown
     # revision, including when approved was supplied on this very call.
@@ -392,7 +412,11 @@ def advance(db, group, item, now):
         if item.get('approved') is not True:
             return answer
         group.approved = True
-    write = next(m for m in group.members if m.status == 'staged')
+    write = next_write(group.members)
+    if write is None:
+        answer = group.response(now, 'blocked')
+        answer['summary'] += '. Нет свободного интервала для первого изменения'
+        return answer
     write.status, write.touched = 'unknown', now
     db.execute(f"UPDATE operations SET status='unknown', touched=? WHERE {KEY}", (now, *write.key))
     group.save(db)

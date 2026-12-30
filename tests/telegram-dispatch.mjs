@@ -881,7 +881,7 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
   globalThis.fixtureTelegramGateway=async({method,params})=>{
     assert.equal(method,'message.action');
     attempts.push(params);
-    if(uncertain)throw Error('submission unknown');
+    if(uncertain)throw uncertain;
     return {ok:true,chatId:'123',messageId:'45338'};
   };
   const context=telegramContext(cfg,{api:{getChat:async()=>({}),setMessageReaction:async()=>true,sendMessage:assert.fail}});
@@ -999,11 +999,103 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
   assert.deepEqual(generated,[45002,45006]);
   assert.equal((await reply(id++,'Теперь эти же слова текстом')).text,args.message);
   assert.equal((await reply(id++,'И ещё раз')).mediaUrl,audioPath);
-  uncertain=true;
-  const count=attempts.length;
-  await assert.rejects(tool.execute('uncertain',{...args,message:'Ещё один ответ.'}),/submission unknown/);
-  assert.equal(attempts.length,count+1);
-  assert.equal(attempts.at(-1).params.media,audioPath);
+  const {completeEmbeddedRun}=await load('embedded-agent-BgECZgbU.mjs');
+  const {r:GatewayTimeout}=await load('protocol-request-BJ6X44Q9.mjs');
+  const {t:GatewayTransportError}=await load('transport-error-NkgI1q2F.mjs');
+  const timeout=requestSent=>new GatewayTimeout({method:'message.action',timeoutMs:10,requestSent});
+  const transport=requestDispatched=>new GatewayTransportError({kind:'timeout',connectionDetails:{},requestDispatched});
+  for(const fallback of [false,true])for(const error of [Error('submission unknown'),timeout(true),transport(true)]){
+    failed=fallback;
+    uncertain=error;
+    const count=attempts.length;
+    const receipt=await tool.execute(call.id,args);
+    assert.equal(attempts.length,count+1);
+    const submitted=attempts.at(-1).params;
+    if(fallback)assert.match(submitted.message,/^От Сенеки\.\s+HEARTBEAT_OK\s+Не удалось озвучить/);
+    else assert.equal(submitted.media,audioPath);
+    assert.equal(receipt.details.status,'unknown');
+    assert.equal(receipt.details.ok,undefined);
+    assert.equal(receipt.details.messageId,undefined);
+    for(const wrapped of [false,true]){
+      const id='openclaw:core:message';
+      const sent=wrapped?{...call,name:'dispatch_action',arguments:{id,args}}:call;
+      const outcome=wrapped?{details:{tool:{id,name:'message'},result:receipt}}:receipt;
+      const response={...outcome,role:'toolResult',toolName:sent.name,toolCallId:sent.id,isError:false};
+      const run={...attempt,messagesSnapshot:[attempt.messagesSnapshot[0],{role:'assistant',content:[sent],stopReason:'toolUse'},response,final],
+        toolMetas:[{toolCallId:sent.id,toolName:sent.name}],assistantTexts:[],sourceReplyDeliveryState:'missing',
+        messagingToolSentTargets:[],messagingToolSentTexts:[],messagingToolSentMediaUrls:[]};
+      const input={...params,attempt:run};
+      assert.equal(silent(input),true);
+      assert.equal(continuation(input),null);
+      const {result}=await completeEmbeddedRun({attempt:run,attemptAssistant:final,emptyAssistantReplyIsSilent:silent(input),
+        payloadCount:0,payloadsForTerminalPath:[],replayState:run.replayMetadata,terminalState:{outcome:{status:'ok'}},
+        runParams:{},apiKeyInfo:{},activeErrorContext:{},traceAttempts:[],contextRecoveryState:{autoCompactionCount:0},
+        prepared:{reportedModelRef:{provider:'fixture',model:'fixture'},replyDeliveryState:'missing',sourceReplyDeliveryState:'missing',preparedTerminalReply:{}},
+        resolveReplayInvalid:()=>false,setTerminalLifecycleMeta(){},startedAtMs:Date.now()});
+      assert.equal(result.meta.pantheonIntentionalSilence,true);
+      const outer=await repliesFor(result,undefined,{agentId:'seneca',inputProvenance:source});
+      assert.deepEqual(outer.immediate,[]);
+      assert.equal(outer.followup.kind,'suppress');
+      assert.equal(outer.completion.outcome,'silent');
+      response.toolCallId='other';
+      assert.equal(silent(input),false);
+      response.toolCallId=sent.id;
+      if(!wrapped){
+        response.details={status:'unknown',chatId:'123'};
+        assert.equal(silent(input),false);
+        response.details={...receipt.details,chatId:'321'};
+        assert.equal(silent(input),false);
+        delete response.details;
+        assert.equal(silent(input),false);
+      }
+    }
+  }
+  failed=false;
+  for(const error of [timeout(false),transport(false),Object.assign(Error('rejected'),{error_code:403}),
+    Object.assign(Error('invalid request'),{name:'GatewayClientRequestError',code:'INVALID_REQUEST'})]){
+    uncertain=error;
+    await assert.rejects(tool.execute('rejected',args),error);
+  }
+  uncertain=Error('submission unknown');
+  await assert.rejects(tool.execute('unformatted',{...args,target:'321'}),uncertain);
+  const beforeTimeout=attempts.length;
+  uncertain=timeout(true);
+  await assert.rejects(tool.execute('unformatted-timeout',{...args,target:'321'}),uncertain);
+  assert.equal(attempts.length,beforeTimeout+2); // Native reconciliation stays enabled elsewhere.
+});
+
+test('reply format applies to a private owner batch without authorizing commands',{skip:!december},async t=>{
+  const {r:dispatchInbound}=await load('dispatch-D9zCt8VO.mjs');
+  const {cfg,message,speech,audioPath}=await replyFormatFixture(t,()=>false);
+  const context=telegramContext(cfg,{api:{getChat:async()=>({}),setMessageReaction:async()=>true,sendMessage:assert.fail}});
+  let id=45500;
+  const reply=async(text,answer,batch,merge=false)=>{
+    const first={...message,message_id:++id,text:'Вопрос',...batch};
+    const last={...message,message_id:++id,text};
+    const {ctxPayload:ctx}=await context(merge?{...first,text:first.text+'\n'+text}:last,[],batch?{
+      bufferedMessages:[first,last],...merge?{ingressBuffer:'text-batch',messageIdOverride:String(last.message_id)}:{}
+    }:{});
+    if(batch)assert.equal(ctx[Symbol.for('pantheon.telegram.origin')],undefined);
+    const attempts=[];
+    await dispatchInbound({ctx,cfg,replyResolver:async()=>({text:answer}),
+      dispatcherOptions:{async deliver(payload){attempts.push(payload);},onError:assert.fail}});
+    assert.equal(attempts.length,1);
+    return attempts[0];
+  };
+  assert.match((await reply('Дальше отвечай голосом')).text,/голосом/);
+  assert.equal((await reply('Первый вопрос','Первый ответ')).mediaUrl,audioPath);
+  const words='Кофе,  чай,\nвода.';
+  assert.equal((await reply('Вернись к текстовым ответам',words,{})).mediaUrl,audioPath);
+  assert.match((await reply('Какой режим ответов?')).text,/голосом/);
+  assert.equal((await reply('Теперь эти же слова текстом')).text,words);
+  const merged='Ответ на два сообщения.';
+  assert.equal((await reply('с подробностями',merged,{},true)).mediaUrl,audioPath);
+  for(const other of [{from:{id:321,is_bot:false}},{chat:{type:'private',id:321}},{message_thread_id:7},
+    {is_topic_message:true},{direct_messages_topic:{topic_id:7}},{from:{id:123,is_bot:true}}]){
+    assert.equal((await reply('Вопрос','Чужой ответ',other)).text,'Чужой ответ');
+  }
+  assert.equal((await reply('Теперь эти же слова текстом')).text,merged);
+  assert.deepEqual(speech.map(s=>s.text),['Первый ответ',words,merged]);
 });
 
 test('reply format submits once through native Telegram even when acknowledgement is lost',{skip:!december},async t=>{

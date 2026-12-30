@@ -72,9 +72,15 @@ export function intentionalSilence(attempt) {
     return !!target && args.timeoutSeconds === 0 && receipt.status === 'accepted' &&
       (receipt.sessionKey === undefined || receipt.sessionKey === args.sessionKey || (target === 'main' && receipt.sessionKey === 'main'));
   }
-  return args.action === 'send' && args.channel === 'telegram' && receipt.ok === true &&
+  if (args.action !== 'send' || args.channel !== 'telegram' || !receipt.chatId ||
+      String(receipt.chatId) !== String(args.target).replace(/^telegram:/, '')) return false;
+  // Only native tool details can settle an uncertain formatted submission.
+  // A text block containing the same JSON is not a receipt.
+  if (receipt.status === 'unknown') return receipt === envelope.details && receipt.pantheonFormattedReply === true &&
+    receipt.ok === undefined && receipt.success === undefined && !receipt.messageId && args.threadId == null;
+  return receipt.ok === true &&
     (receipt.status === undefined || receipt.status === 'ok') &&
-    !!receipt.messageId && !!receipt.chatId && String(receipt.chatId) === String(args.target).replace(/^telegram:/, '');
+    !!receipt.messageId;
 }
 
 export const telegramPhotoInput = Symbol('pantheon.telegramPhotoInput');
@@ -83,6 +89,23 @@ export const telegramPhotoInput = Symbol('pantheon.telegramPhotoInput');
 export function originalTelegramMessage(original, message) {
   return original === message || (original.chat?.type === 'private' && original.chat.is_forum === undefined &&
     isDeepStrictEqual(message,{...original,chat:{...original.chat,is_forum:false}}));
+}
+
+// A text batch uses the first update for context and the last ID for replies.
+// It can carry a reply preference, never an original command.
+export function privateReplyId(original, message, options, messageId, cfg) {
+  const owner = original?.chat?.id;
+  const privateOwner = item => item?.chat?.type === 'private' && item.chat.id === owner &&
+    item.from?.id === owner && item.from.is_bot === false && !item.sender_chat &&
+    item.message_thread_id == null && !item.is_topic_message && !item.direct_messages_topic;
+  if (!owner || !privateOwner(original) || !privateOwner(message) || original.message_id !== message.message_id || options?.pantheonAlbumMessages ||
+      !cfg.commands?.ownerAllowFrom?.includes(`telegram:${owner}`)) return false;
+  const batch = options?.bufferedMessages;
+  if (batch?.length) {
+    if (!batch.every(privateOwner) || !batch.some(item => item.message_id === original.message_id) ||
+        String(batch.at(-1).message_id) !== messageId) return false;
+  } else if (!originalTelegramMessage(original, message) || String(original.message_id) !== messageId) return false;
+  return messageId;
 }
 export const unavailablePhotoNotice = 'The current Telegram photos are unavailable or incomplete. Do not forward the request or act on the caption alone. Ask the user immediately for the missing details in text.';
 export const photoTargetAgent = (key) => {

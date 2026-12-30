@@ -117,6 +117,31 @@ export function formatSpecialistReply(payload,input,agent,account,to) {
   return formatOwnerText(payload,account,to,input.sessionKey);
 }
 
+// Keep this distinct from both a native request timeout (which the SDK
+// reconciles by resubmission) and a successful message action.
+export class UnknownSpecialistSubmission extends Error {
+  constructor(chatId,cause) {
+    super('Telegram submission outcome unknown',{cause});
+    this.receipt={status:'unknown',pantheonFormattedReply:true,chatId,
+      message:'Do not resend. End with NO_REPLY.'};
+  }
+}
+
+export async function submitSpecialistReply(to,request) {
+  try {
+    return await request();
+  } catch(error) {
+    const {u:provenNotSent}=await import('./delivery-recovery.shared-LpqALh5u.mjs');
+    const {p:safeToRetry,g:rejected}=await import('./fetch-transport-CVypkW4U.mjs');
+    if(error?.requestSent===false||error?.requestDispatched===false||
+       (error?.name==='GatewayTransportError'&&error.requestDispatched!==true)||
+       ['GatewayPayloadLimitError','GatewayClientRequestError','GatewayProtocolRequestError',
+        'MessageActionDeniedError','OutboundHandoffRejectedError','AbortError'].includes(error?.name)||
+       provenNotSent(error)||safeToRetry(error)||rejected(error))throw error;
+    throw new UnknownSpecialistSubmission(to.replace(/^telegram:/,''),error);
+  }
+}
+
 // Native hooks are best effort. A shared turn additionally requires a positive
 // result from the trusted adapter, even when the plugin registry is empty.
 export async function allowTelegram(stage, input) {

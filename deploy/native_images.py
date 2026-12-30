@@ -161,7 +161,7 @@ PATCHES = {
         ('payload:e,kind:a.kind,channel:s.Surface??s.Provider,', '''
           payload:e,kind:a.kind,channel:s.Surface??s.Provider,
           pantheonMessageId:s.ChatType==='direct' && c.threadId==null && s.SenderIsBot===false &&
-            String(s[Symbol.for('pantheon.telegram.origin')]?.message.message_id)===c.messageId ? c.messageId : undefined,'''),
+            s[Symbol.for('pantheon.telegram.reply-id')]===c.messageId ? c.messageId : undefined,'''),
         ('payload:e.payload,kind:e.hook.kind,', 'payload:e.payload,kind:e.hook.kind,pantheonMessageId:e.hook.pantheonMessageId,'),
         _before('if(!t?.hasHooks(`reply_payload_sending`))return e.payload;',
                 'if(!await allowTelegram("reply",e))return null;'),
@@ -196,18 +196,32 @@ PATCHES = {
     'openclaw-tools-D0iswJkw.mjs': (
         'fb5ca89ed52fda607f59e3247e7ac5029a410e8e915572f022cb8713874c8f81',
         ('sourceReplySessionKey:e?.runSessionKey,sessionId:e?.sessionId,',
-         'sourceReplySessionKey:e?.runSessionKey,pantheonSource:e?.inputProvenance,sessionId:e?.sessionId,'),
+         'sourceReplySessionKey:e?.runSessionKey,pantheonSource:y==="send"?e?.inputProvenance:undefined,sessionId:e?.sessionId,'),
     ),
+    'fetch-transport-CVypkW4U.mjs': ('6063a0e22de5dba1da23109c1faa0092579a2e2f3fb07a182a1348f47c8d6b0d',),
+    'delivery-recovery.shared-LpqALh5u.mjs': ('f697c15f80bd8004ebe8ac90a40538461842a4b3a7e0f2c02972859830af3806',),
     'message-action-runner-DstLiQFF.mjs': (
         '7a99bd6cbe6930d4b1c5dc5c1c8113d7f43f64a9c831111de57925754eb81c7b',
         _before('async function executeMessageSend(e){',
-                'import {formatSpecialistReply} from "./pantheon-telegram-boundary.mjs";'),
+                'import {formatSpecialistReply,submitSpecialistReply,UnknownSpecialistSubmission} from "./pantheon-telegram-boundary.mjs";'),
         _before('if(w!==m.payload){m=updateSendPayloadPartsFromReplyPayload(m,w);', '''
+          let pantheonReplyTo;
           if(!o && r==='telegram' && v==null && y?.threadId==null && !n.buffer && !m.forceDocument &&
              c.actionOrigin==='message-tool' && !c.messageActionAuthorization?.scheduled) {
             throwIfAborted(d);
-            w=await formatSpecialistReply(w,c,l,a,p);
+            const formatted=await formatSpecialistReply(w,c,l,a,p);
+            if(formatted!==w)pantheonReplyTo=p;
+            w=formatted;
           }'''),
+        ('executeGatewayAction(e,{action:f,reply:S,result:',
+         'executeGatewayAction(e,{action:f,reply:S,pantheonReplyTo,result:'),
+        # Intercept only the request after the native handoff check, before
+        # timeout reconciliation can submit it again. Skip delivery accounting.
+        ('assertOutboundHandoffCurrent(i);return request(m)',
+         'assertOutboundHandoffCurrent(i);return t.pantheonReplyTo?submitSpecialistReply(t.pantheonReplyTo,()=>request(m)):request(m)'),
+        ('function projectGatewayQueuedDeliveryResult(e){', '''
+          function projectGatewayQueuedDeliveryResult(e){
+            if(e instanceof UnknownSpecialistSubmission)return e.receipt;'''),
     ),
     'outbound-adapter-AogTtxr2.mjs': ('8563f1c4ad2a0af8819bfaf3f369dedcc87ce11081394583620a5c0185d7e812',),
     'polling-session-BdBWkWLx.mjs': ('783c7a07ba5ad85201d6a44d1478cd8e510707a7a9dc6f88051293fd7530b73c',),
@@ -216,7 +230,7 @@ PATCHES = {
         '5e34e82b84081364c0bfaaddb02c63b6b256f73fe5b54fa3bcdd105ac885fe7e',
         ('const a=await routeReply({payload:A!==void 0?',
          'const a=await routeReply({pantheonMessageId:A&&A===E&&n.queued.originatingThreadId==null&&'
-         'isPrivateTurn(n.queued,n.config)?A:undefined,payload:A!==void 0?'),
+         'n.queued.pantheonReplyEligible!==false&&isPrivateTurn(n.queued,n.config)?A:undefined,payload:A!==void 0?'),
         ('if(!r||e.steeringIntent?.kind===`new-execution`',
          'if(t.pantheonPhotoTurn||!r||e.steeringIntent?.kind===`new-execution`'),
         _before('async function handleReplyAgentRunError(e,t){', '''
@@ -402,10 +416,12 @@ PATCHES = {
           import {acceptsProfiles,sharedStatus} from './pantheon-agent-profiles.mjs';
           import {telegramReply} from './pantheon-image-reply.mjs';
           import {a as imageConfig} from './runtime-snapshot-CHOx-IX-.mjs';
-          import {originalTelegramMessage,telegramImages,telegramPhotoInput} from './pantheon-native-images.mjs';'''),
+          import {originalTelegramMessage,telegramImages,telegramPhotoInput,privateReplyId} from './pantheon-native-images.mjs';'''),
         ('{audioTranscribedMediaIndex:ae}', '{audioTranscribedMediaIndex:ae,preflightTranscript:J}'),
         _before('const ve=resolveAckReaction(f,G.agentId,', '''
           const original=t.update?.message;
+          if(G.agentId==='zeus' && !j && $.InboundEventKind!=='room_event')
+            $[Symbol.for('pantheon.telegram.reply-id')]=privateReplyId(original,k,u,$.MessageSid,f);
           if(original && !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages &&
              original.message_id===k.message_id && original.chat.id===k.chat.id && original.from?.id===k.from?.id)
             $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f,
@@ -476,7 +492,8 @@ PATCHES = {
           }):undefined;
           const pantheonImageReply=!D.isHeartbeat && !c && De==='telegram' && !J?.scheduledAutomation &&
             !J?.internalEventExecution && (!Oe||Oe.kind==='external_user') ? H[Symbol.for('pantheon.image.reply')] : undefined;
-          const _t={pantheonPhotoTurn,pantheonImageReply,disableCollectBatching:Boolean(photo||pantheonImageReply||J?.operatorAuthority?.participationCeiling),'''),
+          const _t={pantheonPhotoTurn,pantheonImageReply,...H[Symbol.for('pantheon.telegram.reply-id')]===false?{pantheonReplyEligible:false}:{},
+            disableCollectBatching:Boolean(photo||pantheonImageReply||J?.operatorAuthority?.participationCeiling),'''),
         ('resolvedQueue:J?.operatorAuthority?.participationCeiling?{...d,mode:`followup`}:d,'
          'shouldSteer:J?.operatorAuthority?.participationCeiling?false:h,shouldFollowup:J?.operatorAuthority?.participationCeiling?true:g,',
          'resolvedQueue:_t.disableCollectBatching?{...d,mode:`followup`}:d,'

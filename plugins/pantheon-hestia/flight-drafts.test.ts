@@ -1,0 +1,298 @@
+import {expect,setSystemTime,test} from 'bun:test';
+import {Bridge,type Settings} from './bridge.ts';
+import type {TrustedTurn} from './contracts.ts';
+import type {Research} from './research.ts';
+
+const names={'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],
+  'сочи':['city_aer','Сочи'],'москву':['city_mow','Москва'],'томска':['city_tof','Томск']} as const;
+const settings:Settings={account:'test',forum:'-100111',pair:['11','22'],bot:'33',topics:{},terms:{tea:'чай'},watchRules:[]};
+const start='Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых, эконом, без багажа';
+const complete=start.replace('из Казани','из Казани в Сочи');
+const expected='авиабилеты Казань Сочи Альфа-Тревел 2027-05-19 взрослых: 2 эконом без багажа';
+
+const itinerary='Казань → Сочи, Альфа-Тревел, 2027-05-19, взрослых: 2, эконом, без багажа';
+
+async function fixture(){
+  const access={...settings,epoch:1,verified:true,membershipPaused:false,ownerPaused:false,calendarEnabled:false};
+  const calls:string[]=[],queries:string[]=[];
+  const bridge=new Bridge(async({action,command,source})=>{
+    if(action==='grant'||action==='setup')return access;
+    if(action==='resolve')return !access.ownerPaused&&(source as TrustedTurn['origin']).epoch===access.epoch;
+    if(action==='admit'||action==='discover')return true;
+    if(action==='invoke'){
+      calls.push((command as {op:string}).op);
+      return {status:'ok',data:{}};
+    }
+    throw Error('Unexpected operation');
+  },undefined,names);
+  await bridge.setup(settings);
+  let id=100;
+  async function admit(text:string,extra:Record<string,unknown>={}){
+    const message={date:Math.floor(Date.now()/1000),message_id:++id,text,from:{id:11,is_bot:false},
+      chat:{id:-100111,type:'supergroup',is_forum:true},is_topic_message:true,message_thread_id:34,...extra};
+    return bridge.admit('test',{update_id:id+10,message});
+  }
+  async function open(text:string,extra?:Record<string,unknown>){
+    const turn=await admit(text,extra);
+    if(!turn)throw Error('Expected admitted turn');
+    return turn;
+  }
+  const response=(turn:TrustedTurn)=>bridge.flight(turn)?.clarify??'';
+  const reply=async(text:string)=>response(await open(text));
+  const research:Research=async query=>{
+    queries.push(query);
+    return {answer:'Открытые источники',sources:[],untrusted:true};
+  };
+  const search=(turn:TrustedTurn)=>bridge.search(turn,{kind:'general',subjects:['tea']},research,new AbortController().signal);
+  async function blocked(turn:TrustedTurn){
+    const before=queries.slice();
+    expect((await search(turn)).status).not.toBe('ok');
+    expect(queries).toEqual(before);
+  }
+  return {bridge,access,research,admit,open,reply,response,search,blocked,queries,calls};
+}
+
+function approval(summary:string){
+  const match=summary.match(/Подтверждаю поиск [a-f0-9]{8}\b/u);
+  if(!match)throw Error('Missing confirmation in '+summary);
+  return match[0];
+}
+
+test('collection only asks for the missing field and submits the corrected public flight once',async()=>{
+  const {bridge,open,blocked,response,search,queries,calls}=await fixture();
+  const first=await open(start+'. Встреча в Москве, private-canary');
+  expect(response(first)).toBe('Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+  const second=await open('В Сочи');
+  const old=approval(response(second));
+  const edit=await open('Нет, на 19 мая');
+  const current=approval(response(edit));
+  expect(current).not.toBe(old);
+  expect(response(edit)).toContain(itinerary);
+  const confirm=await open(current);
+  for(const turn of [first,second,edit,confirm]){
+    for(const op of ['budget.add','budget.trip','watch.start','reminder.create'] as const)
+      expect((await bridge.invoke(turn,op,{})).status).toBe('denied');
+    expect((await bridge.plan(turn,'create',{},{} as never)).status).toBe('denied');
+    if(turn!==confirm)await blocked(turn);
+  }
+  expect(calls).toEqual([]);
+  await blocked(await open(old));
+  expect((await search(confirm)).status).toBe('ok');
+  expect(bridge.flight(confirm)?.link).toContain('sd=190527');
+  await blocked(confirm);
+  await blocked(await open(current));
+  expect(queries).toEqual([expected]);
+});
+
+test('ambiguous fields stay unresolved and unrelated known fields survive each reply',async()=>{
+  const {reply,open,blocked,queries}=await fixture();
+  for(const [ambiguous,question,fix] of [
+    [complete.replace('из Казани','из Казани или из Томска'),'Откуда летим?','Из Казани'],
+    [complete.replace('в Сочи','в Сочи или в Москву'),'Куда летим?','Сочи'],
+    [complete.replace('в Сочи','в Сочи или в Неизвестноград'),'Куда летим?','В Сочи'],
+    [complete.replace('двое взрослых','двое или трое взрослых'),'Сколько взрослых?','Двое взрослых'],
+    [complete.replace('18 мая','18 или 19 мая'),'Дата вылета?','На 18 мая'],
+    [complete.replace('18 мая','31 апреля'),'Дата вылета?','На 18 мая'],
+    [complete.replace(' 2027',''),'Год вылета?','2027'],
+    [complete.replace('двое взрослых','двое взрослых или трое взрослых'),'Сколько взрослых?','Двое взрослых'],
+    [complete.replace('эконом','эконом или бизнес'),'Подходит ли экономкласс?','Эконом'],
+    [complete+' или с багажом','С багажом или без багажа?','Без багажа'],
+  ]){
+    expect((await reply(ambiguous)).split('. ').at(-1)).toBe(question);
+    const summary=await reply(fix);
+    expect(summary).toContain(itinerary.replace('05-19','05-18'));
+    approval(summary);
+  }
+  await blocked(await open('В Сочи или в Москву'));
+  expect(await reply('В Сочи')).toContain('2027-05-18');
+  expect(await reply('На 18 или 19 мая')).toEndWith('Дата вылета?');
+  expect(await reply('На 19 мая')).toContain(itinerary);
+  expect(queries).toEqual([]);
+});
+
+for(const dates of ['18 мая 2027 либо 19 мая 2027','18 либо 19 мая 2027']){
+  test(`initial date choice keeps the year and blocks lookup until clarified and confirmed: ${dates}`,async()=>{
+    const {open,response,blocked}=await fixture();
+    const first=await open(complete.replace('18 мая 2027',dates));
+    expect(response(first)).toBe('Казань → Сочи, Альфа-Тревел, 2027 г., взрослых: 2, эконом, без багажа. Дата вылета?');
+    await blocked(first);
+    const clarified=await open('На 19 мая');
+    expect(response(clarified)).toContain(itinerary);
+    approval(response(clarified));
+    await blocked(clarified);
+  });
+}
+
+test('wrong author, topic, epoch, stale timestamps, quotes and malformed confirmations cannot authorize generic research',async()=>{
+  const {admit,open,reply,blocked,search,access,queries}=await fixture();
+  await reply(start);
+  const code=approval(await reply('В Сочи'));
+  for(const extra of [{from:{id:22,is_bot:false}},{message_thread_id:70},{quote:{text:code}},
+    {reply_to_message:{text:code}},{date:Math.floor(Date.now()/1000)-601},{message_id:1},
+    ...['blockquote','expandable_blockquote','text_link','code','pre'].map(type=>({entities:[{type,offset:0,length:code.length}]}))])
+    await blocked(await open(code,extra));
+  expect(await admit(code,{forward_origin:{type:'user'}})).toBeNull();
+  for(const text of ['Да','Подтверждаю','Подтверждаю поиск',code+' ещё',code+'0','«'+code+'»','Не '+code])
+    await blocked(await open(text));
+  const active=await open(code);
+  access.ownerPaused=true;
+  await blocked(active);
+  access.ownerPaused=false;
+  access.epoch++;
+  await blocked(active);
+  await blocked(await open(code));
+  expect(queries).toEqual([]);
+  expect((await search(await open('Найди информацию о чае'))).status).toBe('ok');
+  expect(queries).toEqual(['информация чай']);
+});
+
+test('a draft expires ten minutes after creation, including a pending confirmation',async()=>{
+  const {open,reply,blocked}=await fixture();
+  const now=Date.now();
+  try{
+    setSystemTime(now);
+    await reply(start);
+    setSystemTime(now+599000);
+    const code=approval(await reply('В Сочи'));
+    const active=await open(code);
+    setSystemTime(now+600000);
+    await blocked(active);
+    await blocked(await open(code));
+    expect(await reply('На 19 мая')).toBe('');
+  }finally{setSystemTime()}
+});
+
+test('a correction, cancellation or replacement wins during the final asynchronous access check',async()=>{
+  for(const edit of ['Нет, на 19 мая','Отмени поиск','Не ищи','Передумала',start.replace('Казани','Томска')]){
+    const {open,reply,search,research,blocked,queries}=await fixture();
+    await reply(start);
+    const code=approval(await reply('В Сочи'));
+    const current=await open(code);
+    const checking=Promise.withResolvers<void>(),resume=Promise.withResolvers<boolean>();
+    research.current=()=>{checking.resolve();return resume.promise};
+    const pending=search(current);
+    await checking.promise;
+    await reply(edit);
+    resume.resolve(true);
+    expect((await pending).status).not.toBe('ok');
+    await blocked(await open(code));
+    expect(queries).toEqual([]);
+  }
+});
+
+test('concurrent confirmations have one winner while an independent topic remains usable',async()=>{
+  const {open,reply,response,search,blocked,queries}=await fixture();
+  const other={message_thread_id:78};
+  await reply(start);
+  await open(start.replace('Казани','Томска'),other);
+  const a=approval(await reply('В Сочи'));
+  const b=approval(response(await open('В Москву',other)));
+  await blocked(await open(a,other));
+  const first=await open(a),second=await open(a);
+  const results=await Promise.all([search(first),search(second)]);
+  expect(results.filter(r=>r.status==='ok')).toHaveLength(1);
+  expect((await search(await open(b,other))).status).toBe('ok');
+  expect(queries).toEqual([expected.replace('05-19','05-18'),expected.replace('05-19','05-18').replace('Казань Сочи','Томск Москва')]);
+});
+
+test('one-shot lookup keeps an explicit independent trip and unrelated operations still work mid-draft',async()=>{
+  const {bridge,open,reply,search,calls,queries}=await fixture();
+  await reply(start);
+  const unrelated=await open('Проверь расходы в Сочи на 3 взрослых');
+  expect(bridge.flight(unrelated)).toBeUndefined();
+  expect((await bridge.invoke(unrelated,'budget.list',{})).status).toBe('ok');
+  expect(await reply('В Сочи')).toContain('взрослых: 2');
+  const request=await open('Веди расходы на поездку. '+complete+'. Код ABC123');
+  expect((await bridge.invoke(request,'budget.trip',{trip:'private-canary'})).status).toBe('ok');
+  expect((await search(request)).status).toBe('ok');
+  expect(calls).toEqual(['budget.list','budget.trip']);
+  expect(queries).toEqual([expected.replace('05-19','05-18')]);
+});
+
+test('the provider guard also rejects an edit between claiming a version and its first external request',async()=>{
+  const {bridge,open,reply,blocked}=await fixture();
+  await reply(start);
+  const code=approval(await reply('В Сочи'));
+  const turn=await open(code);
+  let live=true;
+  const result=await bridge.search(turn,{kind:'general',subjects:['tea']},async(_,guard)=>{
+    await reply('Нет, на 19 мая');
+    live=await guard.current();
+    return null;
+  },new AbortController().signal);
+  expect(live).toBeFalse();
+  expect(result.status).toBe('denied');
+  await blocked(await open(code));
+});
+
+test('only original route edits change the draft, and an unknown city clears the old destination',async()=>{
+  const {open,reply,blocked,queries}=await fixture();
+  await reply(start);
+  for(const extra of [{quote:{text:'В Сочи'}},{reply_to_message:{text:'В Сочи'}},
+    {entities:[{type:'blockquote',offset:0,length:6}]},{photo:[{}]}])
+    await blocked(await open('В Сочи',extra));
+  await blocked(await open('«В Сочи»'));
+  expect(await reply('Нет, на 19 мая')).toEndWith('Куда летим?');
+  const code=approval(await reply('В Сочи'));
+  expect(await reply('Нет, в Неизвестноград')).toEndWith('Куда летим?');
+  await blocked(await open(code));
+  expect(await reply('Сочи')).toContain(itinerary);
+  expect(queries).toEqual([]);
+});
+
+test('a pre-aborted generic lookup still fails without invoking research',async()=>{
+  const {bridge,open,research,queries}=await fixture();
+  const turn=await open('Проверь чай');
+  const result=await bridge.search(turn,{kind:'general',subjects:['tea']},research,AbortSignal.abort());
+  expect(result.status).toBe('failed');
+  expect(queries).toEqual([]);
+});
+
+test('polite corrections and foreign assent cannot dispatch a model query, unrelated turns still can',async()=>{
+  const {open,reply,blocked,response,search,queries}=await fixture();
+  await reply(start);
+  const old=approval(await reply('В Сочи'));
+  const edit=await open('Нет, на 19 мая, пожалуйста');
+  expect(response(edit)).toContain(itinerary);
+  await blocked(edit);
+  await blocked(await open(old));
+  const other={from:{id:22,is_bot:false}};
+  await blocked(await open('Да',other));
+  expect((await search(await open('Проверь чай',other))).status).toBe('ok');
+  expect((await search(await open(approval(response(edit))))).status).toBe('ok');
+  expect(queries).toEqual(['информация чай',expected]);
+});
+
+test('invalid or ambiguous date edits revoke a complete version and retain unrelated fields',async()=>{
+  const {open,reply,blocked,response}=await fixture();
+  for(const text of ['Нет, на 32 мая','Нет, на 19 мая или 20 июня','На 19.05.27','На 18 или 19 мая','Нет, на 19 мая или 20']){
+    await reply(start);
+    const code=approval(await reply('В Сочи'));
+    const edit=await open(text);
+    expect(response(edit)).toEndWith('Дата вылета?');
+    expect(response(edit)).not.toContain('Подтверждаю поиск');
+    await blocked(edit);
+    await blocked(await open(code));
+    expect(await reply('На 19 мая')).toContain(itinerary);
+  }
+});
+
+test('a verified voice can request a complete one-shot flight but cannot fill or confirm a draft',async()=>{
+  const {bridge,open,reply,search,blocked,queries}=await fixture();
+  async function voice(transcript:string){
+    const turn=await open('',{voice:{file_id:'fixture'}});
+    const item={origin:turn.origin,expires:Math.floor(Date.now()/1000)+60,transcript,
+      images:[],text:'',message:turn.origin.message,sampled:false,candidates:{}};
+    expect(bridge.bindVoice(turn,{clarify:false,items:[item]})).toBeTrue();
+    return turn;
+  }
+  const spoken=await voice(complete);
+  expect((await search(spoken)).status).toBe('ok');
+  await reply(start);
+  await blocked(await voice('В Сочи'));
+  expect(await reply('Нет, на 19 мая')).toEndWith('Куда летим?');
+  const code=approval(await reply('В Сочи'));
+  await blocked(await voice(code));
+  expect((await search(await open(code))).status).toBe('ok');
+  expect(queries).toEqual([expected.replace('05-19','05-18'),expected]);
+});

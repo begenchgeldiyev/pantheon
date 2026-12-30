@@ -463,6 +463,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     }
     if(op==='photo'&&!requests||(op==='search'||op==='reaction')&&run.photoOnly||!await bridge.current(turn,run.entry.research)||
         find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
+    if(!bridge.allowed(turn,op))return denied;
     if(op==='reaction'){
       // The model may resolve a free-form choice later in this turn. Leave
       // the first output available without forcing an unrelated reply into photo mode.

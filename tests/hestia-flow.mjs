@@ -380,8 +380,10 @@ async function questions(t,status,names){
       status,send:async(target,part)=>{sent.push({target,part});return 'sent';}},bridge);
   t.after(()=>gateway.stop());
   async function begin(input,research){
+    const previous=ctx;
     await globalThis[Symbol.for('pantheon.telegram.admission')]('test',input,research);
     await gateway.idle();
+    if(ctx===previous)return null; // Rejected updates never get the previous turn's tool.
     const active=ctx;
     assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](active,{input:[{role:'user',content:'x'}]}));
     const tool=gateway.tool(active);
@@ -1259,7 +1261,135 @@ test('Alfa: missing or quoted route needs clarification; quoted intent and negat
     const turn=await begin(u,async q=>{queries.push(q);return null});
     await turn.end('NO_REPLY');
   }
-  assert.deepEqual(queries,[]);assert.equal(sent.length,1);assert.match(sent[0].part.text,/откуда/iu);
+  assert.deepEqual(queries,[]);assert.equal(sent.length,1);
+  assert.equal(sent[0].part.text,'Вылет — Новосибирск, Альфа-Тревел, 2027-04-15, взрослых: 2, эконом, без багажа. Куда летим?');
+});
+
+const kazan='Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых, эконом, без багажа';
+const sochiQuery='авиабилеты Казань Сочи Альфа-Тревел 2027-05-19 взрослых: 2 эконом без багажа';
+async function alfaFlow(t){
+  const {begin,sent}=await questions(t,undefined,{...publicNames,
+    'казани':['city_kzn','Казань'],'сочи':['city_aer','Сочи']});
+  const queries=[];
+  const research=async(q,g)=>{queries.push(q);return evidence(g,'air')};
+  let id=940;
+  const open=(text,{actor=11,topic=34,extra={}}={})=>{
+    const input=update(++id,text,actor,topic);
+    Object.assign(input.message,extra);
+    return begin(input,research);
+  };
+  async function reply(text,options){
+    const before=sent.length;
+    const turn=await open(text,options);
+    await turn.end('NO_REPLY');
+    assert.equal(sent.length,before+1);
+    assert.equal(sent.at(-1).target.topic,options?.topic===1?'general':'34');
+    return sent.at(-1).part.text;
+  }
+  async function blocked(text,options){
+    const before=queries.slice();
+    const turn=await open(text,options);
+    // This general query would be valid on an ordinary turn.
+    assert.ok(['denied','clarify'].includes((await turn.call('search',museum)).status));
+    await turn.end('NO_REPLY');
+    assert.deepEqual(queries,before);
+  }
+  return {open,reply,blocked,sent,queries};
+}
+
+function confirmation(summary){
+  const match=summary.match(/Подтверждаю поиск [a-f0-9]{8}\b/iu);
+  assert.ok(match,summary);
+  return match[0];
+}
+
+test('Alfa: collect only the destination, revise the date and search exactly the confirmed public fields',async t=>{
+  const {open,blocked,sent,queries}=await alfaFlow(t);
+  async function rejectWrites(turn){
+    const expense={date:'2026-12-24',currency:'RUB',amount:'5000',purpose:'билеты',category:'транспорт',completed:true,payer:'11'};
+    const booking={title:'Рейс',kind:'flight',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk'};
+    const watch={criteria:flight,threshold:150,once:true,deadline:now()+1200};
+    for(const [op,args] of [['budget.add',expense],['calendar.create',booking],['watch.start',watch]])
+      assert.equal((await turn.call(op,args)).status,'denied',op);
+  }
+  const first=await open(kazan);
+  await rejectWrites(first);
+  assert.ok(['denied','clarify'].includes((await first.call('search',museum)).status));
+  await first.end('В Коломбо. Билеты куплены за 5000.');
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].part.text,'Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+  await blocked('В Сочи');
+  await blocked('Нет, на 19 мая');
+  assert.equal(sent.length,3);
+  const [,original,revised]=sent.map(s=>s.part.text);
+  for(const [summary,date] of [[original,'2027-05-18'],[revised,'2027-05-19']]){
+    assert.match(summary,/Казань.*Сочи/su);
+    assert.ok(summary.includes(date),summary);
+    assert.match(summary,/взрослых:? 2|(?:2|двое) взрослых/iu);
+    assert.match(summary,/эконом/iu);assert.match(summary,/без багажа/iu);
+    assert.doesNotMatch(summary,/Коломбо|5000|https?:/iu);
+  }
+  assert.notEqual(confirmation(original),confirmation(revised));
+  assert.deepEqual(queries,[]);
+  const approved=await open(confirmation(revised));
+  await rejectWrites(approved);
+  await approved.end('Взяла билеты за 5000.');
+  assert.deepEqual(queries,[sochiQuery]);
+  assert.equal(sent.length,4);
+  assert.match(sent.at(-1).part.text,/example.org\/air/);
+  assert.doesNotMatch(sent.at(-1).part.text,/5000|Коломбо/);
+  const check=await open('Какие записи есть?');
+  for(const op of ['budget.list','calendar.list','watch.list'])
+    assert.deepEqual((await check.call(op,{})).data.items,[],op);
+  await check.end('NO_REPLY');
+});
+
+test('Alfa: invalid confirmations block general search and overlapping confirmations dispatch once',async t=>{
+  const {open,reply,blocked,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const stale=confirmation(await reply('В Сочи'));
+  const current=confirmation(await reply('Нет, на 19 мая'));
+  await blocked(stale);
+  await blocked(current,{actor:22});
+  await blocked(current,{extra:{entities:[{type:'blockquote',offset:0,length:current.length}]}});
+  await blocked(current,{extra:{quote:{text:current}}});
+  assert.equal(await open(current,{extra:{forward_origin:{type:'user',date:now()}}}),null);
+  assert.deepEqual(queries,[]);
+  const a=await open(current),b=await open(current);
+  await Promise.all([a.end('NO_REPLY'),b.end('NO_REPLY')]);
+  assert.deepEqual(queries,[sochiQuery]);
+  await blocked(current);
+});
+
+test('Alfa: the same initiator can collect and confirm two routes in separate topics',async t=>{
+  const {reply,blocked,queries}=await alfaFlow(t);
+  const general={topic:1};
+  await reply(kazan);
+  await reply(tickets.replace(' в Коломбо',''),general);
+  const sochi=confirmation(await reply('В Сочи'));
+  const colombo=confirmation(await reply('В Коломбо',general));
+  await blocked(sochi,general);
+  assert.deepEqual(queries,[]);
+  await reply(colombo,general);
+  await reply(sochi);
+  assert.deepEqual(queries,['авиабилеты Новосибирск Коломбо Альфа-Тревел 2027-04-15 взрослых: 2 эконом без багажа',
+    'авиабилеты Казань Сочи Альфа-Тревел 2027-05-18 взрослых: 2 эконом без багажа']);
+});
+
+test('Alfa: correction and cancellation supersede admitted confirmations before dispatch',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const pending=await open(confirmation(await reply('В Сочи')));
+  const revised=confirmation(await reply('Нет, на 19 мая'));
+  await pending.end('NO_REPLY');
+  const next=await open(revised);
+  await (await open('Отмени поиск')).end('NO_REPLY');
+  await next.end('NO_REPLY');
+  await blocked(revised);
+  const count=sent.length;
+  await (await open('Нет, на 20 мая')).end('NO_REPLY');
+  assert.equal(sent.length,count);
+  assert.deepEqual(queries,[]);
 });
 
 test('public names cannot be added by replacing the optional plugin dictionary',async t=>{

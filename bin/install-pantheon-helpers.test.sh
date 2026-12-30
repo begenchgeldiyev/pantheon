@@ -130,7 +130,7 @@ print(json.dumps(value))
     shared = ['__init__.py', 'hestia_access.py', 'hestia_calendar.py', 'hestia_memory.py', 'hestia_state.py']
     hestia = shared + ['hestia_bridge.py','hestia_budget.py','hestia_jobs.py','hestia_media.py','hestia_watches.py']
     package = ['package.json','openclaw.plugin.json'] + [name+'.ts' for name in
-        'index bridge providers plans contracts admission context agreements media outbound tables rates research flights offers scheduler limits'.split()]
+        'index bridge plans providers admission agreements context contracts media outbound tables rates research flights flight-drafts offers scheduler limits'.split()]
     providers=[n for n in shared if n!='hestia_calendar.py']+['hestia_service.py','hestia_sources.py','hestia_jobs.py','hestia_watches.py']
     for mode, names in [('hestia',hestia), ('hermes-calendar',shared+['hermes_calendar.py']), ('hestia-plugin',package),
                         ('hestia-service',providers)]:

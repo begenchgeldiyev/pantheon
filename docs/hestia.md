@@ -175,14 +175,34 @@ the admitted turn. Unrecognized keys require clarification. Scheduled checks
 and watch creation still use `terms` alone. Public pages cannot establish an
 account-specific price or book a flight.
 
-**Alfa Travel.** With the pinned catalogue installed, an explicit request such
-as «Найди билеты из Новосибирска в Коломбо на 15 апреля 2027 через Альфа
-Травел, двое взрослых, эконом, без багажа» uses the two city names and seller
-from this question. The bridge can also add a calendar date, adult count,
-economy class and baggage condition from those words. These are not new
-model parameters or watch criteria. Missing or ambiguous cities need clarification.
-The gateway can finish the single lookup if the model stopped after recording
-the trip. It keeps the result of `budget.trip` separate from flight evidence.
+**Alfa Travel.** With the pinned catalogue installed, a complete, explicit
+one-way request in one message authorizes one lookup immediately. An explicit
+`budget.trip` request in the same message has its own result. The gateway can
+finish the lookup if the model stops after recording the trip. A flight search
+never records expenses, books tickets or creates a shared watch.
+
+If the origin, destination, departure date with year, adult count, economy
+class or baggage choice is missing or ambiguous, ask only for those details.
+Keep the [draft](adr/0019-alfa-travel-confirmation.md) in memory for ten
+minutes, scoped to the account, forum, topic, initiating participant and
+access epoch. Rehearse the following exchange offline.
+
+1. «Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых,
+   эконом, без багажа» → Ask only «Куда летим?»
+2. «В Сочи» → Summarize the flight and show an eight-digit hexadecimal code.
+3. «Нет, на 19 мая» → Keep the explicit year and unchanged details. Show a
+   fresh summary and code, for example «Казань → Сочи, Альфа-Тревел, 19 мая
+   2027, двое взрослых, эконом, без багажа. Для поиска ответьте
+   „Подтверждаю поиск a1b2c3d4“».
+4. «Подтверждаю поиск a1b2c3d4» from the initiator → Make one lookup for
+   19 May. Verify that no earlier step made an external request.
+
+Use only the initiator's admitted original text. Quotes, forwards, another
+participant or topic, and expired, superseded or reused codes cannot authorize
+a lookup. «Отмени поиск» clears the draft. Recheck the version before sending
+so a correction or cancellation also stops a pending lookup. Neither collection
+nor a rejected confirmation can trigger a generic model lookup. Repeat with
+parallel topics and verify that each accepts only its own current code.
 
 The public Alfa form link preselects the route, departure, adults and economy
 when all four are known. Check baggage in the fare details. The link is a way

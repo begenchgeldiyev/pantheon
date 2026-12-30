@@ -11,7 +11,7 @@ import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
 import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
-import {flightRequest} from './flights.ts';
+import {FlightDrafts} from './flight-drafts.ts';
 import type {Providers,Rule} from './providers.ts';
 
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
@@ -124,6 +124,7 @@ export class Bridge {
   private turns=new WeakMap<TrustedTurn,Message>();
   private plans=new Plans();
   private decisions=new WeakMap<TrustedTurn,{op:string;args:Data;result:Promise<Result>}>();
+  private flights=new FlightDrafts();
   private rate:ReturnType<typeof historicalRate>;
   scope!:Scope;
   private readonly names:ReturnType<typeof loadPublicNames>;
@@ -180,6 +181,7 @@ export class Bridge {
     const sessionKey=`agent:hestia:telegram:group:${origin.forum}:topic:${topic==='general'?'1':topic}`;
     const turn=Object.freeze({origin:Object.freeze(origin),sessionKey});
     this.turns.set(turn,structuredClone(msg));
+    this.flights.observe(turn,msg,participantText(msg),this.names);
     return turn;
   }
   bindVoice(turn:TrustedTurn,media:MediaContext){
@@ -189,6 +191,7 @@ export class Bridge {
        msg.quote || msg.reply_to_message || media.clarify || media.items.length!==1 || item.expires<=now() ||
        !item.transcript.trim() || Object.entries(turn.origin).some(([k,v])=>item.origin[k as keyof Origin]!==v))return false;
     msg.text=item.transcript;
+    this.flights.observe(turn,msg,participantText(msg),this.names,true);
     this.plans.observe(turn.origin,msg);
     return true;
   }
@@ -228,7 +231,7 @@ export class Bridge {
     return outcome;
   }
   async invoke(ctx:TrustedTurn|JobRef,op:Operation,args:Data):Promise<Result>{
-    if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx))return denied;
+    if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx)||!this.allowed(ctx,op))return denied;
     try {
       const msg=this.turns.get(ctx)!;
       if(op.startsWith('reminder.') && op!=='reminder.list' &&
@@ -258,7 +261,7 @@ export class Bridge {
   }
   async plan(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
     const msg=this.turns.get(turn);
-    if(!writes.includes(op)||!msg||!args||Object.getPrototypeOf(args)!==Object.prototype)return denied;
+    if(!writes.includes(op)||!msg||!this.allowed(turn,op)||!args||Object.getPrototypeOf(args)!==Object.prototype)return denied;
     // A discarded proposal must not claim the reminder's decision or reply.
     if(calendarIntent(msg)==='reminder')return denied;
     const previous=this.decisions.get(turn);
@@ -284,16 +287,15 @@ export class Bridge {
     const msg=this.turns.get(turn);
     return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
   }
-  flight(turn:TrustedTurn){
-    const msg=this.turns.get(turn);
-    return msg?flightRequest(participantText(msg),this.names):undefined;
-  }
+  allowed(turn:TrustedTurn,op:string){return this.flights.allows(turn,op)}
+  flight(turn:TrustedTurn){return this.turns.has(turn)?this.flights.flight(turn):undefined}
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
-    const flight=this.flight(turn);
+    const flight=this.flights.flight(turn,!signal.aborted);
     const query=flight?flight.query:publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
     if(!query)return {status:'clarify',data:{}};
-    const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted;
+    if(signal.aborted)return {status:'failed',data:{}};
+    const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted&&this.flights.current(turn);
     let evidence=null;
     if(research&&!signal.aborted){
       const deadline=Promise.withResolvers<null>();
@@ -303,7 +305,7 @@ export class Bridge {
       catch { /* No fallback, even for a transient provider failure. */ }
       finally {signal.removeEventListener('abort',cancel)}
     }
-    if(!await this.current(turn,research))return denied;
+    if(!this.flights.finish(turn)||!await this.current(turn,research))return denied;
     return evidence&&!signal.aborted?{status:'ok',data:evidence}:{status:'failed',data:{}};
   }
   async poll(provider:PollProvider,dispatch?:()=>Promise<void>){

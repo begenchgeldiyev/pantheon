@@ -4,10 +4,12 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import sys
 import time
+import unicodedata
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -57,12 +59,62 @@ def change_window(window, item):
     return interval({'start': start.isoformat(), 'end': end.isoformat()})
 
 
-def prepare(item):
+def project_key(value):
+    return unicodedata.normalize('NFC', ' '.join(identifier(value).casefold().split()))
+
+
+def classification(value):
+    choice = {key: identifier(value[key]).strip() for key in ('label', 'prefix', 'colorId')}
+    prefix = choice['prefix']
+    if not re.fullmatch(r'\[[^\[\]\r\n]+\]', prefix) or not prefix[1:-1].strip():
+        raise ValueError('expected one category prefix')
+    return choice
+
+
+def classify(db, scope, item, plan):
+    """Use project defaults only on creation. Moves follow the event's own choice."""
+    fields = plan['fields']
+    creating = plan['operation'] == 'create'
+    source = fields if creating else item['event']
+    if 'override' in item:
+        choice = classification(item['override'])
+    elif creating:
+        if 'project' not in item:
+            return plan
+        row = db.execute('''SELECT choice FROM project_rules WHERE owner=? AND calendar=?
+                            AND project=? ORDER BY sequence DESC LIMIT 1''',
+                         (*scope, project_key(item['project']))).fetchone()
+        if not row:
+            return {'ask': 'category'}
+        choice = json.loads(row[0])
+    else:
+        row = db.execute('''SELECT choice FROM event_categories WHERE owner=? AND calendar=?
+                            AND event=? AND series=?''',
+                         (*scope, fields['eventId'], plan['series'] or '')).fetchone()
+        if not row:
+            # Verify preservation without sending these values in a time-only patch.
+            if all(isinstance(source.get(k), str) and source[k].strip() for k in ('summary', 'colorId')):
+                plan['observed'] = {k: source[k] for k in ('summary', 'colorId')}
+            return plan
+        choice = json.loads(row[0])
+
+    # Use the current provider title on every move, including after an external rename.
+    title = re.sub(r'^(?:\[[^\[\]\r\n]*\]\s*)+', '', source.get('summary', '').strip())
+    if not title:
+        return {'ask': 'target'}
+    fields.update(summary=choice['prefix'] + ' ' + title, colorId=choice['colorId'])
+    plan['classification'] = choice
+    return plan
+
+
+def prepare(db, scope, item):
     operation = item['operation']
+    if item.get('ambiguous'):
+        return {'ask': 'category'}
     if operation == 'create':
         fields = {**interval(item), 'summary': identifier(item['summary']),
                   'extendedProperties': {'private': {'pantheonRequest': uuid.uuid4().hex}}}
-        return {'operation': operation, 'fields': fields}
+        return classify(db, scope, item, {'operation': operation, 'fields': fields})
     if operation not in ('update', 'delete'):
         raise ValueError('unsupported operation')
     event = item.get('event')
@@ -70,16 +122,27 @@ def prepare(item):
         return {'ask': 'target'}
     target = identifier(event['id'])
     series = event.get('recurringEventId')
+    if series is not None:
+        series = identifier(series)
     if (event.get('recurrence') or series == target or (event.get('originalStartTime') and not series)
             or item.get('scope') != ('occurrence' if series else None)):
         return {'ask': 'scope'}
     fields = {'eventId': target}
     original = interval(event)
+    plan = {'operation': operation, 'fields': fields, 'original': original, 'series': series}
     if operation == 'update':
         if item.get('change') == 'after':
             raise ValueError('use followup then create')
         fields.update(change_window(original, item) if 'change' in item else interval(item))
-    return {'operation': operation, 'fields': fields, 'original': original, 'series': series}
+        return classify(db, scope, item, plan)
+    return plan
+
+
+def ready(plan):
+    result = {'status': 'ready', 'fields': plan['fields']}
+    if 'classification' in plan:
+        result['label'] = plan['classification']['label']
+    return result
 
 
 def matches(plan, event):
@@ -87,17 +150,83 @@ def matches(plan, event):
     fields = plan['fields']
     if not isinstance(event, dict) or not event.get('id') or event.get('recurrence'):
         return False
+    expected_id = fields.get('eventId', plan.get('readbackId'))
+    if expected_id is not None and event['id'] != expected_id:
+        return False
     if plan['operation'] == 'create':
         private = event.get('extendedProperties', {}).get('private', {})
-        if not fields['extendedProperties']['private'].items() <= private.items() or event.get('summary') != fields['summary']:
+        if not fields['extendedProperties']['private'].items() <= private.items():
             return False
-    elif event['id'] != fields['eventId']:
-        return False
+        if 'classification' not in plan and event.get('summary') != fields['summary']:
+            return False
     if event.get('recurringEventId') != plan.get('series'):
         return False
     if plan['operation'] == 'delete':
         return event.get('status') == 'cancelled'
     return event.get('status') != 'cancelled' and interval(event).items() <= fields.items()
+
+
+def partial_evidence(plan, event):
+    """Identity and time matched. Require all category evidence on one readback."""
+    expected = plan['fields'] if 'classification' in plan else plan.get('observed')
+    if not expected:
+        return {}
+    evidence = {'time': 'verified'}
+    for name, key in [('summary', 'summary'), ('color', 'colorId')]:
+        evidence[name] = 'verified' if event.get(key) == expected[key] else 'unknown'
+    return evidence if 'unknown' in evidence.values() else {}
+
+
+def record_event(db, scope, plan, event_id):
+    plan['fields']['eventId'] = event_id
+    plan.pop('readbackId', None)
+    plan.pop('evidence', None)
+    identity = (*scope, event_id, plan.get('series') or '')
+    if 'classification' in plan:
+        db.execute('INSERT OR REPLACE INTO event_categories VALUES (?,?,?,?,?)',
+                   (*identity, json.dumps(plan['classification'])))
+    elif plan['operation'] == 'delete':
+        db.execute('DELETE FROM event_categories WHERE owner=? AND calendar=? AND event=? AND series=?',
+                   identity)
+
+
+def receipt(status, plan):
+    answer = {'status': status}
+    if status == 'verified' and 'classification' in plan:
+        answer['label'] = plan['classification']['label']
+    if status == 'unknown':
+        fields = plan['fields']
+        answer.update(plan.get('evidence', {}))
+        answer['lookup'] = ({'eventId': fields['eventId']} if 'eventId' in fields else
+                            fields['extendedProperties']['private'])
+    return answer
+
+
+def resolve(db, key, item, now, status, plan):
+    event = item.get('event')
+    if (status == 'unknown' and item.get('rejected') is True and not event
+            and not item.get('error') and 'evidence' not in plan):
+        status = 'failed'
+    elif item.get('error') or item.get('rejected') or not matches(plan, event):
+        # Do not attribute a previous readback's evidence to a different event.
+        if event:
+            plan.pop('evidence', None)
+        return receipt('unknown', plan)
+    else:
+        event_id = identifier(event['id'])
+        evidence = partial_evidence(plan, event)
+        if status == 'verified':
+            # Recheck the event going to the independent label verifier.
+            # A later lookup must never reinstate an older event choice.
+            return receipt('unknown' if evidence else 'verified', dict(plan, evidence=evidence))
+        if evidence:
+            plan.update(evidence=evidence, readbackId=event_id)
+        else:
+            record_event(db, key[:2], plan, event_id)
+            status = 'verified'
+    db.execute(f'UPDATE operations SET status=?, plan=?, touched=? WHERE {KEY}',
+               (status, json.dumps(plan), now, *key))
+    return receipt(status, plan)
 
 
 def dependency_error(db, key, item):
@@ -130,6 +259,15 @@ def request(db, item, now):
         db.execute('''CREATE TABLE IF NOT EXISTS operations (
             owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
             PRIMARY KEY(owner, calendar, request, item))''')
+        # Append once per instruction. Replaying an earlier save cannot make it newest.
+        db.execute('''CREATE TABLE IF NOT EXISTS project_rules (
+            sequence INTEGER PRIMARY KEY, owner TEXT, calendar TEXT, request TEXT, item TEXT,
+            project TEXT, choice TEXT, UNIQUE(owner, calendar, request, item))''')
+        db.execute('''CREATE INDEX IF NOT EXISTS project_history
+                      ON project_rules(owner, calendar, project, sequence)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS event_categories (
+            owner TEXT, calendar TEXT, event TEXT, series TEXT, choice TEXT,
+            PRIMARY KEY(owner, calendar, event, series))''')
         if action == 'context':
             rows = db.execute('''SELECT request, item, status, plan FROM operations
                                 WHERE owner=? AND calendar=? AND touched>? AND touched<=?
@@ -151,20 +289,29 @@ def request(db, item, now):
         key = (*scope, identifier(item['request']), identifier(item['item']))
         row = db.execute(f'SELECT status, plan, touched FROM operations WHERE {KEY}', key).fetchone()
         if row is None:
+            if db.execute(f'SELECT 1 FROM project_rules WHERE {KEY}', key).fetchone():
+                return {'status': 'remembered'}
+            if action == 'remember':
+                if item.get('ambiguous'):
+                    return {'ask': 'category'}
+                db.execute('''INSERT INTO project_rules (owner, calendar, request, item, project, choice)
+                              VALUES (?,?,?,?,?,?)''',
+                           (*key, project_key(item['project']), json.dumps(classification(item['classification']))))
+                return {'status': 'remembered'}
             if action != 'prepare':
                 return UNKNOWN
             if 'dependsOn' in item:
                 reason = dependency_error(db, key, item)
                 if reason:
                     return {'status': 'skipped', 'reason': reason}
-            plan = prepare(item)
+            plan = prepare(db, scope, item)
             if 'ask' in plan:
                 return plan
             state = 'confirm' if item.get('ask') else 'unknown'
             db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)', (*key, state, json.dumps(plan), now))
             if state == 'confirm':
                 return {'status': state, 'proposal': plan['fields']}
-            return {'status': 'ready', 'fields': plan['fields']}
+            return ready(plan)
 
         status, encoded, touched = row
         plan = json.loads(encoded)
@@ -179,16 +326,9 @@ def request(db, item, now):
             db.execute(f'UPDATE operations SET status=?, touched=? WHERE {KEY}', (status, now, *key))
             if status == 'cancelled':
                 return {'status': status}
-            return {'status': 'ready', 'fields': fields}
-        if action == 'resolve' and status == 'unknown':
-            if item.get('rejected') is True and not item.get('event') and not item.get('error'):
-                status = 'failed'
-            elif not item.get('error') and not item.get('rejected') and matches(plan, item.get('event')):
-                status = 'verified'
-                fields['eventId'] = identifier(item['event']['id'])
-            if status != 'unknown':
-                db.execute(f'UPDATE operations SET status=?, plan=?, touched=? WHERE {KEY}',
-                           (status, json.dumps(plan), now, *key))
+            return ready(plan)
+        if action == 'resolve' and (status == 'unknown' or (status == 'verified' and 'classification' in plan)):
+            return resolve(db, key, item, now, status, plan)
         if action == 'followup':
             if fresh and status == 'confirm' and plan['operation'] == 'update' and item.get('correction') is True:
                 if item['change'] == 'after' or not revision_matches:
@@ -209,11 +349,7 @@ def request(db, item, now):
             raise ValueError('unknown action')
         if status == 'confirm' and not fresh:
             return {'status': 'expired'}
-        answer = {'status': status}
-        if status == 'unknown':
-            answer['lookup'] = ({'eventId': fields['eventId']} if 'eventId' in fields else
-                                fields['extendedProperties']['private'])
-        return answer
+        return receipt(status, plan)
 
 
 def main():

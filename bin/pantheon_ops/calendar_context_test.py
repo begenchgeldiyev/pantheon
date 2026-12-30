@@ -10,6 +10,11 @@ import unittest
 
 
 class CalendarTest(unittest.TestCase):
+    work = dict(label='work', prefix='[work]', colorId='9')
+    personal = dict(label='personal', prefix='[personal]', colorId='2')
+    lighthouse = dict(operation='create', project='Маяк', summary='Работа над Маяком',
+                      start='2026-12-24T11:00:00+07:00', end='2026-12-24T12:00:00+07:00')
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = self.root / 'events.sqlite'
@@ -40,6 +45,165 @@ class CalendarTest(unittest.TestCase):
         move = self.prepare(item=item, event=self.reading, minutes=minutes)
         event = dict(move['fields'], id='one')
         self.assertEqual(self.run_item('resolve', item=item, event=event)['status'], 'verified')
+
+    def remember(self, request='save', project='Маяк', classification=None, **values):
+        result = self.run_item('remember', request=request, project=project,
+                               classification=classification or self.work, **values)
+        self.assertEqual(result['status'], 'remembered')
+        self.assertNotIn('fields', result)
+
+    def classified_fields(self, ready, choice, title='Работа над Маяком'):
+        self.assertEqual(ready['status'], 'ready')
+        self.assertEqual(ready['label'], choice['label'])
+        fields = ready['fields']
+        self.assertEqual(fields['summary'], choice['prefix'] + ' ' + title)
+        self.assertEqual(fields['colorId'], choice['colorId'])
+        return fields
+
+    def resolve_classified(self, request, event, choice, **values):
+        result = self.run_item('resolve', request=request, event=event, **values)
+        self.assertEqual(result['status'], 'verified')
+        self.assertEqual(result['label'], choice['label'])
+
+    def test_project_rules_survive_days_and_stay_with_owner_calendar_and_project(self):
+        self.remember()
+        self.remember(item='b', project='Ветер', classification=self.personal)
+        later = 100 + 5 * 86400
+        for other in (dict(owner='456'), dict(calendar='other'), dict(project='Парус'),
+                      dict(ambiguous=True)):
+            with self.subTest(other=other):
+                result = self.run_item('prepare', at=later, **{**self.lighthouse, **other})
+                self.assertEqual(result, {'ask': 'category'})
+        ready = self.run_item('prepare', at=later, **self.lighthouse)
+        self.classified_fields(ready, self.work)
+        wind = dict(self.lighthouse, project='Ветер', summary='Встреча по Ветру')
+        other = self.run_item('prepare', at=later, item='b', **wind)
+        self.classified_fields(other, self.personal, 'Встреча по Ветру')
+
+    def test_saved_classification_survives_process_restart_and_repeated_moves(self):
+        saved = self.run_cli('remember', request='save', project='Маяк', classification=self.work)
+        self.assertEqual(saved['status'], 'remembered')
+        create = dict(self.lighthouse, summary='[personal] [work] Работа над Маяком')
+        event = dict(self.classified_fields(self.run_cli('prepare', **create), self.work), id='one')
+        self.assertEqual(event['start'], self.lighthouse['start'])
+        self.assertEqual(event['end'], self.lighthouse['end'])
+        self.assertEqual(self.run_cli('resolve', event=event)['status'], 'verified')
+        for request, change, end in [('shorter', 'shorten', '11:30'), ('later', 'move', '12:00')]:
+            ready = self.run_cli('prepare', operation='update', request=request, event=event,
+                                 change=change, minutes=30)
+            fields = self.classified_fields(ready, self.work)
+            self.assertEqual(fields['eventId'], 'one')
+            self.assertEqual(fields['end'], f'2026-12-24T{end}:00+07:00')
+            event = {**event, **fields}
+            result = self.run_cli('resolve', request=request, event=event)
+            self.assertEqual(result['status'], 'verified')
+            self.assertEqual(result['label'], 'work')
+
+    def test_single_event_exception_survives_moves_without_changing_project(self):
+        self.remember()
+        ready = self.run_item('prepare', request='today', override=self.personal, **self.lighthouse)
+        event = dict(self.classified_fields(ready, self.personal), id='one')
+        self.resolve_classified('today', event, self.personal)
+        for other in (dict(owner='456'), dict(calendar='other')):
+            with self.subTest(other=other):
+                unrelated = self.prepare(request='move', event=self.reading, **other)
+                self.assertEqual(set(unrelated['fields']), {'eventId', 'start', 'end'})
+        self.classified_fields(self.prepare(request='move', event=event, project='Маяк'), self.personal)
+        normal = self.run_item('prepare', request='next', **self.lighthouse)
+        self.classified_fields(normal, self.work)
+
+    def test_new_rule_and_replayed_old_instruction_leave_existing_events_alone(self):
+        self.remember()
+        ready = self.run_item('prepare', request='original', **self.lighthouse)
+        event = dict(self.classified_fields(ready, self.work), id='one')
+        self.resolve_classified('original', event, self.work)
+        self.remember(request='always', classification=self.personal)
+        self.remember()
+        self.classified_fields(self.run_item('prepare', request='next', **self.lighthouse), self.personal)
+        self.classified_fields(self.prepare(request='move', event=event, project='Маяк'), self.work)
+
+    def test_untracked_event_keeps_observed_title_and_color_after_rule_change(self):
+        self.remember()
+        self.remember(request='always', classification=self.personal)
+        event = dict(self.reading, summary='Старый Маяк', colorId='5')
+        fields = self.prepare(event=event, project='Маяк')['fields']
+        self.assertEqual(fields, dict(eventId='one', start='2026-12-19T14:30:00+07:00',
+                                      end='2026-12-19T15:30:00+07:00'))
+        moved = {**event, **fields}
+        for changes in (dict(summary='[personal] Старый Маяк'), dict(colorId='2')):
+            with self.subTest(changes=changes):
+                result = self.run_item('resolve', event={**moved, **changes})
+                self.assertEqual(result['status'], 'unknown')
+                self.assertEqual(result['time'], 'verified')
+        self.assertEqual(self.run_item('resolve', event=moved)['status'], 'verified')
+
+    def test_partial_readback_can_be_reconciled_but_never_replayed(self):
+        self.remember()
+        for field, wrong in [('summary', 'Работа над Маяком'), ('colorId', '2')]:
+            for missing in (False, True):
+                with self.subTest(field=field, missing=missing):
+                    item = f'{field}-{missing}'
+                    ready = self.run_item('prepare', item=item, **self.lighthouse)
+                    event = dict(self.classified_fields(ready, self.work), id=item)
+                    observed = dict(event)
+                    if missing:
+                        del observed[field]
+                    else:
+                        observed[field] = wrong
+                    result = self.run_item('resolve', item=item, event=observed)
+                    self.assertEqual(result['status'], 'unknown')
+                    self.assertEqual(result['time'], 'verified')
+                    self.assertEqual(result['summary'], 'unknown' if field == 'summary' else 'verified')
+                    self.assertEqual(result['color'], 'unknown' if field == 'colorId' else 'verified')
+                    marker = event['extendedProperties']['private']
+                    self.assertEqual(result['lookup'], marker)
+                    retry = self.run_item('prepare', item=item, **self.lighthouse)
+                    self.assertEqual(retry['lookup'], marker)
+                    self.assertNotIn('fields', retry)
+                    self.resolve_classified('msg1', event, self.work, item=item)
+                    self.assertNotIn('fields', self.run_item('prepare', item=item, **self.lighthouse))
+
+    def test_classification_never_substitutes_for_identity_series_or_time(self):
+        self.remember()
+        create = self.run_item('prepare', **self.lighthouse)
+        event = dict(self.classified_fields(create, self.work), id='one')
+        for mismatch in (dict(id=''), dict(extendedProperties={}),
+                         dict(end='2026-12-24T12:30:00+07:00')):
+            with self.subTest(mismatch=mismatch):
+                result = self.run_item('resolve', event={**event, **mismatch})
+                self.assertEqual(result['status'], 'unknown')
+                self.assertNotEqual(result.get('time'), 'verified')
+        self.resolve_classified('msg1', event, self.work)
+        occurrence = dict(self.reading, id='two', recurringEventId='series')
+        move = self.prepare(request='exception', event=occurrence, scope='occurrence',
+                            project='Маяк', override=self.personal)
+        moved = {**occurrence, **self.classified_fields(move, self.personal, 'Чтение')}
+        for mismatch in (dict(id='other'), dict(recurringEventId='other'), dict(end=occurrence['end'])):
+            with self.subTest(mismatch=mismatch):
+                result = self.run_item('resolve', request='exception', event={**moved, **mismatch})
+                self.assertEqual(result['status'], 'unknown')
+                self.assertNotEqual(result.get('time'), 'verified')
+        self.resolve_classified('exception', moved, self.personal)
+        again = self.prepare(request='again', event=moved, scope='occurrence')
+        self.classified_fields(again, self.personal, 'Чтение')
+
+    def test_confirmed_move_with_unverified_color_cannot_release_slot(self):
+        self.remember()
+        pending = self.prepare(event=self.reading, minutes=60, override=self.personal, ask=True)
+        self.assertEqual(pending['status'], 'confirm')
+        self.assertNotIn('fields', pending)
+        fields = self.classified_fields(self.run_item('confirm'), self.personal, 'Чтение')
+        self.assertEqual(fields, pending['proposal'])
+        moved = dict(fields, id='one')
+        partial = self.run_item('resolve', event=dict(moved, colorId='9'))
+        self.assertEqual(partial['status'], 'unknown')
+        self.assertEqual(partial['lookup'], {'eventId': 'one'})
+        self.assertEqual(partial['time'], 'verified')
+        self.assertEqual(partial['color'], 'unknown')
+        self.assertNotIn('fields', self.run_item('confirm'))
+        self.assertEqual(self.prepare_mail(project='Маяк')['status'], 'skipped')
+        self.resolve_classified('msg1', moved, self.personal)
+        self.classified_fields(self.prepare_mail(project='Маяк'), self.work, 'Разбор почты')
 
     def test_dependent_create_waits_for_verified_move_and_blocks_replay(self):
         self.prepare(event=self.reading, minutes=60)

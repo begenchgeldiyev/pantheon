@@ -42,3 +42,15 @@ test('cancellation requires the requester answering the fresh question in this t
   for(const change of [{original:false},{revision:1},{intent:'request' as const},{at:100}])
     expect(authorizePlan(origin,[{...yes,...change}],cancel)).toBe('clarify');
 });
+
+test('calendar conflict: only the requester can confirm an alternative to an explicit request',()=>{
+  const request={...first,intent:'request' as const};
+  const confirm={...current,intent:'confirm' as const};
+  const plan={...proposal,alternative:true};
+  expect(authorizePlan(origin,[request,confirm],plan)).toBe('clarify');
+  const requester={...origin,actor:first.origin.actor};
+  const yes={...confirm,origin:requester};
+  expect(authorizePlan(requester,[request,yes],plan)).toBe('allow');
+  expect(authorizePlan(requester,[request,yes],proposal)).toBe('clarify');
+  expect(authorizePlan(requester,[{...request,original:false},yes],plan)).toBe('clarify');
+});

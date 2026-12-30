@@ -28,7 +28,7 @@ export const operations=['context','clock','memory.add','memory.correct','memory
 type Operation=typeof operations[number];
 const writes=['calendar.create','calendar.move','calendar.cancel'] as const;
 const reserved=['actor','account','forum','topic','source','update','epoch','message','grant','policy','scope',
-  'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote'];
+  'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote','originalAt'];
 
 function words(text:string):string[]{
   return text.toLowerCase().replaceAll('ё','е').match(/[\p{L}\p{N}]+/gu)??[];
@@ -122,6 +122,7 @@ export class Bridge {
   private settings!:Settings;
   private turns=new WeakMap<TrustedTurn,Message>();
   private plans=new Plans();
+  private decisions=new WeakMap<TrustedTurn,{op:string;args:Data;result:Promise<Result>}>();
   private rate:ReturnType<typeof historicalRate>;
   scope!:Scope;
   private readonly names:ReturnType<typeof loadPublicNames>;
@@ -206,17 +207,18 @@ export class Bridge {
     const price=priceOffer(matches[0],this.settings.terms);
     if(price)return {rule:price.rule,price};
   }
-  private async execute(turn:TrustedTurn,op:string,input:Data,rule?:Rule):Promise<Result>{
+  private async execute(turn:TrustedTurn,op:string,input:Data,rule?:Rule,originalAt?:number):Promise<Result>{
     if(!this.turns.has(turn)||!input || Object.getPrototypeOf(input)!==Object.prototype ||
        Object.keys(input).some(k=>reserved.includes(k)))return denied;
     const {revision=0,...args}=structuredClone(input);
+    if(originalAt!==undefined)args.originalAt=originalAt;
     const item=logicalItem(this.turns.get(turn)!,op,args);
     if(item===null)return {status:'clarify',data:{}};
     const cmd=command({v:1,source:turn.origin,op,item,revision,args});
     if(!await this.current(turn))return denied;
     const quote=(op==='budget.add'||op==='budget.correct')&&!args.rate?
       await this.rate(args.currency as string,args.date as string):undefined;
-    if(!this.turns.has(turn))return denied;
+    if(!this.turns.has(turn)||writes.some(write=>write===op) && !this.plans.current(turn.origin))return denied;
     const outcome=result(await this.call('invoke',{command:cmd,quote,rule}));
     if(op==='context' && outcome.status==='ok') {
       const {facts}=topicContext(turn.origin,outcome.data.facts as Parameters<typeof topicContext>[1]);
@@ -227,8 +229,14 @@ export class Bridge {
   async invoke(ctx:TrustedTurn|JobRef,op:Operation,args:Data):Promise<Result>{
     if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx))return denied;
     try {
+      const msg=this.turns.get(ctx)!;
+      if(op==='reminder.create' && (this.decisions.has(ctx)||this.plans.blocksReminder(ctx.origin,msg)))return denied;
+      if(op==='calendar.busy'){
+        const outcome=await this.execute(ctx,op,args).catch(():Result=>({status:'unknown',data:{}}));
+        if(!this.decisions.has(ctx))this.plans.busy(ctx.origin,msg,args,outcome);
+        return outcome;
+      }
       if(op==='watch.start') {
-        const msg=this.turns.get(ctx)!;
         if(msg.quote || !/^(?:гестия[, ]+)?(?:следи|отслеживай|проверяй|сообщи когда|уведоми)\s/iu.test(msg.text?.trim()??''))return denied;
         if('rule' in args||msg.reply_to_message||msg.document||msg.video||msg.photo)return denied;
         const rule=this.watch(args.criteria as PublicCriteria)?.rule;
@@ -238,13 +246,30 @@ export class Bridge {
       return await this.execute(ctx,op,args);
     } catch {return {status:'unknown',data:{}}}
   }
+  calendarReply(turn:TrustedTurn){
+    return this.plans.reply(turn.origin)??(this.decisions.has(turn)?
+      'Не удалось проверить результат записи события и напоминания.':undefined);
+  }
   async plan(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
-    if(!writes.includes(op)||!await this.current(turn))return denied;
-    const decision=await this.plans.decide(turn.origin,this.turns.get(turn)!,await this.grant(),
-      op.split('.')[1] as 'create'|'move'|'cancel',args,
-      text=>deliver(turn.origin,[{kind:'text',text}],io,'question'),ref=>this.call('event',{source:turn.origin,ref}));
-    if(decision!=='allow')return {status:decision,data:{}};
-    return this.execute(turn,op,args);
+    if(!writes.includes(op)||!this.turns.has(turn)||!args||Object.getPrototypeOf(args)!==Object.prototype)return denied;
+    const previous=this.decisions.get(turn);
+    if(previous)return previous.op===op && isDeepStrictEqual(previous.args,args) && await this.current(turn)?previous.result:denied;
+    const input=structuredClone(args);
+    const result=this.decide(turn,op,input,io).catch(():Result=>({status:'unknown',data:{}}));
+    this.decisions.set(turn,{op,args:input,result});
+    return result;
+  }
+  private async decide(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
+    if(!await this.current(turn))return denied;
+    const grant=await this.grant();
+    const msg=this.turns.get(turn);
+    if(!msg)return denied;
+    return this.plans.decide(turn.origin,msg,grant,op.split('.')[1] as 'create'|'move'|'cancel',args,{
+      question:text=>deliver(turn.origin,[{kind:'text',text}],io,'question'),
+      describe:ref=>this.call('event',{source:turn.origin,ref}),
+      reminders:()=>this.invoke(turn,'reminder.list',{}),
+      write:originalAt=>this.execute(turn,op,args,undefined,originalAt),
+    });
   }
   searchTerms(turn:TrustedTurn){
     const msg=this.turns.get(turn);

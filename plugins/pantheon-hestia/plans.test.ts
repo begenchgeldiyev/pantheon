@@ -1,0 +1,180 @@
+import {expect,test} from 'bun:test';
+import {Bridge} from './bridge.ts';
+import type {Command,Data,Result,TrustedTurn} from './contracts.ts';
+
+const start=Date.parse('2035-02-15T18:00:00+07:00')/1000;
+const walk={start,end:start+3600,zone:'Asia/Tomsk',title:'Прогулка',kind:'other',reminder:{offset:3600}};
+const request='Запланируй прогулку с 18 до 19 и напомни за час';
+const shifted=(seconds:number)=>({...walk,start:start+seconds,end:walk.end+seconds});
+const conflict=(delay:number):Result=>({status:'clarify',data:{
+  start:start+delay,end:walk.end+delay+86400,busy:[[start+delay,start+delay+1800]]}});
+const manual={ref:'one',revision:1,topic:'general',text:walk.title,at:start-3600,plan:null};
+
+async function fixture(...outcomes:Result[]){
+  const settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'] as [string,string],terms:{},topics:{},watchRules:[]};
+  const grant={...settings,epoch:1,verified:true,calendarEnabled:true,ownerPaused:false,membershipPaused:false};
+  const questions:string[]=[],writes:Command[]=[],items:Data[]=[];
+  let id=10;
+  const state={listAvailable:true};
+  const bridge=new Bridge(async({action,command})=>{
+    if(action==='setup'||action==='grant')return grant;
+    if(action==='resolve')return {...grant,topic:'general',open:true,current:true};
+    if(action==='admit'||action==='submit'||action==='settle')return true;
+    if(action==='claim')return 'claimed';
+    if(action==='event')return {...walk,topic:'general',revision:1};
+    if(action!=='invoke')throw Error(String(action));
+    const cmd=command as Command;
+    if(cmd.op==='context')return {status:'ok',data:{facts:[]}};
+    if(cmd.op==='reminder.list')return state.listAvailable?
+      {status:'ok',data:{items:structuredClone(items)}}:{status:'failed',data:{}};
+    if(cmd.op==='calendar.busy')return {status:'ok',data:{busy:[[start,start+1800]]}};
+    if(cmd.op==='reminder.create')return {status:'ok',data:{ref:'new',revision:1}};
+    writes.push(cmd);
+    return outcomes.shift()??{status:'ok',data:{ref:'walk',revision:1}};
+  });
+  await bridge.setup(settings);
+  async function admit(text=request,actor=11,date=Math.floor(Date.now()/1000)){
+    const turn=await bridge.admit('test',{update_id:++id,message:{message_id:id,from:{id:actor,is_bot:false},text,date,
+      chat:{id:-100111,type:'supergroup',is_forum:true}}});
+    if(!turn)throw Error('fixture admission failed');
+    return turn;
+  }
+  const io=bridge.delivery(async(_,part)=>{
+    if(part.kind==='text')questions.push(part.text);
+    return {sent:++id};
+  });
+  const plan=(turn:TrustedTurn,args:Data=walk)=>bridge.plan(turn,'calendar.create',args,io);
+  const proposal=async(turn:TrustedTurn)=>(await bridge.invoke(turn,'context',{})).data.proposal;
+  const remind=(turn:TrustedTurn)=>bridge.invoke(turn,'reminder.create',{at:manual.at,text:manual.text});
+  return {bridge,admit,io,plan,proposal,remind,questions,writes,items,state};
+}
+
+test('calendar conflict: the original instant survives repeated offers but is never model input',async()=>{
+  const f=await fixture(conflict(0),conflict(1800));
+  const turn=await f.admit();
+  expect((await f.remind(turn)).status).toBe('denied');
+  await f.plan(turn);
+  expect(f.questions[0]).toMatch(/18:30.*19:30/);
+  expect(f.questions[0]).toContain('17:30');
+  const other=await f.admit('да',22);
+  expect((await f.plan(other,shifted(1800))).status).toBe('clarify');
+  const yes=await f.admit('да');
+  expect(await f.proposal(yes)).toEqual({op:'calendar.create',args:shifted(1800)});
+  expect((await f.plan(yes,shifted(1800))).status).toBe('clarify');
+  expect(f.questions[1]).toMatch(/19:00.*20:00/);
+  const again=await f.admit('да');
+  expect(await f.proposal(again)).toEqual({op:'calendar.create',args:shifted(3600)});
+  f.items.push({...manual,plan:'walk',at:start});
+  const result=await f.plan(again,shifted(3600));
+  expect(result.status).toBe('ok');
+  expect(await f.plan(again,shifted(3600))).toEqual(result);
+  expect(f.writes.map(c=>c.args.originalAt)).toEqual([undefined,start-3600,start-3600]);
+  expect(f.bridge.calendarReply(again)).toMatch(/19:00.*Напоминание.*18:00/);
+  const spoofed=await f.admit();
+  expect((await f.plan(spoofed,{...walk,originalAt:start-7200})).status).toBe('denied');
+  expect(f.writes).toHaveLength(3);
+});
+
+test('calendar conflict: only a completely checked equal-duration gap is proposed',async()=>{
+  for(const data of [{},{start,end:walk.end,busy:[[start,start+1800]]},
+      {start,end:walk.end+86400,busy:[[start,start+1800],[start+1200,start+3600]]},
+      {start,end:walk.end+86400,busy:[[start,start+86401]]}]){
+    const f=await fixture({status:'clarify',data});
+    const turn=await f.admit();
+    await f.plan(turn);
+    expect(f.questions).toHaveLength(0);
+    expect(f.bridge.calendarReply(turn)).toMatch(/Событие.*[Нн]апоминание/);
+    expect(await f.proposal(await f.admit('да'))).toBeUndefined();
+  }
+  const f=await fixture({status:'clarify',data:{start,end:walk.end+86400,busy:[[start,start+1200],
+    [start+1800,start+86400]]}});
+  await f.plan(await f.admit());
+  expect(await f.proposal(await f.admit('да'))).toEqual({op:'calendar.create',args:shifted(86400)});
+});
+
+test('calendar conflict: a missing question id, stale date or altered arguments cannot authorize a write',async()=>{
+  const f=await fixture(conflict(0),conflict(0));
+  await f.bridge.plan(await f.admit(),'calendar.create',walk,{...f.io,send:async()=>'sent'});
+  expect(await f.proposal(await f.admit('да'))).toBeUndefined();
+  await f.plan(await f.admit());
+  await f.plan(await f.admit('да',11,Math.floor(Date.now()/1000)-30),shifted(1800));
+  await f.plan(await f.admit('да'),{...shifted(1800),title:'Другое'});
+  await f.plan(await f.admit('да'),{...shifted(1800),originalAt:start-3600});
+  expect(f.writes).toHaveLength(2);
+});
+
+test('calendar conflict: stale or ambiguous manual matches require clarification before writing',async()=>{
+  for(const change of ['removed','edited','ambiguous']){
+    const f=await fixture(conflict(0));
+    f.items.push({...manual},{...manual,topic:'99'},{...manual,text:'Другое'},{...manual,plan:'other'});
+    await f.plan(await f.admit());
+    expect(f.questions[0]).toMatch(/уже есть.*17:00.*17:30/);
+    const yes=await f.admit('да');
+    if(change==='removed')f.items.shift();
+    if(change==='edited')f.items[0].revision=2;
+    if(change==='ambiguous')f.items.push({...manual,ref:'two',at:start-1800});
+    expect((await f.plan(yes,shifted(1800))).status).toBe('clarify');
+    expect(f.bridge.calendarReply(yes)).toMatch(/Уточните|Какое оставить/);
+    expect(f.writes).toHaveLength(1);
+  }
+});
+
+test('calendar conflict: busy alone, refusal, and later standalone reminders have separate outcomes',async()=>{
+  const f=await fixture(conflict(0));
+  const turn=await f.admit();
+  await f.bridge.invoke(turn,'calendar.busy',{start,end:walk.end});
+  expect(f.bridge.calendarReply(turn)).toMatch(/18:00.*19:00.*Занято.*18:30.*Событие.*Напоминание/);
+  await f.plan(turn);
+  expect(f.bridge.calendarReply(turn)).toBe('');
+  const no=await f.admit('Нет, не надо');
+  expect((await f.remind(no)).status).toBe('denied');
+  expect(f.bridge.calendarReply(no)).toMatch(/Событие.*Напоминание/);
+  expect((await f.remind(await f.admit('Поставь напоминание о прогулке'))).status).toBe('ok');
+});
+
+test('calendar conflict: move preserves ref, revision and fixed instant',async()=>{
+  const f=await fixture(conflict(0));
+  const args={ref:'walk',revision:1,start,end:walk.end,zone:walk.zone,reminder:{at:start-3600}};
+  await f.bridge.plan(await f.admit('Перенеси прогулку и напомни в 17:00'),'calendar.move',args,f.io);
+  const yes=await f.admit('да');
+  const moved={...args,start:start+1800,end:walk.end+1800};
+  expect(await f.proposal(yes)).toEqual({op:'calendar.move',args:moved});
+  await f.bridge.plan(yes,'calendar.move',moved,f.io);
+  expect(f.writes[1].args.originalAt).toBeUndefined();
+  expect(f.writes[1].revision).toBe(1);
+});
+
+test('calendar conflict: unknown write and elapsed reminder do not claim a scheduled reminder',async()=>{
+  const f=await fixture({status:'unknown',data:{}});
+  const turn=await f.admit();
+  await f.plan(turn);
+  expect(f.bridge.calendarReply(turn)).toMatch(/Не удалось подтвердить.*напоминания.*неизвестен/);
+  const next=await f.admit();
+  await f.plan(next,{...walk,reminder:{at:1}});
+  expect(f.bridge.calendarReply(next)).toMatch(/добавлено.*Напоминание не поставлено.*прошло/);
+});
+
+test('calendar conflict: changed time needs both participants to agree again on a joint proposal',async()=>{
+  const f=await fixture(conflict(0));
+  expect((await f.plan(await f.admit('Давай погуляем в шесть'))).status).toBe('clarify');
+  expect(f.writes).toHaveLength(0);
+  await f.plan(await f.admit('да',22));
+  expect(f.questions).toHaveLength(2);
+  const revised=shifted(1800);
+  for(let i=0;i<2;i++)expect((await f.plan(await f.admit('да',22),revised)).status).toBe('clarify');
+  expect(f.writes).toHaveLength(1);
+  expect((await f.plan(await f.admit('да',11),revised)).status).toBe('ok');
+  expect(f.writes).toHaveLength(2);
+});
+
+test('calendar conflict: failed reminder reads preserve a known event outcome and block unsafe changes',async()=>{
+  const f=await fixture();
+  f.state.listAvailable=false;
+  const combined=await f.admit();
+  expect((await f.plan(combined)).status).toBe('clarify');
+  expect(f.writes).toHaveLength(0);
+  const other=await f.admit('Добавь прогулку в 18:00');
+  const {reminder,...event}=walk;
+  expect((await f.plan(other,event)).status).toBe('ok');
+  expect(f.bridge.calendarReply(other)).toMatch(/добавлено.*Не удалось проверить напоминание/);
+});

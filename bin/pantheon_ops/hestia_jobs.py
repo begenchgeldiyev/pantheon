@@ -29,10 +29,17 @@ def local(value, zone='Asia/Tomsk'):
     return instants.pop()
 
 
+def _requested_at(args):
+    rule=args['reminder']
+    return rule['at'] if 'at' in rule else args['start']-rule['offset']
+
+
 def times(plan, offsets=None):
     start,zone,kind=plan['start'],plan['zone'],plan['kind']
     if offsets is not None:
         return sorted({start-o for o in offsets if o>0 or kind!='flight'})
+    if 'reminder' in plan:
+        return [_requested_at(plan)]
     if kind in ('restaurant','cinema','task'):
         return [start-{'restaurant':7200,'cinema':3600,'task':0}[kind]]
     if kind not in ('birthday','flight'):
@@ -69,13 +76,9 @@ def _init(db):
 
 
 def _insert(db,key,topic,at,expires,body,plan=None,revision=1,*,authority=None):
-    row=db.execute('SELECT ref,revision,plan FROM reminders WHERE '+KEY+' AND topic=? AND at=? AND body=?',
-                   (*key,topic,at,body)).fetchone()
-    if row and (not plan or not row[2] or row[2]==plan):
-        if plan and not row[2]:
-            state.change(db,'reminders','UPDATE reminders SET plan=?,revision=?,expires=?,authority=?,batch=NULL WHERE '+KEY+' AND ref=?',
-                       (plan,revision,expires,authority,*key,row[0]))
-            return dict(ref=row[0],revision=revision)
+    row=db.execute('SELECT ref,revision FROM reminders WHERE '+KEY+' AND topic=? AND at=? AND body=? '
+                   'AND submitted=0 AND (? IS NULL OR plan=?)',(*key,topic,at,body,plan,plan)).fetchone()
+    if row:
         return dict(ref=row[0],revision=row[1])
     ref=uuid4().hex
     epoch=access.current(db,dict(account=key[0],forum=key[1]))['epoch']
@@ -89,19 +92,71 @@ def occurrences(plan,offsets,scheduled_at):
     for at in times(plan,offsets):
         if at>scheduled_at:
             expires=plan['start'] if plan['kind'] in ('flight','cinema','restaurant') else max(plan['start'],at+3600)
+            if 'reminder' in plan and offsets is None and at>=expires:
+                expires=at+3600
             yield at,expires
 
 
-def _schedule(db,key,plan,offsets,now):
+def _manual_matches(db,key,topic,title,at,original_at,now):
+    return db.execute('SELECT ref FROM reminders WHERE '+KEY+' AND topic=? AND body=? AND at IN (?,?) '
+                      'AND plan IS NULL AND authority IS NULL AND submitted=0 AND expires>? LIMIT 2',
+                      (*key,topic,title,at,original_at,now)).fetchall()
+
+
+def _targets(db,key,cmd):
+    args,src=cmd['args'],cmd['source']
+    if cmd['op'] not in ('calendar.create','calendar.move') or access._scope(src)!=key:
+        return
+    offsets=None
+    if cmd['op']=='calendar.move':
+        detail,rules=db.execute('SELECT detail,offsets FROM reminder_plans WHERE '+KEY+' AND ref=?',
+                                (*key,args['ref'])).fetchone()
+        plan=dict(json.loads(detail),**args)
+        if rules and 'reminder' not in args:
+            offsets=json.loads(rules)
+    else:
+        plan=dict(args,topic=src['topic'])
+    for at in times(plan,offsets):
+        yield plan['topic'],plan['title'],at,args.get('originalAt')
+
+
+def ambiguous(db,cmd):
+    _init(db)
+    key,now=access._scope(cmd['source']),int(time.time())
+    return any(len(_manual_matches(db,key,*target,now))>1 for target in _targets(db,key,cmd))
+
+
+def _held(db,key):
+    # The durable request spans the original deadline, restart and readback.
+    # A successful publication adopts the manual row in the same transaction
+    # that removes this fence. A refused write simply releases it.
+    held=set()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calendar_requests'").fetchone():
+        for raw, in db.execute('SELECT pending FROM calendar_requests'):
+            for topic,title,at,original in _targets(db,key,json.loads(raw)):
+                held.add((topic,title,at))
+                if original is not None:
+                    held.add((topic,title,original))
+    return held
+
+
+def _schedule(db,key,plan,offsets,now,original_at=None):
     # Keep submission evidence, but detach even submitted members from the
     # old batch. A final transport check requires the full original membership.
     state.change(db,'reminders','UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan['ref']))
     state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,plan['ref']))
     for at,expires in occurrences(plan,offsets,now):
-        _insert(db,key,plan['topic'],at,expires,plan['title'],plan['ref'],plan['revision'])
+        matches=_manual_matches(db,key,plan['topic'],plan['title'],at,original_at,now)
+        if len(matches)>1:
+            raise ValueError('ambiguous manual reminders')
+        if matches:
+            state.change(db,'reminders','UPDATE reminders SET at=?,plan=?,revision=?,expires=?,batch=NULL WHERE '+KEY+' AND ref=?',
+                         (at,plan['ref'],plan['revision'],expires,*key,matches[0][0]))
+        else:
+            _insert(db,key,plan['topic'],at,expires,plan['title'],plan['ref'],plan['revision'])
 
 
-def sync_event(db,previous,current,*,notice=None):
+def sync_event(db,previous,current,*,notice=None,original_at=None,explicit=False):
     if not db.in_transaction:
         raise ValueError('event and reminders require one transaction')
     _init(db)
@@ -115,10 +170,12 @@ def sync_event(db,previous,current,*,notice=None):
     if current['revision']!=(previous['revision']+1 if previous else 1):
         raise ValueError('invalid plan revision')
     now=int(time.time())
-    state.change(db,'reminder_plans','INSERT INTO reminder_plans VALUES(?,?,?,?,NULL,1,?,0) ON CONFLICT(account,forum,ref) '
-               'DO UPDATE SET detail=excluded.detail,version=version+1,scheduled_at=excluded.scheduled_at,pruned_at=0',
-               (*key,ref,json.dumps(current),now))
-    _schedule(db,key,current,json.loads(row[1]) if row and row[1] else None,now)
+    rules=row[1] if row and not explicit else None
+    offsets=json.loads(rules) if rules else None
+    state.change(db,'reminder_plans','INSERT INTO reminder_plans VALUES(?,?,?,?,?,1,?,0) ON CONFLICT(account,forum,ref) '
+               'DO UPDATE SET detail=excluded.detail,offsets=excluded.offsets,version=version+1,scheduled_at=excluded.scheduled_at,pruned_at=0',
+               (*key,ref,json.dumps(current),rules,now))
+    _schedule(db,key,current,offsets,now,original_at)
     # A background readback has no active turn to announce its result. Retire
     # stale notices with the revision, including any last pre-transport check.
     plan='notice:'+ref
@@ -129,6 +186,12 @@ def sync_event(db,previous,current,*,notice=None):
         zone=current['zone']
         local_start=datetime.fromtimestamp(current['start'],ZoneInfo(zone))
         text=f"Событие {verb}: «{current['title']}», {local_start:%d.%m.%Y %H:%M} ({zone})."
+        if 'reminder' in current and not current['cancelled'] and offsets is None:
+            at=_requested_at(current)
+            if at>now:
+                text+=f" Напоминание назначено на {datetime.fromtimestamp(at,ZoneInfo(zone)):%d.%m.%Y %H:%M} ({zone})."
+            else:
+                text+=" Время напоминания уже прошло, новое не назначено."
         _insert(db,key,topic,now,now+86400,text,plan,current['revision'])
 
 
@@ -164,7 +227,7 @@ def _apply(db,cmd,now,key):
         if type(at) is not int or at<=now or not isinstance(body,str) or not 1<=len(body.strip())<=300:
             return dict(status='clarify',data={})
     if op=='create':
-        if revision!=0:
+        if revision!=0 or (topic,body,at) in _held(db,key):
             return CONFLICT
         return dict(status='ok',data=_insert(db,key,topic,at,at+86400,body))
     ref=args['ref']
@@ -187,6 +250,9 @@ def _apply(db,cmd,now,key):
         if op=='cancel':
             changed=state.change(db,'reminders','DELETE FROM reminders WHERE '+where,params)
         else:
+            current=db.execute('SELECT topic FROM reminders WHERE '+where,params).fetchone()
+            if not current or (current[0],body,at) in _held(db,key):
+                return CONFLICT
             changed=state.change(db,'reminders','UPDATE reminders SET at=?,expires=?,body=?,revision=revision+1,batch=NULL WHERE '+where,
                                (at,at+86400,body,*params))
         if not changed:
@@ -217,7 +283,7 @@ def manual(db,cmd,now):
         return DENIED
 
 
-def _batch(db,source,now):
+def _batch(db,source,now,held=None):
     key=access._scope(source['scope'])
     grant=memory._active(db,key)
     if not grant or grant['epoch']!=source['epoch'] or source['revision']!=1:
@@ -226,11 +292,14 @@ def _batch(db,source,now):
                    (*key,source['job'],source['epoch'],source['occurrence'])).fetchone()
     if not row or not _open(db,key,row[0]):
         return None
-    members=db.execute('SELECT topic,body,plan FROM reminders WHERE '+KEY+
+    members=db.execute('SELECT topic,body,plan,at,submitted FROM reminders WHERE '+KEY+
                        ' AND batch=? AND at<=? AND expires>? ORDER BY at,ref',(*key,source['job'],now,now)).fetchall()
-    if len(members)!=row[1] or any(not _open(db,key,t) or _fenced(db,key,p) for t,_,p in members):
+    if held is None:
+        held=_held(db,key)
+    if len(members)!=row[1] or any(not _open(db,key,t) or _fenced(db,key,p) or
+            (not p and not submitted and (t,b,a) in held) for t,b,p,a,submitted in members):
         return None
-    return row[0],members
+    return row[0],[member[:3] for member in members]
 
 
 def resolve(db,source,now):
@@ -273,22 +342,23 @@ def due(db,scope,now):
         # its watch active for a fresh poll rather than replaying it on resume.
         state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+
                      ' AND (expires<=? OR (authority IS NOT NULL AND submitted=0 AND epoch!=?))',(*key,now,epoch))
+        held=_held(db,key)
         pending=db.execute('SELECT id,occurrence FROM reminder_batches WHERE '+KEY+' AND id IN '
                            '(SELECT batch FROM reminders WHERE submitted=0)',key).fetchall()
         for job,at in pending:
             source=dict(scope=scope,job=job,revision=1,occurrence=at,epoch=epoch)
-            if not _batch(db,source,now):
+            if not _batch(db,source,now,held):
                 state.change(db,'reminders','UPDATE reminders SET batch=NULL WHERE batch=? AND submitted=0',(job,))
         state.change(db,'reminder_batches','DELETE FROM reminder_batches WHERE '+KEY+' AND id NOT IN '
                    '(SELECT batch FROM reminders WHERE batch IS NOT NULL)',key)
         # A pause changes the epoch. Carry future work forward without folding
         # unrelated, simultaneous reminders into the recovery digest.
         state.change(db,'reminders','UPDATE reminders SET epoch=? WHERE '+KEY+' AND at>? AND submitted=0 AND epoch!=?',(epoch,*key,now,epoch))
-        rows=db.execute('SELECT ref,topic,at,plan,epoch,authority FROM reminders WHERE '+KEY+
+        rows=db.execute('SELECT ref,topic,at,plan,epoch,authority,body FROM reminders WHERE '+KEY+
                         ' AND at<=? AND submitted=0 AND batch IS NULL ORDER BY at,ref',(*key,now))
         groups={}
-        for r,t,a,p,created,authority in rows:
-            if _open(db,key,t) and not _fenced(db,key,p):
+        for r,t,a,p,created,authority,body in rows:
+            if _open(db,key,t) and not _fenced(db,key,p) and (p or (t,body,a) not in held):
                 # Each readback gets a separate output receipt in its source topic.
                 group=p if p and p.startswith('notice:') else (None if created!=epoch else t)
                 groups.setdefault((group,authority),[]).append((r,t,a))
@@ -307,7 +377,7 @@ def due(db,scope,now):
         for job,at in db.execute('SELECT id,occurrence FROM reminder_batches WHERE '+KEY+' AND id IN '
                                  '(SELECT batch FROM reminders WHERE submitted=0)',key):
             source=dict(scope=scope,job=job,revision=1,occurrence=at,epoch=epoch)
-            batch=_batch(db,source,now)
+            batch=_batch(db,source,now,held)
             if batch:
                 bodies=list(dict.fromkeys(b for _,b,_ in batch[1]))
                 notice=any(p and p.startswith('notice:') for _,_,p in batch[1])

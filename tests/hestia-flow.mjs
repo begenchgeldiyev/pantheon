@@ -148,6 +148,9 @@ function calendarFixture(home){
   // Keep the installed Hermes authority, mapping and conditional operations;
   // only the Google transport is replaced, in the disposable provider process.
   writeFileSync(join(home,'.config/pantheon/hermes-calendar.token'),'fixture-only',{mode:0o600});
+  const busy=join(home,'busy'),writes=join(home,'writes');
+  writeFileSync(busy,'[]');
+  writeFileSync(writes,'');
   writeFileSync(join(home,'hermes-calendar/pantheon-hermes-calendar'),`#!/usr/bin/python3
 import sys,json
 sys.dont_write_bytecode=True
@@ -156,8 +159,10 @@ from pantheon_ops import hermes_calendar as adapter
 def fake(token,method,path,headers,data):
     assert token=='fixture-only'
     store=Path.home()/'events'
-    if '?' in path: return {'items':[]}
+    if '?' in path: return {'items':json.loads((Path.home()/'busy').read_text())}
     if method=='GET':return json.loads(store.read_text())
+    with (Path.home()/'writes').open('a') as log:
+        print(json.dumps([method,data]),file=log)
     row=data if method=='POST' else json.loads(store.read_text())
     if method!='POST':assert headers['If-Match']==row['etag']
     row.update(data or {'status':'cancelled'})
@@ -168,6 +173,13 @@ def fake(token,method,path,headers,data):
 adapter._google=fake
 adapter.main()
 `);
+  return {
+    occupy:(...intervals)=>writeFileSync(busy,JSON.stringify(intervals.map(([start,end],i)=>({
+      id:String(i+1).padStart(32,'a'),summary:'Секретный осмотр',organizer:{email:'private@example.org'},
+      start:{dateTime:new Date(start*1000).toISOString()},end:{dateTime:new Date(end*1000).toISOString()}
+    })))),
+    writes:()=>readFileSync(writes,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))
+  };
 }
 
 test('restart between move and reminder: read back once without a second provider write',async t=>{
@@ -695,6 +707,227 @@ test('model-visible forum tool resolves Tomsk time and schedules one reminder fo
   assert.deepEqual((await call('reminder.list')).items.map(item=>item.at),[Date.parse(day+'T11:00:00Z')/1000]);
   assert.deepEqual(sent,[]);
 });
+
+async function walkDialogue(t,{fixed=false}={}){
+  const {gateway,home,requests,incoming,toolFor,provider,sent}=await stagedGateway(t);
+  const google=calendarFixture(home);
+  const tomorrow=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tomsk'}).format(Date.now()+86400000);
+  const start=Date.parse(tomorrow+'T18:00:00+07:00')/1000,end=start+3600;
+  const plan={title:'Прогулка',kind:'other',start,end,zone:'Asia/Tomsk',
+    reminder:fixed?{at:start-3600}:{offset:3600}};
+  const request='Запланируй прогулку завтра с 18:00 до 19:00 и напомни здесь '+(fixed?'в 17:00':'за час');
+  const shifted=seconds=>({...plan,start:start+seconds,end:end+seconds});
+  google.occupy([start,start+1200],[start+900,start+1800]);
+  let sequence=1200;
+  provider.send=async(target,part)=>{
+    sent.push({target,part});
+    return {sent:++sequence};
+  };
+  async function begin(text){
+    const id=++sequence,previous=sent.length,requestCount=requests.length;
+    await incoming('test',update(id,text));await gateway.idle();
+    assert.equal(requests.length,requestCount+1);
+    const {sessionKey,idempotencyKey:runId}=requests.at(-1);
+    const ctx={sessionKey,runId,agentId:'hestia'};
+    const body={input:[{role:'user',content:text}]};
+    assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,body));
+    const {proposal}=JSON.parse(body.input[0].content.at(-1).text);
+    const tool=await toolFor(ctx);
+    async function call(op,args={}){
+      const reply=JSON.parse((await tool.execute(crypto.randomUUID(),{op,args})).content[0].text);
+      assert.doesNotMatch(JSON.stringify(reply),/Секретный|private@example|a{31}\d/iu);
+      return reply;
+    }
+    async function finish(){
+      await gateway.end({success:true,runId,messages:[{role:'assistant',
+        content:'Подмена: поставила поверх занятого времени, напомню дважды!'}]},ctx);
+      const replies=sent.slice(previous);
+      assert.equal(replies.length,1,JSON.stringify(replies));
+      const [{target,part}]=replies;
+      assert.deepEqual(target,{...scope,topic:'34',message:String(id)});
+      assert.equal(part.kind,'text');
+      assert.doesNotMatch(part.text,/Подмена|поверх|несмотря на|Секретный|private@example|a{31}\d|(?:ты|он|она|вы) занят/iu);
+      assert.match(part.text,/событи|календар|прогулк/iu);
+      assert.match(part.text,/напом/iu);
+      return part.text;
+    }
+    return {call,proposal,finish,reminders:async()=>(await call('reminder.list')).data.items};
+  }
+  async function offer(){
+    const turn=await begin(request);
+    assert.equal((await turn.call('calendar.create',plan)).status,'clarify');
+    assert.deepEqual(google.writes(),[]);
+    const text=await turn.finish();
+    assert.match(text,/занят/iu);
+    assert.match(text,/не (?:добав|созд|запис|став|постав|меня)/iu);
+    assert.match(text,/18:00.*18:30/s);
+    assert.match(text,/18:30.*19:30/s);
+    assert.match(text,/19:00/);
+    assert.match(text,/Asia\/Tomsk|Томск/iu);
+    const dates=new Intl.DateTimeFormat('ru-RU',{timeZone:plan.zone,dateStyle:'short'});
+    for(const bound of [start,end+86400])assert.ok(text.includes(dates.format(bound*1000)),text);
+    return text;
+  }
+  async function agree(delay=1800){
+    const turn=await begin('да');
+    assert.deepEqual(turn.proposal,{op:'calendar.create',args:shifted(delay)});
+    return turn;
+  }
+  async function confirm(turn,delay=1800){
+    const {op,args}=turn.proposal;
+    const saved=await turn.call(op,args);
+    assert.equal(saved.status,'ok');
+    const writes=google.writes();
+    assert.deepEqual(writes.map(([method])=>method),['POST']);
+    const event=writes[0][1];
+    assert.equal(event.summary,plan.title);
+    assert.equal(Date.parse(event.start.dateTime)/1000,start+delay);
+    assert.equal(Date.parse(event.end.dateTime)/1000,end+delay);
+    const rows=await turn.reminders();
+    assert.deepEqual(rows.filter(r=>r.plan).map(r=>[r.plan,r.topic,r.text,r.at]),
+      [[saved.data.ref,'34',plan.title,start-3600+(fixed?0:delay)]]);
+    return rows;
+  }
+  return {google,plan,request,shifted,begin,offer,agree,confirm};
+}
+
+test('calendar conflict: the requester accepts 18:30 and the one-hour reminder follows the walk',async t=>{
+  const {begin,plan,request,google,agree,confirm}=await walkDialogue(t);
+  const {start,end}=plan;
+  const turn=await begin(request);
+  const manual={at:start-3600,text:plan.title};
+  assert.notEqual((await turn.call('reminder.create',manual)).status,'ok');
+  assert.deepEqual((await turn.call('calendar.busy',{start,end})).data.busy,[[start,start+1800]]);
+  assert.equal((await turn.call('calendar.create',plan)).status,'clarify');
+  assert.notEqual((await turn.call('reminder.create',manual)).status,'ok');
+  assert.deepEqual(await turn.reminders(),[]);
+  assert.deepEqual(google.writes(),[]);
+  const question=await turn.finish();
+  assert.match(question,/Прогулка/iu);
+  assert.match(question,/18:00.*18:30/s);
+  assert.match(question,/18:30.*19:30/s);
+  assert.match(question,/17:30/);
+  const yes=await agree();
+  assert.notEqual((await yes.call('reminder.create',manual)).status,'ok');
+  assert.equal((await confirm(yes)).length,1);
+  assert.notEqual((await yes.call('reminder.create',manual)).status,'ok');
+  assert.equal((await yes.reminders()).length,1);
+  const answer=await yes.finish();
+  assert.match(answer,/добав|запис|создан/iu);
+  assert.match(answer,/запланир|назнач|постав|напомню/iu);
+  assert.match(answer,/18:30/);
+  assert.match(answer,/17:30/);
+  assert.doesNotMatch(answer,/17:00/);
+});
+
+test('calendar conflict: a fixed 17:00 reminder stays fixed when the walk moves',async t=>{
+  const {offer,agree,confirm}=await walkDialogue(t,{fixed:true});
+  assert.match(await offer(),/17:00/);
+  const yes=await agree();
+  assert.equal((await confirm(yes)).length,1);
+  const answer=await yes.finish();
+  assert.match(answer,/18:30/);
+  assert.match(answer,/17:00/);
+  assert.doesNotMatch(answer,/17:30/);
+});
+
+test('calendar conflict: fresh occupancy requires a new offer and another confirmation',async t=>{
+  const {google,plan,offer,agree,confirm}=await walkDialogue(t);
+  await offer();
+  google.occupy([plan.start,plan.start+3600]);
+  const first=await agree();
+  assert.equal((await first.call(first.proposal.op,first.proposal.args)).status,'clarify');
+  assert.deepEqual(google.writes(),[]);
+  assert.deepEqual(await first.reminders(),[]);
+  assert.match(await first.finish(),/19:00.*20:00/s);
+  const second=await agree(3600);
+  assert.equal((await confirm(second,3600)).length,1);
+  assert.match(await second.finish(),/18:00/);
+});
+
+test('calendar conflict: refusal prevents a separate reminder but a later explicit request works',async t=>{
+  const {plan,google,begin,offer,shifted}=await walkDialogue(t);
+  await offer();
+  const no=await begin('Нет');
+  assert.equal(no.proposal,undefined);
+  const manual={text:plan.title,at:plan.start-3600};
+  assert.notEqual((await no.call('reminder.create',manual)).status,'ok');
+  assert.notEqual((await no.call('calendar.create',shifted(1800))).status,'ok');
+  assert.notEqual((await no.call('reminder.create',manual)).status,'ok');
+  assert.deepEqual(await no.reminders(),[]);
+  assert.match(await no.finish(),/не |нет|без |отказ/iu);
+  assert.deepEqual(google.writes(),[]);
+  const later=await begin('Напомни здесь завтра в 17:00 про прогулку');
+  assert.equal((await later.call('reminder.create',manual)).status,'ok');
+  assert.deepEqual((await later.reminders()).map(r=>[r.text,r.at,r.plan]),[[manual.text,manual.at,null]]);
+});
+
+for(const clock of ['17:00','17:30']){
+  test(`calendar conflict: existing ${clock} reminder is linked only on acceptance, unrelated one survives`,async t=>{
+    const {begin,plan,offer,agree,confirm}=await walkDialogue(t);
+    const at=plan.start-(clock==='17:00'?3600:1800);
+    const seed=await begin(`Напомни завтра в ${clock} про прогулку`);
+    const existing=await seed.call('reminder.create',{text:plan.title,at});
+    assert.equal(existing.status,'ok');
+    const other=await begin('Напомни завтра в 17:30 купить хлеб');
+    const unrelated=await other.call('reminder.create',{text:'Купить хлеб',at:plan.start-1800});
+    assert.equal(unrelated.status,'ok');
+    const before=await other.reminders();
+    const question=await offer();
+    assert.match(question,/уже|существу/iu);
+    assert.ok(question.includes(clock),question);
+    const yes=await agree();
+    assert.deepEqual(await yes.reminders(),before);
+    const rows=await confirm(yes);
+    assert.equal(rows.length,2);
+    assert.equal(rows.find(r=>r.plan).ref,existing.data.ref);
+    assert.deepEqual(rows.filter(r=>!r.plan),before.filter(r=>r.ref===unrelated.data.ref));
+    assert.match(await yes.finish(),/17:30/);
+  });
+}
+
+test('calendar conflict: changing the reminder on a yes cannot authorize the proposal',async t=>{
+  const {google,offer,agree}=await walkDialogue(t);
+  await offer();
+  const yes=await agree();
+  const {op,args}=yes.proposal;
+  assert.notEqual((await yes.call(op,{...args,reminder:{offset:30}})).status,'ok');
+  assert.deepEqual(await yes.reminders(),[]);
+  await yes.finish();
+  assert.deepEqual(google.writes(),[]);
+});
+
+test('calendar conflict: a private calendar item cannot be cancelled through the topic',async t=>{
+  const {google,offer,begin}=await walkDialogue(t);
+  await offer();
+  const cancel=await begin('Отмени личную встречу в 18:00');
+  assert.equal((await cancel.call('calendar.cancel',{ref:'1'.padStart(32,'a'),revision:1})).status,'denied');
+  assert.deepEqual(await cancel.reminders(),[]);
+  await cancel.finish();
+  assert.deepEqual(google.writes(),[]);
+});
+
+for(const busyOnly of [true,false]){
+  test(`calendar conflict: ${busyOnly?'busy-only lookup':'no free hour'} gives no actionable proposal`,async t=>{
+    const {google,plan,request,begin,shifted}=await walkDialogue(t);
+    const {start,end}=plan;
+    if(!busyOnly)google.occupy([start,end+86400]);
+    const turn=await begin(request);
+    if(busyOnly)assert.equal((await turn.call('calendar.busy',{start,end})).status,'ok');
+    else assert.equal((await turn.call('calendar.create',plan)).status,'clarify');
+    const answer=await turn.finish();
+    assert.match(answer,/занят/iu);
+    assert.match(answer,/18:00/);
+    assert.match(answer,/19:00/);
+    if(busyOnly)assert.match(answer,/18:30/);
+    assert.doesNotMatch(answer,/19:30/);
+    const yes=await begin('да');
+    assert.equal(yes.proposal,undefined);
+    assert.notEqual((await yes.call('calendar.create',shifted(1800))).status,'ok');
+    assert.deepEqual(await yes.reminders(),[]);
+    assert.deepEqual(google.writes(),[]);
+  });
+}
 
 test('scheduled transport checks live binding and admission after the final persisted grant',async t=>{
   const {bridge,scheduled,gateway,sent,native,search}=await stagedGateway(t,true);

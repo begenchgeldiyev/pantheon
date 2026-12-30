@@ -27,7 +27,7 @@ type Entry={turn:TrustedTurn;msg:Message;research?:Research};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
   lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];generated?:boolean;
-  timedOut?:boolean;answered?:boolean;ending?:boolean;tripResult?:string};
+  timedOut?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
@@ -36,7 +36,8 @@ export const guidance=`Действуй только в текущей теме.
 Вызывай hestia с op и args. При изменении укажи ref и revision из результата. context {} — общие факты.
 calendar.list, budget.list и watch.list {offset?:число} — общие записи, next — следующая страница. Для подтверждения повтори точные op и args из proposal.
 memory.add {subject: ID участника или both,kind: preference/date/place/film/plan/expense/joke,value}, correct {ref,revision,value}, forget {ref,revision}.
-calendar.busy {start,end}, create {start,end,zone,title,kind:cinema/restaurant/birthday/flight/task/other}, move {ref,revision,start,end,zone}, cancel {ref,revision}. При согласии повтори ровно тот же план. О результате суди только по status:ok.
+calendar.busy {start,end}, create {start,end,zone,title,kind:cinema/restaurant/birthday/flight/task/other}, move {ref,revision,start,end,zone}, cancel {ref,revision}. Для создания и переноса с напоминанием добавь в args reminder:{offset:секунды до события} для «за час» или reminder:{at:момент Unix} для «в 17:00». Не вызывай отдельно reminder.create.
+При полной просьбе сразу вызывай calendar.create или calendar.move, даже если уже проверила calendar.busy и время занято. Проверка занятости сама ничего не планирует. Не предлагай наложение. При согласии повтори точные op и args из proposal. При отказе ничего не меняй. Вопрос и результат календаря сообщит инструмент, заверши NO_REPLY.
 reminder.create {at,text}, list {}, change {ref,revision,at,text}, cancel {ref,revision}, rules {ref,revision,offsets:секунды до события[]}. Не ставь напоминание по брони до подтверждения.
 По просьбе любого участника о списке покупок к выбранному ужину вызови shopping.list {ingredients:[{name,quantity?:строка,optional?:boolean}],updates?:[{name,quantity?,replaceWith?,covered?,conflict?}]}. Каждый раз бери рецепт этого ужина и уточнения обоих из переписки в текущей теме. Не переноси прошлые блюда и запасы. Объедини одинаковые продукты. После «возьми только» оставь лишь указанные продукты. Пересчитай известные количества на согласованные порции. Сохрани «маленькая упаковка», неизвестный вес не придумывай.
 В updates по порядку указывай исходное name и изменения. replaceWith — название согласованной замены, quantity — уточнённое количество, covered:true — явно сообщили, что продукт уже есть или куплен, даже без цены. При нерешённом противоречии передай {name,conflict:true} и задай только один вопрос из data.question. Покажи required отдельно от предложенных дополнений optional. Обычное обсуждение покупок к этому ужину без запроса — NO_REPLY. Список и намерение купить не создают расход, заказ или напоминание. Состоявшуюся покупку учитывай отдельно по правилам бюджета.
@@ -223,6 +224,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
     const {op,args}=input;
     if(op==='reaction'){
+      if(bridge.calendarReply(turn)!==undefined)return denied;
       await run.status.idle();
       if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return denied;
       const result=await deliver(turn.origin,[{kind:'reaction',emoji:args.emoji}],io);
@@ -261,13 +263,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     }
     if(op==='suggest')return await bridge.suggest(turn.origin.epoch,{...args,topic:turn.origin.topic})?
       {status:'ok',data:{queued:true}}:denied;
-    if(['calendar.create','calendar.move','calendar.cancel'].includes(op))return bridge.plan(turn,op,args,{
-      ...io,send:async(target,part)=>{
-        const receipt=await io.send(target,part);
-        if(receipt==='sent'||typeof receipt==='object')run.answered=true;
-        return receipt;
-      },
-    });
+    if(['calendar.create','calendar.move','calendar.cancel'].includes(op))return bridge.plan(turn,op,args,io);
     if(op==='reminder.create' && (msg.document||msg.video||msg.photo))return denied;
     const outcome=await bridge.invoke(turn,op,args);
     if(op==='budget.trip')run.tripResult=outcome.status==='ok'?
@@ -294,6 +290,14 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     let outcome=aborted||event.pantheonInterrupted||run.timedOut?'cancelled':run.failed||!event.success?'failed':'done';
     try {
       if(!run.ready||run.lookup||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return;
+      const calendar=bridge.calendarReply(turn);
+      if(calendar!==undefined){
+        if(calendar){
+          const receipt=await deliver(turn.origin,[{kind:'text',text:calendar}],io);
+          if(receipt.status==='failed')outcome='failed';
+        }
+        return;
+      }
       if(!event.success&&!run.failed&&!run.photos)return;
       const flight=run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
       if(flight?.query&&!run.evidence&&!run.failed){
@@ -308,7 +312,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       if(run.tripResult&&(flight||run.failed))text=run.tripResult+'\n\n'+text;
       if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
       if(!text&&!run.photos?.length){
-        if(outcome==='done'&&!run.answered)outcome='silent';
+        if(outcome==='done')outcome='silent';
         return;
       }
       const voice=!!msg.voice||/ответь голосом|голосовое сообщение/iu.test(msg.text??'');

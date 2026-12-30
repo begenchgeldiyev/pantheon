@@ -330,6 +330,42 @@ class Recovery(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     inventory(copy)
 
+    def test_restored_move_retimes_one_manual_after_original_deadline(self):
+        now=1800000000
+        with closing(state.open_store(self.shared)) as db, closing(state.open_store(self.private)) as private:
+            move=self.move(db,now+9000)
+            move['args'].update(reminder=dict(offset=3600),originalAt=now+3600)
+            src=move['source']
+            manual=dict(self.cmd('reminder.create',at=now+3600,text='кино'),source=dict(src,message='103'))
+            original=jobs.manual(db,manual,now)['data']['ref']
+            def dropped(request):
+                result=hermes.execute(private,request,hermes.GoogleCalendar('fixture',self.google),authority=db)
+                self.assertEqual(result,dict(status='ok',data=dict(ref=self.ref,revision=2)))
+                raise TimeoutError()
+            with patch('time.time',return_value=now):
+                self.assertEqual(calendar.calendar(db,move,dropped)['status'],'unknown')
+        restored=self.root/'restored'
+        manifest=inventory(self.snapshot)
+        shutil.copytree(self.snapshot,restored)
+        verify(restored,manifest)
+        with closing(state.open_store(restored/'pantheon/hestia')) as db, \
+             closing(state.open_store(restored/'pantheon/hermes-calendar')) as private, \
+             patch('time.time',return_value=now+3700):
+            self.assertEqual(jobs.due(db,self.scope,now+3700),[])
+            inventory(restored)
+            readback=lambda request:hermes.execute(private,request,hermes.GoogleCalendar('fixture',self.fail),authority=db)
+            self.assertEqual(calendar.reconcile(db,self.scope,src['epoch'],readback),1)
+            self.assertEqual(calendar.reconcile(db,self.scope,src['epoch'],self.fail),0)
+            self.assertNotIn('originalAt',calendar.event(db,self.scope,self.ref))
+            self.assertEqual(db.execute('SELECT ref,at,revision,submitted FROM reminders WHERE plan=?',(self.ref,)).fetchall(),
+                             [(original,now+5400,2,0)])
+            notice,=jobs.due(db,self.scope,now+3700)
+            self.assertIn('Напоминание назначено',notice['text'])
+            inventory(restored)
+            db.execute('UPDATE reminders SET at=at-1800 WHERE ref=?',(original,))
+            with self.assertRaises(ValueError):
+                inventory(restored)
+
     def test_missed_unexpired_job_required_but_not_past_offsets_or_disabled_jobs(self):
         now = int(datetime.now(UTC).timestamp())
         with closing(state.open_store(self.shared)) as db:

@@ -181,8 +181,20 @@ test('whole rows survive whitespace flattening in cited pages',async()=>{
   }
 });
 
-const citedRow=screening('Амели','21:01');
+const citedRow=screening('Амели','21:02');
+test('a neutral schedule heading preserves the cited screening',async()=>{
+  const {begin}=await fixture();
+  const turn=await begin(strict,listing('Расписание сеансов:\n'+citedRow,'Сеансы\n'+citedRow,'Афиша'));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('По афише\n'+citedRow+'\n'+url);
+});
+
 test.each([
+  ...['Сеансы не будут проводиться','Сеансы не подтверждены','Предварительное расписание'].flatMap(heading=>[
+    ['title: '+heading,citedRow,citedRow,heading],
+    ['heading: '+heading,heading+'\n'+citedRow,citedRow,'Киноафиша'],
+    ['answer: '+heading,citedRow,heading+'\n'+citedRow,'Киноафиша'],
+  ]),
   ['cancelled title',citedRow,citedRow,'Сеансы отменены'],
   ['cancelled heading','Сеансы отменены\n'+citedRow,citedRow,'Киноафиша'],
   ['cancelled answer',citedRow,'Отмена сеансов\n'+citedRow,'Киноафиша'],

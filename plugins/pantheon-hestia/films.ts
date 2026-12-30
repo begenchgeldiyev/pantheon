@@ -76,24 +76,28 @@ const numericDate=(day:string)=>day.split('-').reverse().join('.');
 
 const screening=/^(\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}) «([^«»]+)» в кинотеатре(?: «[^«»]+»)? в ((?:[01]?\d|2[0-3]):[0-5]\d)\.?$/u;
 
-// Extraction can flatten page rows. Restore boundaries only if the entire
-// line consists of screenings, so a cancellation cannot be cut away.
+// A title or a separate line can qualify the entire schedule. Only neutral
+// labels can be discarded without changing what the rows say.
+const heading=/^(?:киноафиша|афиша(?: кино)?|кино|кинотеатр(?: «[^«»]+»)?|сеансы|расписание(?: сеансов)?):?$/u;
 function rows(text:string){
-  return text.split('\n').flatMap(line=>{
+  const result:string[]=[];
+  for(const line of text.split('\n')){
+    if(!line.trim()||heading.test(normalize(line)))continue;
+    // Extraction can flatten several complete rows onto one line.
     const parts=line.trim().split(/\s+(?=(?:\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4})\s+«)/u);
-    return parts.every(part=>screening.test(normalize(part)))?parts:[];
-  });
+    if(!parts.every(part=>screening.test(normalize(part))))return [];
+    result.push(...parts);
+  }
+  return result;
 }
 
-// A heading can qualify every row below it, even across line breaks.
-const cancelled=(text:string)=>/отмен|перенес|перенос|не состо(?:ит|ят)ся|не будет|не провод|cancelled|canceled|postponed/u.test(normalize(text));
-
 function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evidence?:Evidence){
-  if(!evidence||cancelled(evidence.answer)||
-      evidence.sources.some(s=>cancelled(s.title+' '+s.snippet)))return;
+  if(!evidence)return;
   // research.cited slices these fields without a truncation flag. At the
   // caps we cannot rule out a missing qualifier after a complete-looking row.
-  const complete=evidence.sources.filter(s=>s.title.length<200&&s.snippet.length<800);
+  const pages=evidence.sources.map(source=>({source,lines:rows(source.snippet)}));
+  if(pages.some(({source,lines})=>source.title.length>=200||source.snippet.length>=800||
+      !heading.test(normalize(source.title))||!lines.length))return;
   // Require the same complete cinema listing in the answer and a cited page.
   for(const line of rows(evidence.answer)){
     const text=normalize(line);
@@ -108,8 +112,8 @@ function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evid
     // Round-trip to reject impossible dates that Date rolls into the next month.
     if(new Date(iso).toJSON()?.slice(0,10)!==iso)continue;
     if((day&&iso!==day)||iso+' '+time<=requestedAt)continue;
-    const source=complete.find(s=>rows(s.snippet).some(row=>normalize(row)===text));
-    if(source)return {line:line.trim(),title,source};
+    const page=pages.find(p=>p.lines.some(row=>normalize(row)===text));
+    if(page)return {line:line.trim(),title,source:page.source};
   }
 }
 

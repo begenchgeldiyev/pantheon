@@ -200,6 +200,19 @@ PATCHES = {
     ),
     'fetch-transport-CVypkW4U.mjs': ('6063a0e22de5dba1da23109c1faa0092579a2e2f3fb07a182a1348f47c8d6b0d',),
     'delivery-recovery.shared-LpqALh5u.mjs': ('f697c15f80bd8004ebe8ac90a40538461842a4b3a7e0f2c02972859830af3806',),
+    'send-C1UedaRS.mjs': (
+        '4e2def1cce367f28915c962707f9b609c838421d0fdc90d904dbb742626bf23d',
+        # The SDK unwraps an OutboundDeliveryError into n only before any
+        # submission and without held custody. Preserve just the rejection
+        # signal across UNAVAILABLE, leaving partial and queued results alone.
+        _before('const o=errorShape(ErrorCodes.UNAVAILABLE,a?.message??String(e.err),', '''
+          if(e.channel==='telegram'&&!i&&!a&&!e.err?.sentBeforeError&&
+             typeof n?.error_code==='number'&&n.error_code>=400&&n.error_code<500) {
+            const error=errorShape(ErrorCodes.UNAVAILABLE,'Telegram rejected the request.',
+              {details:{pantheonTelegramRejected:true}});
+            return createGatewayInflightResult({...e,result:{ok:false,error},meta:{error:error.message}});
+          }'''),
+    ),
     'message-action-runner-DstLiQFF.mjs': (
         '7a99bd6cbe6930d4b1c5dc5c1c8113d7f43f64a9c831111de57925754eb81c7b',
         _before('async function executeMessageSend(e){',

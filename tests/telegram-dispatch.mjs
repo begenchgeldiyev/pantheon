@@ -1,5 +1,5 @@
 // Disposable patched OpenClaw only. Drive its actual Telegram admission and gateway dispatcher.
-import {registerHooks} from 'node:module';
+import {createRequire,registerHooks} from 'node:module';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
@@ -1058,9 +1058,36 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
       }
     }
   }
+  const {GrammyError}=createRequire(join(process.env.PANTHEON_FIXTURE_PACKAGE,'package.json'))('grammy');
+  for(const fallback of [false,true])for(const code of [400,401,403,413,429]){
+    failed=fallback;
+    const rejected=new GrammyError('fixture',{ok:false,error_code:code,description:'private provider detail'},
+      fallback?'sendMessage':'sendVoice',{chat_id:123});
+    for(const error of [rejected,new OutboundDeliveryError('failed',{cause:rejected})]){
+      const count=attempts.length;
+      uncertain=gatewayFailure(error);
+      await assert.rejects(tool.execute('rejected',args),{name:'GatewayClientRequestError',code:'UNAVAILABLE',
+        message:'Telegram rejected the request.',details:{pantheonTelegramRejected:true}});
+      assert.equal(attempts.length,count+1);
+      if(fallback)assert.match(attempts.at(-1).params.message,/Не удалось озвучить/);
+      else assert.equal(attempts.at(-1).params.media,audioPath);
+    }
+  }
   failed=false;
-  uncertain=gatewayFailure(Object.assign(new OutboundDeliveryError('queued',{cause:reset}),{queueCustody:'held'}));
-  assert.equal((await tool.execute('queued',args)).details.status,'delivery_queued');
+  const denied=Object.assign(Error('denied'),{error_code:403});
+  for(const cause of [reset,denied]){
+    uncertain=gatewayFailure(Object.assign(new OutboundDeliveryError('queued',{cause}),{queueCustody:'held'}));
+    assert.equal((await tool.execute('queued',args)).details.status,'delivery_queued');
+  }
+  for(const error of [new OutboundDeliveryError('partial',{cause:denied,sentBeforeError:true}),
+    Error('Telegram 403'),Object.assign(Error('server error'),{error_code:500})]){
+    uncertain=gatewayFailure(error);
+    assert.equal((await tool.execute('ambiguous',args)).details.status,'unknown');
+  }
+  const deliveryResult={visibleReplySent:true};
+  uncertain=gatewayFailure(Object.assign(Error('partial'),{code:'CHANNEL_PARTIAL_DELIVERY',deliveryResult,error_code:400}));
+  await assert.rejects(tool.execute('partial',args),{details:{partialDelivery:deliveryResult}});
+  assert.equal(createGatewayInflightFailure({channel:'discord',err:denied},()=>true).error.details,undefined);
   uncertain=gatewayFailure(reset);
   await assert.rejects(tool.execute('unformatted-reset',{...args,target:'321'}),{name:'GatewayClientRequestError',code:'UNAVAILABLE'});
   for(const error of [timeout(false),transport(false),Object.assign(Error('rejected'),{error_code:403}),

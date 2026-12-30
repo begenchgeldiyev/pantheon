@@ -99,7 +99,10 @@ export async function illustrate({label,count,generate},current,request=fetch,ke
 // Carry an opaque, short-lived capability across sessions_send. No Telegram
 // credentials or destination are serialized, and a restart loses authority.
 const transfers=new Map();
-export function telegramReply(message,route,config,api,options={},admitted){
+// Only Telegram ingress can bind a text instruction. Generic reply objects
+// and reconstructed provenance carry no calendar authority.
+const textInstructions=new WeakMap();
+export function telegramReply(message,route,config,api,options={},admitted,originalText=false){
   const {agentId,sessionKey,accountId}=route;
   const chat=message.chat.id;
   const direct=message.chat.type==='private';
@@ -123,7 +126,7 @@ export function telegramReply(message,route,config,api,options={},admitted){
     return owner&&bindings.some(b=>!b.match.peer&&b.agentId===agentId);
   };
   if(!current())return;
-  return bindReply(message,sessionKey,current,async (photos,live=current)=>{
+  const source=bindReply(message,sessionKey,current,async (photos,live=current)=>{
     const {InputFile}=await import('grammy');
     if(!live())return false;
     const media=photos.map(({data,caption})=>({type:'photo',media:new InputFile(data,'example.jpg'),caption}));
@@ -133,6 +136,22 @@ export function telegramReply(message,route,config,api,options={},admitted){
       (options.direct_messages_topic_id!=null?row.direct_messages_topic?.topic_id===options.direct_messages_topic_id:
         (row.message_thread_id??1)===(options.message_thread_id??1)));
   });
+  const soleOwner=cfg=>Array.isArray(cfg?.commands?.ownerAllowFrom)&&cfg.commands.ownerAllowFrom.length===1&&
+    cfg.commands.ownerAllowFrom[0]===`telegram:${chat}`;
+  if(originalText && direct && chat>0 && sessionKey==='agent:zeus:main' && soleOwner(admitted) &&
+     Number.isSafeInteger(message.message_id) && message.message_id>0 &&
+     typeof message.text==='string' && message.text.trim() &&
+     !Object.keys(message).some(key=>key.startsWith('forward_')) &&
+     !['is_automatic_forward','via_bot','edit_date','external_reply','business_connection_id','sender_business_bot',
+       'message_thread_id','media_group_id','photo','caption','document','audio','video','voice','sticker']
+       .some(key=>message[key]!==undefined)){
+    const instruction=Object.freeze({owner:String(chat),request:String(message.message_id)});
+    textInstructions.set(source,()=>{
+      const live=config();
+      if(live?.agents?.entries?.main && soleOwner(live) && source.current(true))return instruction;
+    });
+  }
+  return source;
 }
 
 export function bindReply(message,session,current,send){
@@ -140,25 +159,42 @@ export function bindReply(message,session,current,send){
   return {message,session,send,current:delegated=>Date.now()<expires&&current(delegated),used:false};
 }
 
-export function delegateReply(source,session){
+export function delegateReply(source,session,textHandoff=false){
   if(source?.session!=='agent:zeus:main'||source.message.chat.type!=='private'||!source.current(true)||source.used||
      !['agent:main:main','agent:seneca:main'].includes(session))return;
   const id=randomUUID();
-  transfers.set(id,{session,source});
+  transfers.set(id,{session,source,instruction:textHandoff?textInstructions.get(source):undefined});
   setTimeout(()=>transfers.delete(id),600000).unref();
   return id;
+}
+
+function delegatedTicket({inputProvenance:p,sessionKey}){
+  const ticket=transfers.get(p?.imageReplyId);
+  if(ticket && ticket.session===sessionKey && p.kind==='inter_session' && p.sourceSessionKey==='agent:zeus:main' &&
+     p.sourceTool==='sessions_send' && p.sourceChannel==='telegram')return ticket;
+}
+
+export function calendarInstruction(turn){
+  const p=turn.inputProvenance;
+  if(turn.sessionKey!=='agent:main:main'||(turn.agentId && turn.agentId!=='main')||
+     p?.sourceRole==='subagent'||p?.sourcePromptPrefix!==undefined||
+     p?.telegramInstructionId!==undefined)return;
+  return delegatedTicket(turn)?.instruction?.();
+}
+
+// A new input in the same attempt cannot reuse the previous owner's request ID.
+export function invalidateCalendarInstruction(turn){
+  const ticket=delegatedTicket(turn);
+  if(ticket)ticket.instruction=undefined;
+  if(turn.pantheonImageReply)textInstructions.delete(turn.pantheonImageReply);
 }
 
 export function replyTool(turn,lookup=illustrate){
   const {inputProvenance:p,sessionKey}=turn;
   let source=turn.pantheonImageReply;
   const delegated=p?.kind==='inter_session';
-  if(delegated){
-    const ticket=transfers.get(p.imageReplyId);
-    if(!ticket||ticket.session!==sessionKey||p.sourceSessionKey!=='agent:zeus:main'||
-       p.sourceTool!=='sessions_send'||p.sourceChannel!=='telegram')return;
-    source=ticket.source;
-  }else if(p&&p.kind!=='external_user'||source?.session!==sessionKey)return;
+  if(delegated)source=delegatedTicket(turn)?.source;
+  else if(p&&p.kind!=='external_user'||source?.session!==sessionKey)return;
   if(!source||source.used||!source.current(delegated))return;
   const result=status=>({content:[{type:'text',text:JSON.stringify({status})}],
     details:{status,...status==='unknown'&&delegated&&{ownerHandoff:true}}});

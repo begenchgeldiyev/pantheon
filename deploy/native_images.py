@@ -332,7 +332,9 @@ PATCHES = {
           const original=t.update?.message;
           if(original && !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages &&
              original.message_id===k.message_id && original.chat.id===k.chat.id && original.from?.id===k.from?.id)
-            $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f);
+            $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f,
+              !j && !$[telegramPhotoInput] && $.InboundEventKind!=='room_event' &&
+              $.MessageSid===String(original.message_id) && originalTelegramMessage(original,k));
           if(process.env.PANTHEON_PROFILE_FILE && original && G.agentId==='zeus' && !j &&
              !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages && originalTelegramMessage(original,k) &&
              original.message_id===k.message_id && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {
@@ -492,9 +494,9 @@ PATCHES = {
         'c51b0fe382dadc72d2c165460614a078fb9507ab763acd58e7c2be7a773a83d2',
         _before('async function runEmbeddedAttemptOwned(e,t,n,r){', '''
           import {profileOptions} from './pantheon-agent-profiles.mjs';
-          import {replyTool} from './pantheon-image-reply.mjs';
+          import {invalidateCalendarInstruction,replyTool} from './pantheon-image-reply.mjs';
           import {createNativePhotoHandoff,isNativePhotoProvenance,isPhotoRequiredProvenance,
-            photoReceiptTool,unavailablePhotoNotice} from './pantheon-native-images.mjs';
+            photoReceiptTool,calendarReceiptTool,unavailablePhotoNotice} from './pantheon-native-images.mjs';
           import {p as persistedFacts,s as imageFact} from './media-facts-BVajJWo5.mjs';'''),
         _before('const o=await measureEmbeddedAgentPreparation(`attempt.setup`,', '''
           const handoff=i.pantheonPhotoTurn && createNativePhotoHandoff(i.pantheonPhotoTurn,a.signal);
@@ -502,10 +504,13 @@ PATCHES = {
         ('const l={exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,',
          'const l={pantheonImageReply:t.pantheonImageReply,pantheonNativePhotoHandoff:t.pantheonPhotoHandoff?.read,exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,'),
         _before('let p=f;if(t.hostCapabilities)', '''
-          const receipt=photoReceiptTool(e.setup.sessionAgentId,t.inputProvenance,t.config);
           const imageReply=replyTool(t);
           if(imageReply && f.some(tool=>tool.name==='message'||tool.name==='sessions_send'))f.push(imageReply);
-          if(receipt && f.some(tool=>tool.name==='exec')) f.push(receipt);'''),
+          if(f.some(tool=>tool.name==='exec')) {
+            const receipt=photoReceiptTool(e.setup.sessionAgentId,t.inputProvenance,t.config) ??
+              calendarReceiptTool(e.setup.sessionAgentId,t);
+            if(receipt) f.push(receipt);
+          }'''),
         _before('const ce=m.getCompactionReserveTokens();const le=projectAgentRunAttemptTerminal(', '''
           const handoff=n.pantheonPhotoHandoff;
           await handoff?.capture(se,n.skipPreparedUserTurnMessage?undefined:n.userTurnTranscriptRecorder);
@@ -529,7 +534,8 @@ PATCHES = {
         ('const j=t.operation===`settled-tool-finalization`?readSettledTurnRequest(t):void 0;',
          'const j=!t.pantheonProfile&&t.operation===`settled-tool-finalization`?readSettledTurnRequest(t):void 0;'),
         ('if(!l())throw new MessageInjectionClosedError;p++;try{if(r?.steeringMode)',
-         'if(!l())throw new MessageInjectionClosedError;n.pantheonPhotoHandoff?.invalidate();p++;try{if(r?.steeringMode)'),
+         'if(!l())throw new MessageInjectionClosedError;n.pantheonPhotoHandoff?.invalidate();'
+         'invalidateCalendarInstruction(n);p++;try{if(r?.steeringMode)'),
         _before('const resolveCleanupReason=()=>{const e=projectAgentRunAttemptTerminal(p.terminal)',
                 'handoff?.invalidate();'),
     ),
@@ -549,7 +555,7 @@ PATCHES = {
     'sessions-spawn-tool-DYaaV6rE.mjs': (
         '5b6e5f95fceadb97990a0dc6f48a57852c1289d6a80ffb214dceb015f1f6213b',
         _before('async function executeSessionsSend(e,t,',
-                'import {delegateReply} from "./pantheon-image-reply.mjs";'
+                'import {calendarInstruction,delegateReply} from "./pantheon-image-reply.mjs";'
                 'import {photoCaptionStart, photoDispatchMessage, photoTargetAgent} from "./pantheon-native-images.mjs";'
                 'import {specialistStarted,specialistAccepted} from "./pantheon-telegram-reactions.mjs";'),
         _before('const{start:L,completion:R,registryCompletion:ee}=await dispatchSessionsSendFollowup(x,I,', '''
@@ -562,6 +568,8 @@ PATCHES = {
           catch(error) { return sendFailure('forbidden',formatErrorMessage(error)); }
           const photoAgent=photo && photoTargetAgent(n.sessionKey);
           const photoKey=n.sessionKey;
+          const textToHermes=!photo && photoKey==='agent:main:main' && n.timeoutSeconds===0 &&
+            (n.mode===undefined || n.mode==='followup');
           if(photo) {
             if(!photoAgent || n.timeoutSeconds!==0 || n.mode!==undefined && n.mode!=='followup' ||
                n.label!==undefined || n.agentId!==undefined || n.watch===true || e.replyDestination ||
@@ -578,7 +586,8 @@ PATCHES = {
          '...photo?.instructionId?{telegramInstructionId:photo.instructionId}:{},...p?{sourceSummary:p}'),
         ('let w=annotateInterSessionPromptText(f,C);', '''
           const imageReplyId=!re&&!e.replyDestination&&e.senderIsOwner===true&&J==='agent:zeus:main'&&
-            e.agentChannel==='telegram'&&delegateReply(e.pantheonImageReply,h.canonicalKey);
+            e.agentChannel==='telegram'&&delegateReply(e.pantheonImageReply,h.canonicalKey,
+              textToHermes && e.agentSessionKey===J && h.canonicalKey===photoKey && h.agentId==='main');
           if(imageReplyId)C.imageReplyId=imageReplyId;
           let w=photo?photoDispatchMessage(photo,C):annotateInterSessionPromptText(f,C);'''),
         _before('if(!D&&S?.status===`interrupted`', '''
@@ -592,8 +601,11 @@ PATCHES = {
                 'if(photo && !nativeTarget())throw new Error("Photo recipient changed");'),
         _before('if(Y?.completionOwnerSessionKey===h.canonicalKey)return await recordSessionsSendForRequester',
                 'if(photo)_.attachments=photo.attachments;'),
+        # A busy Hermes run has another request ID. Give this instruction
+        # its own follow-up with the original sessions_send provenance.
         ('const c=await trySessionsSendActiveRunDelivery(e,n.ownChild);',
-         'const c=e.sendParams.attachments?{}:await trySessionsSendActiveRunDelivery(e,n.ownChild);'),
+         'const c=e.sendParams.attachments||calendarInstruction(e.sendParams)?{}:'
+         'await trySessionsSendActiveRunDelivery(e,n.ownChild);'),
     ),
     'allowed-updates-BRxbzDiY.mjs': (
         'cd2bd20ea64532b46072a737a050c9f38658589628e022e6c6c7197966d4e092',

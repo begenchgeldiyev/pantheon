@@ -100,6 +100,28 @@ def matches(plan, event):
     return event.get('status') != 'cancelled' and interval(event).items() <= fields.items()
 
 
+def dependency_error(db, key, item):
+    """Check the vacated slot under the same write lock as the new receipt."""
+    if item['operation'] != 'create':
+        return 'invalid_dependency'
+    try:
+        dependency = (*key[:-1], identifier(item['dependsOn']))
+    except ValueError:
+        return 'invalid_dependency'
+    verified = db.execute(f"SELECT plan FROM operations WHERE {KEY} AND status='verified'",
+                          dependency).fetchone()
+    if not verified:
+        return 'unverified_dependency'
+    plan = json.loads(verified[0])
+    if plan['operation'] != 'update' or plan['original'] != interval(item):
+        return 'slot_not_freed'
+    original, moved = plan['original'], plan['fields']
+    if (instant(moved['start']) < instant(original['end'])
+            and instant(original['start']) < instant(moved['end'])):
+        return 'slot_not_freed'
+    return None
+
+
 def request(db, item, now):
     scope = identifier(item['owner']), identifier(item['calendar'])
     action = item['action']
@@ -131,6 +153,10 @@ def request(db, item, now):
         if row is None:
             if action != 'prepare':
                 return UNKNOWN
+            if 'dependsOn' in item:
+                reason = dependency_error(db, key, item)
+                if reason:
+                    return {'status': 'skipped', 'reason': reason}
             plan = prepare(item)
             if 'ask' in plan:
                 return plan

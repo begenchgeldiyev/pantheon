@@ -86,7 +86,7 @@ function privateTool(cfg,agent,name,args) {
     case 'image_reply': return typeof args?.subject==='string' && Object.keys(args).every(k=>['subject','count','generate'].includes(k));
     case 'web_fetch': return typeof args?.url === 'string' && /^https?:\/\//i.test(args.url);
     case 'web_search': return true;
-    case 'photo_calendar_receipt': return agent === 'main';
+    case 'calendar_receipt': case 'photo_calendar_receipt': return agent === 'main';
     default: return agent === 'main' && /^google-calendar__[a-zA-Z0-9_-]+$/.test(name);
   }
 }

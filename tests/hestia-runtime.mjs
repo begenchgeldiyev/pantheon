@@ -229,6 +229,54 @@ test('deferred calls use actual plugin identity and preserve the private hand-of
   assert.deepEqual(calls,['hestia','dispatch_action']);
 });
 
+test('only Hermes can use private calendar tools across the shared boundary',async t=>{
+  const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz');
+  const {h:prepare}=await load('internal-hooks-CiEqVvOa');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-CHOx-IX-');
+  const config={...shared,agents:{entries:{...shared.agents.entries,main:{},seneca:{}}}};
+  setConfig(config);
+  t.after(clear);
+  let calls=0;
+  for(const deferred of [false,true]) for(const prefix of [null,'','openclaw:core:']){
+    const invoke=async(agentId,id,params)=>{
+      const name=prefix===null?id:'dispatch_action';
+      const args=prefix===null?params:{id:prefix+id,args:params};
+      const tool=wrap({name,description:'fixture',parameters:{type:'object'},async execute(){
+        calls++;
+        return {content:[{type:'text',text:'fixture'}]};
+      }},{agentId,sessionKey:agentId==='hestia'?sessionKey:`agent:${agentId}:main`,config});
+      const toolCallId=crypto.randomUUID();
+      if(!deferred)return tool.execute(toolCallId,args);
+      const execution=await prepare(tool)({toolCallId,args});
+      try{return await execution.execute();}finally{execution.dispose();}
+    };
+    for(const [id,args] of [
+      ['calendar_receipt',{action:'prepare',calendar:'primary',item:'move',operation:'update'}],
+      ['calendar_receipt',{action:'verify_label',calendar:'primary',item:'mail',label:'work',
+        event:{id:'two',summary:'Разбор почты',colorId:'9'}}],
+      ['photo_calendar_receipt',{action:'status',calendar:'primary',item:'photo'}],
+      ['google-calendar__list-events',{calendarId:'primary'}],
+      ['google-calendar__get-event',{calendarId:'primary',eventId:'one'}],
+      ['google-calendar__update-event',{calendarId:'primary',eventId:'one'}],
+      ['google-calendar__create-event',{calendarId:'primary',summary:'Чтение'}],
+    ]){
+      const before=calls;
+      for(const agent of ['hestia','zeus','seneca'])
+        await assert.rejects(invoke(agent,id,args),/shared agent boundary/i);
+      assert.equal(calls,before);
+      await invoke('main',id,args);
+      assert.equal(calls,before+1);
+    }
+    const before=calls;
+    for(const agent of ['main','hestia']){
+      await assert.rejects(invoke(agent,'sessions_history',{sessionKey:agent==='main'?sessionKey:'agent:main:main'}),/shared agent boundary/i);
+      for(const command of ['id','/home/openclaw/bin/pantheon-plan verify-label','/home/openclaw/bin/pantheon-dialogue/pantheon-calendar'])
+        await assert.rejects(invoke(agent,'exec',{command}),/shared agent boundary/i);
+    }
+    assert.equal(calls,before);
+  }
+});
+
 test('preserve private workspaces and Telegram routes, refuse path aliases and ambient caller substitution',async t=>{
   const {assertSharedTool:check}=await load('pantheon-hestia-runtime');
   const workspace=mkdtempSync(join(tmpdir(),'zeus-'));

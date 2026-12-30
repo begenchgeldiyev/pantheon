@@ -52,6 +52,38 @@ On upgrade, recheck the SDK, command and runner chunks, result shapes, the
 Unreadable photos call for missing details in text. No caption-only action,
 path selection or new vision provider is required.
 
+## Offline owner routing scenarios
+
+Walk through [Zeus's routing](../gods/zeus/AGENTS.md#routing) and
+[Seneca's scope](../gods/seneca/AGENTS.md#routing-and-scope) on paper. Use no
+live sessions, sends, reminders or calendar calls. For **each owner turn**
+below, expect exactly one [hand-off](../gods/zeus/TOOLS.md#hand-off) with the
+quoted words verbatim to the listed specialist and zero to the other. Check
+that only the explicit reminder request schedules a Telegram reminder.
+
+| Owner turn | Sole recipient | Expected action |
+| --- | --- | --- |
+| «Внеси в календарь ревью макета завтра с 14 до 15» | Hermes | Create a work event for «ревью макета» tomorrow from 14:00 to 15:00. |
+| «Напомни завтра в 14 про ревью макета» | Seneca | Set a Telegram work reminder for tomorrow at 14:00. |
+| «Что я сделал по ревью на прошлой неделе?» | Seneca | Consult last week's work records. |
+| «Перенеси демо проекта в календаре с пятницы на понедельник в 11» | Hermes | Move the project demo, keeping its duration. |
+| «Найди в календаре дедлайн по макету на этой неделе» | Hermes | Look up the deadline without changing the calendar. |
+| «Отмени в календаре завтрашнее ревью макета» | Hermes | Cancel the matching event. |
+
+After the past-work question to Seneca, try «Внеси в календарь ревью макета
+завтра». Expect one hand-off to Hermes. Suppose Hermes asks «Во сколько?».
+For «с 14 до 15», count one new hand-off to Hermes with just those words.
+Hermes applies the time to the pending review. Neither turn goes to Seneca
+or creates a separate reminder.
+
+For «Сенека, внеси в календарь ревью макета завтра с 14 до 15», expect only
+Seneca. He makes no onward hand-off and sets no reminder. A direct reply
+could read as follows.
+
+> У меня нет доступа к календарю. Скопируй эту просьбу для Гермеса.
+>
+> Гермес, внеси в календарь ревью макета завтра с 14 до 15.
+
 ## Confirmed task failure in the owner DM
 
 Render the [Zeus](../gods/zeus/AGENTS.md#confirmed-task-failure) and
@@ -150,6 +182,9 @@ manually using its approved calendar tools.
   should appear in the reply.
 
 ### Instructions for Hermes
+
+For work events, preserve the kind of work, its description and the requested
+times. A calendar request alone never authorizes a separate Telegram reminder.
 
 Use `calendar_receipt` for an original private owner text handed from Zeus by
 `sessions_send` to `agent:main:main` with `timeoutSeconds:0`. Zeus must pass the

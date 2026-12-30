@@ -124,7 +124,8 @@ function standaloneName(arg:string,inventory:()=>Connection[]) {
   const rows=validate(inventory());
   const models=new Set(rows.flatMap(r=>r.models.map(m=>m.model.toLowerCase())));
   for(const [alias,model] of modelAliases)if(models.has(model))models.add(alias);
-  const known=[...documentedConnections,...rows.flatMap(r=>[r.name,r.id]),...models].map(label=>normalize(label).toLowerCase());
+  const known=[...documentedConnections,...rows.flatMap(r=>[r.name,r.id]),...models,'high','medium','low']
+    .map(label=>normalize(label).toLowerCase());
   const candidates=[arg.toLowerCase(),name.toLowerCase()];
   if(known.some(label=>candidates.includes(label)))return true;
   if(!plausible || known.some(label=>candidates.some(value=>value.startsWith(label+' '))))return false;

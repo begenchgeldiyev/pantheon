@@ -325,6 +325,14 @@ export class Plans {
       }
     }
     this.pending.delete(key);
+    const kind=op==='move'?existing?.kind:args.kind;
+    if(op!=='cancel' && kind==='flight'){
+      const at=reminderAt(plan);
+      if(at!==undefined && at>=Number(args.start)){
+        this.replies.set(origin,unchanged+' О рейсе нужно напомнить до вылета. Какое время выбрать?');
+        return clarify;
+      }
+    }
     if(authorizePlan(origin,[first],proposal)==='allow')return this.commit(origin,plan,io);
     if(!booking && op!=='cancel' && first.intent!=='agree'){
       this.replies.set(origin,unchanged+' Уточните, пожалуйста, что и на какое время запланировать.');

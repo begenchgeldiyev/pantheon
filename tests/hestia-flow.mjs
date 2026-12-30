@@ -977,6 +977,29 @@ test('calendar conflict: a reaction cannot replace the final status for cinema w
   assert.equal(google.writes().length,1);
 });
 
+test('calendar conflict: an earlier flight needs a reminder before the new departure',async t=>{
+  const {begin,plan,google}=await walkDialogue(t);
+  google.occupy();
+  const {start,end,zone}=plan;
+  const args={start,end,zone,kind:'flight',title:'Рейс',reminder:{at:start-60}};
+  const first=await begin('Добавь рейс завтра в 18:00 и напомни в 17:59');
+  assert.equal((await first.call('calendar.create',args)).status,'clarify');
+  assert.match(await first.finish(),/Добавляем в календарь.*17:59/);
+  const yes=await begin('да');
+  assert.deepEqual(yes.proposal,{op:'calendar.create',args});
+  const saved=await yes.call('calendar.create',args);
+  assert.equal(saved.status,'ok');
+  const before=await yes.reminders();
+  assert.deepEqual(before.map(r=>r.at),[start-60]);
+  await yes.finish();
+  const move=await begin('Перенеси вылет на 17:30');
+  assert.equal((await move.call('calendar.move',{...saved.data,start:start-1800,end:end-1800,zone})).status,'clarify');
+  assert.deepEqual(await move.reminders(),before);
+  assert.match(await move.finish(),/Событие.*без изменений.*Напоминание не меняла.*до вылета/);
+  assert.equal((await begin('да')).proposal,undefined);
+  assert.deepEqual(google.writes().map(([method])=>method),['POST']);
+});
+
 test('calendar conflict: refusal leaves an existing reminder untouched until a separate request',async t=>{
   const {begin,plan,offer,google}=await walkDialogue(t);
   const seed=await begin('Напомни завтра в 17:00 про прогулку');

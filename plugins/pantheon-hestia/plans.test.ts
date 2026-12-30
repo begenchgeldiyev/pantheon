@@ -331,6 +331,18 @@ test('calendar conflict: reactions leave room for scheduling before any calendar
   expect(f.bridge.blocksReaction(await f.admit('да'))).toBe(true);
 });
 
+test('calendar conflict: a flight reminder must precede departure before booking confirmation',async()=>{
+  for(const reminder of [{offset:0},{at:start},{at:start+300}]){
+    const f=await fixture();
+    const turn=await f.admit('Запланируй рейс на 18:00 и напомни о нём');
+    expect((await f.plan(turn,{...walk,title:'Рейс',kind:'flight',reminder})).status).toBe('clarify');
+    expect(f.questions).toHaveLength(0);
+    expect(f.bridge.calendarReply(turn)).toMatch(/Событие.*без изменений.*Напоминание не меняла.*до вылета/);
+    expect(await f.proposal(await f.admit('да'))).toBeUndefined();
+    expect(f.writes).toHaveLength(0);
+  }
+});
+
 test('calendar conflict: simple create defaults follow the offer without changing public arguments',async()=>{
   for(const [kind,offset,original,next] of [
     ['cinema',3600,'17:00','17:30'],['restaurant',7200,'16:00','16:30'],['task',0,'18:00','18:30'],

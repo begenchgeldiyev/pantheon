@@ -1,0 +1,278 @@
+"""Isolated synthetic scheduler, producers and transport for the personal review."""
+from datetime import datetime, timedelta
+import json
+import unittest
+from unittest.mock import Mock
+
+from weekly_review import Approval, DENIED, LIMIT, Request, ZONE, pages, review
+
+DUE = datetime(2026, 12, 28, 9, tzinfo=ZONE)
+APPROVED = Approval('weekly', '0 9 * * 1 Asia/Tomsk', DUE)
+KEY = 'agent:zeus:cron:weekly:run:session'
+ACTIVE = dict(enabled=True, jobId='weekly', schedule=APPROVED.schedule, occurrence=DUE,
+              trigger='scheduled', agentId='zeus', sessionTarget='isolated',
+              runSessionId='session', runSessionKey=KEY)
+ORIGIN = dict(kind='internal_system', sourceTool='cron', jobId='weekly',
+              runId='session', sourceSessionKey=KEY)
+FACT = dict(id='a', at='2026-12-22T12:00:00+07:00', text='Прогулка')
+PLAN = dict(FACT, id='b', text='Бассейн')
+LARGE = [{'id': f'entry-{i}', 'at': '2026-12-22T12:00:00+07:00', 'text': 'Прогулка 🌨️'}
+         for i in range(250)]
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def units(text):
+    return len(text.encode('utf-16-le')) // 2
+
+
+def producer(rows, *, complete=True):
+    def read(request):
+        for raw in pages(request, rows, complete=complete):
+            yield dict(reply=raw, replyTruncated=False)
+    return read
+
+
+def change(reply, **fields):
+    return dict(reply, reply=compact(dict(json.loads(reply['reply']), **fields)))
+
+
+class ReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.claimed = set()
+
+    def claim(self, job, due, run):
+        if due != DUE or (job, due) in self.claimed:
+            return False
+        self.claimed.add((job, due))
+        return True
+
+    def render(self, activity=producer([FACT]), calendar=producer([PLAN]), **overrides):
+        args = dict(approved=APPROVED, active=ACTIVE, input_provenance=ORIGIN,
+                    claim=self.claim, activity=activity, calendar=calendar)
+        return review(**{**args, **overrides})
+
+    def test_observations_first_and_plans_separate(self):
+        activity = Mock(side_effect=producer([FACT]))
+        calendar = Mock(side_effect=producer([PLAN]))
+        self.assertEqual(self.render(activity, calendar),
+                         '21.12.2026–27.12.2026\nФакты: 1 — Прогулка.\nПланы календаря: 1 — Бассейн.')
+        for reader, source in [(activity, 'activity'), (calendar, 'calendar')]:
+            reader.assert_called_once_with(Request('session', source,
+                                                  datetime(2026, 12, 21, tzinfo=ZONE),
+                                                  datetime(2026, 12, 28, tzinfo=ZONE)))
+
+    def test_missing_or_untrusted_evidence_never_opens_readers(self):
+        cases = [dict(approved=None), dict(active=None), dict(input_provenance=None),
+                 dict(input_provenance=compact(ORIGIN)), dict(claim=None),
+                 dict(claim=Mock(side_effect=TimeoutError)), dict(claim=lambda *args: 1)]
+        for name, values in [('active', ACTIVE), ('input_provenance', ORIGIN)]:
+            for field in values:
+                cases.append({name: {k: v for k, v in values.items() if k != field}})
+                cases.append({name: dict(values, **{field: 'wrong'})})
+        for changes in [dict(trigger='manual'), dict(enabled=False), dict(agentId='main'),
+                        dict(sessionTarget='main'), dict(occurrence=DUE - timedelta(days=7))]:
+            cases.append(dict(active=dict(ACTIVE, **changes)))
+        for case in cases:
+            with self.subTest(case=case):
+                private = Mock()
+                self.assertEqual(self.render(private, private, **case), DENIED)
+                private.assert_not_called()
+        self.assertFalse(self.claimed)
+
+    def test_manual_flag_must_be_absent_or_strictly_false_before_claim(self):
+        for flag in (True, 0, None, 'false'):
+            with self.subTest(flag=flag):
+                claim = Mock(return_value=True)
+                private = Mock()
+                self.assertEqual(self.render(private, private, active=dict(ACTIVE, manualRun=flag),
+                                             claim=claim), DENIED)
+                claim.assert_not_called()
+                private.assert_not_called()
+        self.assertIn('Прогулка', self.render(active=dict(ACTIVE, manualRun=False)))
+
+    def test_stale_and_replayed_launch_even_with_matching_metadata(self):
+        private = Mock()
+        stale = DUE - timedelta(days=7)
+        old = Approval(APPROVED.job_id, APPROVED.schedule, stale)
+        self.assertEqual(self.render(private, private, approved=old,
+                                     active=dict(ACTIVE, occurrence=stale)), DENIED)
+        self.assertIn('Прогулка', self.render())
+        self.assertEqual(self.render(private, private), DENIED)
+        key = 'agent:zeus:cron:weekly:run:again'
+        self.assertEqual(self.render(private, private,
+                                     active=dict(ACTIVE, runSessionId='again', runSessionKey=key),
+                                     input_provenance=dict(ORIGIN, runId='again', sourceSessionKey=key)),
+                         DENIED)
+        private.assert_not_called()
+
+    def test_large_snapshot_paged_before_transport_and_exactly_reassembled(self):
+        self.assertEqual(units(compact(LARGE)), 18391)
+        received = []
+
+        def transport(request):
+            for raw in pages(request, LARGE, complete=True):
+                self.assertLess(units(raw), 4096)
+                page = json.loads(raw)
+                received.append(page)
+                yield dict(reply=raw, replyTruncated=False)
+
+        result = self.render(calendar=transport)
+        self.assertGreater(len(received), 1)
+        self.assertEqual([p['part'] for p in received], list(range(1, len(received) + 1)))
+        self.assertTrue(all(p['parts'] == len(received) and p['count'] == 250 for p in received))
+        self.assertEqual([r for p in received for r in p['records']], LARGE)
+        self.assertEqual(result.splitlines()[-1], 'Планы календаря: 250 — например, Прогулка 🌨️.')
+        self.assertNotIn('Пробелы', result)
+        self.assertLess(len(result), 400)
+
+    def test_distinct_examples_after_repeats_and_punctuation_before_gaps(self):
+        rows = [*LARGE[:4], PLAN, dict(PLAN, id='c', text='я' * 100),
+                dict(PLAN, id='d', text='Чтение')]
+        result = self.render(calendar=producer(rows, complete=False))
+        self.assertEqual(result.splitlines()[-1],
+                         'Планы календаря: 7 — например, Прогулка 🌨️, Бассейн, '
+                         + 'я' * 79 + '… Пробелы: неполный охват недели.')
+
+    def test_lost_first_middle_or_last_part_keeps_remaining_evidence(self):
+        for index in (0, 1, -1):
+            self.claimed.clear()
+            missing = []
+
+            def lost(request):
+                replies = list(producer(LARGE)(request))
+                missing.extend(json.loads(replies.pop(index)['reply'])['records'])
+                return replies
+
+            result = self.render(calendar=lost)
+            self.assertIn('Прогулка.', result)
+            self.assertIn(f'Планы календаря: {250 - len(missing)}', result)
+            self.assertIn('получено частей', result)
+
+    def test_reordered_duplicate_parts_and_overlapping_records(self):
+        def overlap(request):
+            first, second = list(producer([dict(FACT, text='я' * 2200), PLAN,
+                                           dict(FACT, id='c', text='ю' * 2200)])(request))
+            rows = json.loads(second['reply'])['records']
+            last = change(second, records=[PLAN, *rows])
+            return [last, first, last]
+
+        result = self.render(activity=overlap)
+        self.assertIn('Факты: 3', result)
+        self.assertNotIn('Пробелы', result)
+
+    def test_conflicting_parts_and_identities_are_not_counted(self):
+        def conflict(request):
+            first, second = list(producer([dict(FACT, text='я' * 2200),
+                                           dict(PLAN, text='ю' * 2200)])(request))
+            return [first, second, change(first, records=[FACT]), first]
+
+        rows = [FACT, dict(FACT, text='Ошибка'), FACT, PLAN]
+        result = self.render(activity=producer(rows), calendar=conflict)
+        self.assertIn('Факты: 1 — Бассейн', result)
+        self.assertIn('противоречивые записи', result)
+        self.assertIn('Планы календаря: 1 — ю', result)
+        self.assertIn('противоречивые части', result)
+        self.assertNotIn('Прогулка', result)
+
+    def test_malformed_truncated_or_wrong_binding_is_a_gap(self):
+        def broken(request):
+            reply, = producer([PLAN])(request)
+            raw = reply['reply']
+            return [dict(reply=raw[:-1]), dict(reply=raw, replyTruncated=True),
+                    dict(reply=raw, status='error'), change(reply, unknown=True),
+                    dict(reply=raw + ' ' * (LIMIT - units(raw))),
+                    dict(reply='{"part":1,' + raw[1:]), dict(reply='[]'), {},
+                    *[change(reply, **fields) for fields in [
+                        dict(source='activity'), dict(run='old'), dict(start='wrong'),
+                        dict(end='wrong'), dict(part=0), dict(part=True), dict(count=-1),
+                        dict(parts=0), dict(records=None), dict(complete=1)]]]
+
+        result = self.render(calendar=broken)
+        self.assertIn('Факты: 1 — Прогулка', result)
+        self.assertNotIn('Бассейн', result)
+        self.assertIn('повреждённая или обрезанная часть', result)
+        self.assertNotIn('записей нет', result)
+
+    def test_manifest_conflict_and_silent_record_loss(self):
+        def mismatch(request):
+            replies = list(producer(LARGE)(request))
+            replies[0] = change(replies[0], count=251)
+            replies[-1] = change(replies[-1], records=[])
+            return replies
+
+        result = self.render(activity=mismatch)
+        self.assertIn('расходятся итоги частей', result)
+        self.assertIn('подтверждено записей', result)
+        self.assertIn('Планы календаря: 1 — Бассейн', result)
+
+    def test_verified_empty_requires_an_affirmative_complete_snapshot(self):
+        self.assertEqual(self.render(producer([]), producer([])).count('записей нет'), 2)
+        self.claimed.clear()
+        result = self.render(producer([], complete=False), lambda request: [])
+        self.assertIn('неполный охват недели', result)
+        self.assertIn('нет ответа', result)
+        self.assertNotIn('записей нет', result)
+
+    def test_unavailable_keeps_independent_facts_and_does_not_leak_errors(self):
+        def interrupted(request):
+            yield next(producer(LARGE)(request))
+            raise TimeoutError('private')
+
+        result = self.render(activity=interrupted, calendar=Mock(side_effect=OSError('private')))
+        self.assertIn('Прогулка', result)
+        self.assertEqual(result.count('источник недоступен'), 2)
+        self.assertNotIn('private', result)
+        self.claimed.clear()
+        result = self.render(activity=Mock(side_effect=TimeoutError))
+        self.assertNotIn('Бассейн', result.splitlines()[1])
+        self.assertIn('Планы календаря: 1 — Бассейн', result)
+
+    def test_week_uses_local_occurrence_across_new_year(self):
+        # Sunday UTC, already Monday in Tomsk.
+        due = datetime.fromisoformat('2027-01-03T18:00:00Z')
+        approved = Approval('weekly', '0 1 * * 1 Asia/Tomsk', due)
+        result = self.render(producer([]), producer([]), approved=approved,
+                             active=dict(ACTIVE, schedule=approved.schedule, occurrence=due),
+                             claim=lambda *args: True)
+        self.assertIn('28.12.2026–03.01.2027', result)
+
+    def test_tomsk_half_open_week_and_invalid_records(self):
+        rows = [dict(FACT, at='2026-12-20T17:00:00Z'),
+                dict(PLAN, at='2026-12-27T16:59:59.999999Z')]
+        bad = [dict(FACT, at=at, text='Ошибка') for at in
+               ('2026-12-20T16:59:59Z', '2026-12-28T00:00:00+07:00', '2026-12-21T12:00:00')]
+        bad.extend([None, dict(FACT, id=''), dict(FACT, text=False)])
+
+        def tampered(request):
+            reply, = producer(rows)(request)
+            return [change(reply, records=rows + bad)]
+
+        result = self.render(activity=tampered, calendar=producer(rows + bad))
+        self.assertIn('Факты: 2 — Прогулка, Бассейн', result)
+        self.assertIn('некорректная запись', result)
+        self.assertIn('неполный охват недели', result)
+        self.assertNotIn('Ошибка', result)
+
+    def test_serialized_size_boundary_and_oversized_record(self):
+        request = Request('session', 'activity', DUE - timedelta(days=7, hours=9),
+                          DUE - timedelta(hours=9))
+        row = dict(FACT, text='🌨️"\n')
+        raw, = pages(request, [row], complete=True)
+        row['text'] += 'я' * (4095 - units(raw))
+        exact, = pages(request, [row], complete=True)
+        self.assertEqual(units(exact), 4095)
+        self.assertLess(len(exact), 4095)
+        too_big = dict(row, text=row['text'] + 'я')
+        rejected, = pages(request, [too_big], complete=True)
+        self.assertTrue(json.loads(rejected)['oversized'])
+        self.assertEqual(json.loads(rejected)['records'], [])
+        with self.assertRaises(ValueError):
+            list(pages(Request('x' * LIMIT, 'activity', request.start, request.end), [], complete=True))
+        result = self.render(activity=producer([row]), calendar=producer([too_big, PLAN]))
+        self.assertIn('Факты: 1 — 🌨️"', result)
+        self.assertIn('Планы календаря: 1 — Бассейн', result)
+        self.assertIn('слишком длинная запись', result)
+        self.assertEqual(result.count('Пробелы'), 1)

@@ -26,6 +26,10 @@ function plainTextReply(reply) {
     !reply.external_reply && !forwarded(reply);
 }
 
+// Until an atomic save succeeds, ignore the old selection for this index only.
+// A failed photo turn needs a refusal, while a text reset just clears the selection.
+const pendingResets = new Map();
+
 // Store only the original inbound references, never a second copy of the media.
 // The caller admits just one owner DM and one session before accessing the index.
 export function photoContext({dir, account, owner, message, messageId, current, media}) {
@@ -38,14 +42,38 @@ export function photoContext({dir, account, owner, message, messageId, current, 
   const missing = {photos:{captions:[''],messageIds:[],factIndexes:[]},media:[]};
   let state = {groups:[]};
   try {
+    const trusted = !forwarded(message) && !message.external_reply && (!message.quote || reply) &&
+      (!reply || (String(reply.chat?.id) === owner && (!reply.chat.type || reply.chat.type === 'private')));
+    const textReply = reply && trusted && plainTextReply(reply);
     try { state = JSON.parse(readFileSync(path,'utf8')); }
-    catch (e) { if (e.code !== 'ENOENT') throw e; }
+    catch (e) {
+      if (e.code !== 'ENOENT') {
+        // A clear text turn supersedes the old selection even when we cannot read it.
+        if (!current && trusted && !media.length && text.trim() && (reply ? textReply : !followup)) {
+          pendingResets.set(path,false);
+          return visual ? missing : undefined;
+        }
+        throw e;
+      }
+    }
+    const pending = pendingResets.get(path);
+    if (pending !== undefined) {
+      state.active = null;
+      state.unavailable = pending;
+    }
     const target = reply && state.groups.find(g => g.photos.messageIds.includes(String(reply.message_id)));
     const replyImage = reply?.photo?.length || reply?.document?.mime_type?.startsWith('image/');
     const save = (active, unavailable = false) => {
-      const tmp = `${path}.${randomUUID()}`;
-      writeFileSync(tmp, JSON.stringify({active,unavailable,groups:state.groups.slice(-64)}), {mode:0o600,flag:'wx'});
-      renameSync(tmp,path);
+      try {
+        const tmp = `${path}.${randomUUID()}`;
+        writeFileSync(tmp, JSON.stringify({active,unavailable,groups:state.groups.slice(-64)}), {mode:0o600,flag:'wx'});
+        renameSync(tmp,path);
+        pendingResets.delete(path);
+      } catch (error) {
+        const needsPhoto = active !== null || unavailable;
+        pendingResets.set(path,needsPhoto);
+        if (needsPhoto) throw error;
+      }
     };
     // A failed upload supersedes older selections, even for a short calendar request.
     const unavailable = () => {
@@ -64,16 +92,17 @@ export function photoContext({dir, account, owner, message, messageId, current, 
       save(messageId);
       return {photos:current,media};
     }
-    const trusted = !forwarded(message) && !message.external_reply && (!message.quote || reply) &&
-      (!reply || (String(reply.chat?.id) === owner && (!reply.chat.type || reply.chat.type === 'private')));
     const group = reply ? !reply.text && target : followup && state.groups.find(g=>g.id === state.active);
     if (!group || media.length || !text || !trusted) {
       if (target || replyImage) return unavailable();
-      // Keep a failed selection across retries. A Reply to text overrides it.
+      // Only a trusted Reply to text can override a failed selection on a retry.
       const textFollowup = followup && !media.length;
-      if (textFollowup && !reply && trusted && (state.active || state.unavailable)) return missing;
-      if (state.active || state.unavailable) save(null);
-      return textFollowup && (visual || !trusted || (reply && !plainTextReply(reply))) ? missing : undefined;
+      if (textFollowup && state.unavailable && !textReply) {
+        return pending ? unavailable() : missing;
+      }
+      if (textFollowup && !reply && trusted && state.active) return missing;
+      if (pending !== undefined || state.active || state.unavailable) save(null);
+      return textFollowup && (visual || !trusted || (reply && !textReply)) ? missing : undefined;
     }
     const hashes = fingerprints(group.media);
     if (!hashes?.length || hashes.length !== group.photos.messageIds.length ||
@@ -81,5 +110,9 @@ export function photoContext({dir, account, owner, message, messageId, current, 
         !hashes.every((hash,i)=>hash === group.hashes[i])) return unavailable();
     save(group.id);
     return {photos:{...group.photos,instruction:text,instructionId:messageId},media:group.media};
-  } catch { return current || reply || followup ? missing : undefined; }
+  } catch {
+    // An upload or unresolved Reply can fail before reaching save().
+    if (current || reply) pendingResets.set(path,true);
+    return current || reply || followup ? missing : undefined;
+  }
 }

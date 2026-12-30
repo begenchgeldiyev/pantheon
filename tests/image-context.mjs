@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readdirSync,renameSync,rmdirSync,writeFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {photoContext} from '../deploy/photo-context.mjs';
@@ -19,11 +19,11 @@ function fixture(t) {
     writeFileSync(path,messageId);
     return {messageId,path,kind:'image',contentType:'image/png'};
   });
-  return {turn,media,upload:()=>turn(43,'',{},{current,media})};
+  return {dir,turn,media,upload:()=>turn(43,'',{},{current,media})};
 }
 
 function unavailable(result) {
-  assert.deepEqual(result.photos.factIndexes,[]);
+  assert.deepEqual(result?.photos.factIndexes,[]);
   assert.deepEqual(result.media,[]);
 }
 
@@ -51,6 +51,47 @@ for (const request of ['Добавь это в календарь','Добавь
     upload();
     assert.equal(turn(44,request,{reply_to_message:rehearsal}),undefined);
     assert.equal(turn(45,request),undefined);
+  });
+
+  for (const olderAlbum of [false,true]) {
+    test(`“${request}” stays blocked after an index outage ${olderAlbum?'with':'without'} an older album`, t => {
+      const {dir,turn,upload,media} = fixture(t);
+      if (olderAlbum) assert.deepEqual(upload().media,media);
+      const current = {captions:[''],messageIds:['50'],factIndexes:[]};
+      renameSync(dir,dir+'.offline');
+      try {
+        unavailable(turn(50,'',{},{current}));
+      } finally {
+        renameSync(dir+'.offline',dir);
+      }
+      unavailable(turn(51,request));
+      assert.equal(turn(52,request,{},{account:'other'}),undefined);
+      unavailable(turn(53,request));
+      assert.equal(turn(54,rehearsal.text),undefined);
+      assert.equal(turn(55,request),undefined);
+    });
+  }
+}
+
+const textRoute = result => assert.equal(result,undefined);
+for (const [name,text,fields,check] of [
+  ['ordinary text',rehearsal.text,{},textRoute],
+  ['a text Reply','Добавь это в календарь',{reply_to_message:rehearsal},textRoute],
+  ['an unrelated photo Reply','Добавь в календарь',photoReply(39),unavailable],
+]) {
+  test(`${name} during an index read failure supersedes the active album`, t => {
+    const {dir,turn,upload,media} = fixture(t);
+    assert.deepEqual(upload().media,media);
+    const index = join(dir,readdirSync(dir).find(file=>file.endsWith('.json')));
+    renameSync(index,index+'.offline');
+    mkdirSync(index);
+    try {
+      check(turn(44,text,fields));
+    } finally {
+      rmdirSync(index);
+      renameSync(index+'.offline',index);
+    }
+    check(turn(45,'Добавь в календарь'));
   });
 }
 

@@ -35,6 +35,8 @@ registerHooks({
         'const d=globalThis.fixtureTelegramGateway;')};
     if(december && url.endsWith('/openclaw-tools-D0iswJkw.mjs'))
       return {...result,source:String(result.source)+'\nexport { createMessageTool };'};
+    if(december && url.endsWith('/send-C1UedaRS.mjs'))
+      return {...result,source:String(result.source)+'\nexport { createGatewayInflightFailure };'};
     if(december && url.endsWith('/sessions-spawn-tool-DYaaV6rE.mjs'))
       return {...result,source:String(result.source).replace('function createSessionsSendTool(e){',
         'function createSessionsSendTool(e){e={callGateway:globalThis.fixtureGateway,...e};')};
@@ -881,6 +883,7 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
   globalThis.fixtureTelegramGateway=async({method,params})=>{
     assert.equal(method,'message.action');
     attempts.push(params);
+    if(typeof uncertain==='function')return uncertain(method);
     if(uncertain)throw uncertain;
     return {ok:true,chatId:'123',messageId:'45338'};
   };
@@ -1002,9 +1005,14 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
   const {completeEmbeddedRun}=await load('embedded-agent-BgECZgbU.mjs');
   const {r:GatewayTimeout}=await load('protocol-request-BJ6X44Q9.mjs');
   const {t:GatewayTransportError}=await load('transport-error-NkgI1q2F.mjs');
+  const {createGatewayInflightFailure}=await load('send-C1UedaRS.mjs');
+  const {i:unwrap}=await load('server-in-process-dispatch-BYTDdBri.mjs');
+  const {n:OutboundDeliveryError}=await load('deliver-types-BTYvAXPV.mjs');
+  const gatewayFailure=err=>method=>unwrap(method,createGatewayInflightFailure({channel:'telegram',err},()=>true));
+  const reset=Object.assign(Error('network problem'),{code:'ECONNRESET'});
   const timeout=requestSent=>new GatewayTimeout({method:'message.action',timeoutMs:10,requestSent});
   const transport=requestDispatched=>new GatewayTransportError({kind:'timeout',connectionDetails:{},requestDispatched});
-  for(const fallback of [false,true])for(const error of [Error('submission unknown'),timeout(true),transport(true)]){
+  for(const fallback of [false,true])for(const error of [Error('submission unknown'),timeout(true),transport(true),gatewayFailure(reset)]){
     failed=fallback;
     uncertain=error;
     const count=attempts.length;
@@ -1051,6 +1059,10 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
     }
   }
   failed=false;
+  uncertain=gatewayFailure(Object.assign(new OutboundDeliveryError('queued',{cause:reset}),{queueCustody:'held'}));
+  assert.equal((await tool.execute('queued',args)).details.status,'delivery_queued');
+  uncertain=gatewayFailure(reset);
+  await assert.rejects(tool.execute('unformatted-reset',{...args,target:'321'}),{name:'GatewayClientRequestError',code:'UNAVAILABLE'});
   for(const error of [timeout(false),transport(false),Object.assign(Error('rejected'),{error_code:403}),
     Object.assign(Error('invalid request'),{name:'GatewayClientRequestError',code:'INVALID_REQUEST'})]){
     uncertain=error;

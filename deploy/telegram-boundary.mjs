@@ -133,9 +133,12 @@ export async function submitSpecialistReply(to,request) {
   } catch(error) {
     const {u:provenNotSent}=await import('./delivery-recovery.shared-LpqALh5u.mjs');
     const {p:safeToRetry,g:rejected}=await import('./fetch-transport-CVypkW4U.mjs');
+    // The gateway can flatten a lost acknowledgement to bare UNAVAILABLE.
+    // Structured outcomes such as queue custody still belong to the SDK.
     if(error?.requestSent===false||error?.requestDispatched===false||
        (error?.name==='GatewayTransportError'&&error.requestDispatched!==true)||
-       ['GatewayPayloadLimitError','GatewayClientRequestError','GatewayProtocolRequestError',
+       (error?.name==='GatewayClientRequestError'&&(error.code!=='UNAVAILABLE'||error.details!=null||error.retryable===true))||
+       ['GatewayPayloadLimitError','GatewayProtocolRequestError',
         'MessageActionDeniedError','OutboundHandoffRejectedError','AbortError'].includes(error?.name)||
        provenNotSent(error)||safeToRetry(error)||rejected(error))throw error;
     throw new UnknownSpecialistSubmission(to.replace(/^telegram:/,''),error);

@@ -175,11 +175,15 @@ def _authorized(db, request):
             state.receipt(db,cmd)==result('unknown') and shared.permitted(db,cmd,request['epoch']))
 
 
-def _intervals(provider, args, exclude=None):
-    start,end=args['start'],args['end']
-    intervals=[]
+def _intervals(db, provider, start, end, *, identity=None, exclude=None):
+    # Snapshot other reservations before reading Google. A concurrent write
+    # may finish and retire its reservation while the provider is paging.
+    intervals=[[max(start,a),min(end,b)] for a,b in db.execute(
+        'SELECT starts,ends FROM writes WHERE identity IS NOT ? AND starts<? AND ends>?',
+        (identity,end,start))]
     for row in provider.occupied(start,end):
-        if not row['id'] or type(row['start']) is not int or type(row['end']) is not int or row['start']>=row['end']:
+        if (not isinstance(row['id'],str) or not row['id'] or type(row['start']) is not int or
+                type(row['end']) is not int or row['start']>=row['end']):
             raise ValueError('incomplete calendar data')
         if row['id'] != exclude and row['start'] < end and start < row['end']:
             intervals.append([max(start,row['start']),min(end,row['end'])])
@@ -221,8 +225,6 @@ def _begin(db, request, op):
         if request['reconcile']:
             return result('unknown')
         start,end=cmd['args'].get('start'),cmd['args'].get('end')
-        if start is not None and db.execute('SELECT 1 FROM writes WHERE starts<? AND ends>?',(end,start)).fetchone():
-            return result('clarify')
         row=db.execute('SELECT revision,provider_id,etag,cancelled FROM owned_events WHERE account=? AND forum=? AND ref=?',
                        (src['account'],src['forum'],ref)).fetchone()
         if op=='create':
@@ -240,14 +242,14 @@ def _begin(db, request, op):
         return provider_id,etag,marker,False
 
 
-def _finish(db,request,status,observed=None):
+def _finish(db,request,status,observed=None,**data):
     cmd,ref=request['command'],request['ref']
     src=cmd['source']
     with state.write(db):
         saved=state.receipt(db,cmd)
         if saved['status']!='unknown':
             return saved
-        outcome=result(status)
+        outcome=result(status,**data)
         if observed:
             revision=cmd['revision']+1
             state.change(db,'owned_events','''INSERT INTO owned_events VALUES(?,?,?,?,?,?,?) ON CONFLICT(account,forum,ref)
@@ -272,7 +274,8 @@ def execute(db, request: dict, provider: CalendarProvider, *, authority) -> dict
     args=cmd['args']
     try:
         if op=='busy':
-            return result('ok',busy=_intervals(provider,args))
+            busy=_intervals(db,provider,args['start'],args['end'])
+            return result('ok',busy=busy) if len(busy)<=shared.MAX_BUSY else result('failed')
         started=_begin(db,request,op)
         if isinstance(started,dict):
             return started
@@ -283,8 +286,14 @@ def execute(db, request: dict, provider: CalendarProvider, *, authority) -> dict
                     current=provider.read(key)
                     if not current or current['id']!=key or current['etag']!=etag or current.get('cancelled'):
                         return _finish(db,request,'conflict')
-                if op!='cancel' and _intervals(provider,args,key if op=='move' else None):
-                    return _finish(db,request,'clarify')
+                if op!='cancel':
+                    start,end=args['start'],shared.check_end(args)
+                    busy=_intervals(db,provider,start,end,identity=state._keys(cmd)[0],
+                                    exclude=key if op=='move' else None)
+                    if busy and busy[0][0]<args['end']:
+                        if len(busy)>shared.MAX_BUSY:
+                            return _finish(db,request,'clarify')
+                        return _finish(db,request,'clarify',start=start,end=end,busy=busy)
             except Exception:
                 return _finish(db,request,'failed')
             fields={k:args[k] for k in ('title','start','end','zone') if k in args}

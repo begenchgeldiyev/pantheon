@@ -1,0 +1,194 @@
+export type LimitsQuery = { kind: 'all' } | { kind: 'period'; name: string; period: string } |
+  { kind: 'recheck'; name: string };
+type Subscription = { name: string; quotaName?: string; tracked: boolean; active: boolean };
+type Block = { name: string; periods: Map<string, string | null> };
+type Report = { time?: string; blocks: Block[]; counts: Map<string, number | null> };
+
+const key = (text: string) => text.trim().replace(/ +/g, ' ').toLowerCase();
+const unavailable = 'Лимиты сейчас недоступны. Подтвердить данные не удалось.';
+const ambiguous = 'Неоднозначное название. Уточни подписку или период.';
+
+function periodKey(label: string) {
+  const value = key(label);
+  if (/^(?:неделя|недельный|7 дней|weekly)$/.test(value)) return 'неделя';
+  if (/^(?:день|сутки|дневной|суточный|24 часа|daily)$/.test(value)) return 'день';
+  if (/^(?:месяц|месячный|monthly)$/.test(value)) return 'месяц';
+  if (/^(?:пятичасовой|5-часовой|5 ?(?:ч|часов|h))$/.test(value)) return '5 часов';
+  return value;
+}
+
+// Quoting allows a multiword name without treating the rest of a request as a label.
+function selector(input: string) {
+  const quoted = input.match(/^«([^«»]+)»$|^"([^"]+)"$/u);
+  if (quoted) return safeName(quoted[1] ?? quoted[2]);
+  if (/^(?:лимит[а-я]*|покуп[а-я]*|расход[а-я]*|меня|нас)$/iu.test(input)) return;
+  if (/^[\p{L}\d][\p{L}\d._+-]*$/u.test(input) ||
+      /^[a-z\d][a-z\d._+-]*(?: [a-z\d][a-z\d._+-]*){1,3}$/i.test(input)) return safeName(input);
+}
+
+export function parseLimits(text: string): LimitsQuery | undefined {
+  if (text.length > 256) return;
+  const input = text.trim().replace(/[.!?]+$/, '').replace(/[ \t]+/g, ' ').trim();
+  if (/^(?:лимиты|лиммиты|лимиьы|лимиы|kbvbns|\/limits|покажи лимиты|какие у меня лимиты)$/iu.test(input))
+    return { kind: 'all' };
+  const check = input.match(/^(?:цифра выглядит неверно,? )?перепроверь (?:только (?:подписку )?|подписку |лимиты у (?:подписки )?)(.+)$/iu);
+  if (check) {
+    // Without a subscription cue, leave ordinary requests like «перепроверь только отчёт» alone.
+    if (/^перепроверь только /iu.test(input) && !/^перепроверь только подписку /iu.test(input) &&
+        !/^(?:[\p{L}\d]$|[«"A-ZА-ЯЁ])/u.test(check[1])) return;
+    const name = selector(check[1]);
+    if (name) return { kind: 'recheck', name };
+    return;
+  }
+  const match = input.match(/^(?:а )?(?:(?:во сколько|когда) сбросится |покажи )?(недельный|дневной|суточный|месячный|пятичасовой|5-часовой)(?: лимит)? у (?:подписки )?(.+?)(?: (?:во сколько|когда) сбросится)?$/iu);
+  if (match && /(?: лимит у | у подписки | сбросится(?: |$))/iu.test(input)) {
+    const name = selector(match[2]);
+    if (name) return { kind: 'period', name, period: periodKey(match[1]) };
+  }
+}
+
+const zone = 'Asia/Tomsk';
+const tomsk = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: zone, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+});
+
+function timestamp(value: unknown, allowDate = false) {
+  if (typeof value !== 'string') return;
+  const match = value.match(/^([1-9]\d{3})-(\d\d)-(\d\d)(T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/);
+  if (!match) return;
+  const [, year, month, day, time] = match;
+  const date = new Date(Date.UTC(+year, +month - 1, +day));
+  if (date.toISOString().slice(0, 10) !== value.slice(0, 10)) return;
+  if (!time) return allowDate ? day + '.' + month + '.' + year + ' (точного времени нет)' : undefined;
+  const instant = Date.parse(value);
+  if (Number.isFinite(instant)) return tomsk.format(instant).replace(',', '') + ' ' + zone;
+}
+
+// Allow slashes between words, excluding paths, traversal and dotted hosts.
+function safeSlashes(value: string) {
+  return !value.includes('/') || (!value.includes('.') && !/(?<![\p{L}\d])\/|\/(?![\p{L}\d])/u.test(value));
+}
+
+function safeName(value: unknown) {
+  if (typeof value === 'string' && /^[\p{L}\d ._()+/-]{1,72}$/u.test(value) && /[\p{L}\d]/u.test(value) && safeSlashes(value))
+    return value.trim();
+}
+
+// Keep collisions visible even when a duplicate has no usable readings.
+function put<T>(map: Map<string, T | null>, id: string, value: T) {
+  map.set(id, map.has(id) ? null : value);
+}
+
+function addPeriod(block: Block, label: unknown, remaining: unknown, reset?: string, source?: unknown, observed?: string) {
+  if (typeof label !== 'string' || !/^[\p{L}\d ._·()+/-]{1,72}$/u.test(label) || !key(label) || !safeSlashes(label)) return;
+  const valid = typeof remaining === 'number' && Number.isFinite(remaining) && remaining >= 0 && remaining <= 100;
+  const parts = [valid ? 'осталось ' + remaining + '%' : 'остаток неизвестен',
+    reset ? 'сброс ' + reset : 'время сброса неизвестно',
+    source === 'fresh' ? 'новое чтение' : source === 'cached' ? 'данные из кеша' : 'свежесть неизвестна'];
+  if (observed) parts.push('наблюдение ' + observed);
+  const result = source === 'failed' || (!valid && !reset) ? 'не удалось подтвердить' : parts.join(' · ');
+  put(block.periods, periodKey(label), label.trim() + ' — ' + result);
+}
+
+function jsonReport(raw: string): Report | undefined {
+  const data = JSON.parse(raw);
+  if (data?.version !== 1 || !Array.isArray(data.subscriptions)) return;
+  const report: Report = { blocks: [], counts: new Map() };
+  for (const item of data.subscriptions) {
+    const name = safeName(item?.name);
+    if (!name) continue;
+    const block: Block = { name, periods: new Map() };
+    report.blocks.push(block);
+    if (Number.isSafeInteger(item.resets) && item.resets >= 0 && item.resets <= 99999)
+      put(report.counts, key(name), item.resets);
+    if (!Array.isArray(item.periods)) continue;
+    for (const p of item.periods)
+      addPeriod(block, p?.period, p?.remaining, timestamp(p?.reset, true), p?.source, timestamp(p?.observedAt));
+  }
+  return report;
+}
+
+function legacyReport(raw: string): Report | undefined {
+  const lines = raw.split(/\r?\n/);
+  const time = lines.shift()?.match(/^\*\*Осталось лимитов · ((?:[01]\d|2[0-3]):[0-5]\d)\*\*$/)?.[1];
+  if (!time) return;
+  const report: Report = { time, blocks: [], counts: new Map() };
+  let block: Block | undefined;
+  let counts = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || /^[—─-]+$/.test(line)) continue;
+    if (line.startsWith('**')) {
+      counts = line === '**Сбросы**';
+      const name = safeName(line.match(/^\*\*(.+)\*\*$/)?.[1]);
+      block = !counts && name ? { name, periods: new Map() } : undefined;
+      if (block) report.blocks.push(block);
+    } else if (counts) {
+      const count = line.match(/^(.{1,72}) — (\d{1,5})$/);
+      if (count) put(report.counts, key(count[1]), Number(count[2]));
+    } else if (block) {
+      if (line.startsWith('Недоступно · ')) continue;
+      const row = line.match(/^(.{1,72}) — осталось (100|\d{1,2})%(?: · сброс (в (?:[01]\d|2[0-3]):[0-5]\d|(?:пн|вт|ср|чт|пт|сб|вс) (?:0?[1-9]|[12]\d|3[01]) [а-я]{3,10}))?$/u);
+      if (!row) { block = undefined; continue; }
+      // A clock alone has no calendar date. A weekday and month have no year or time.
+      const reset = row[3] && (row[3].startsWith('в ') ? row[3] + ' ' + zone + ' (дата не указана)' : row[3] + ' (точного времени нет)');
+      addPeriod(block, row[1], Number(row[2]), reset);
+    }
+  }
+  return report;
+}
+
+function format(query: LimitsQuery, report: Report, inventory?: Subscription[]) {
+  const blocks = new Map<string, Block | null>();
+  for (const block of report.blocks) put(blocks, key(block.name), block);
+  const rows: Subscription[] = inventory ?? report.blocks.map(({ name }) => ({ name, tracked: true, active: false }));
+  const names = new Map<string, Subscription | null>();
+  const labels = new Map<string, Subscription | null>();
+  // Hidden connections participate in both uniqueness checks, never in the output.
+  for (const row of rows) {
+    put(names, key(row.name), row);
+    const label = safeName(row.quotaName ?? row.name);
+    if (label) put(labels, key(label), row);
+  }
+  const lines: string[] = [], counts: string[] = [];
+  for (const row of rows) {
+    if (!row.tracked || (query.kind !== 'all' && key(query.name) !== key(row.name))) continue;
+    const name = safeName(row.name);
+    const label = safeName(row.quotaName ?? row.name);
+    if (!name || !label) { lines.push(unavailable); continue; }
+    const id = key(label);
+    const block = blocks.get(id);
+    lines.push(name + (query.kind === 'all' && row.active ? ' · активна' : ''));
+    if (!names.get(key(name)) || !labels.get(id) || block === null) {
+      lines.push(ambiguous);
+      continue;
+    }
+    if (!block) { lines.push('Недоступно. Подтвердить данные не удалось.'); continue; }
+    if (query.kind === 'period') {
+      const result = block.periods.get(query.period);
+      lines.push(result === null ? ambiguous : result ?? 'Для этого периода нет данных.');
+      continue;
+    }
+    if (!block.periods.size) lines.push('Недоступно. Подтвердить данные не удалось.');
+    for (const result of block.periods.values()) lines.push(result ?? ambiguous);
+    const count = report.counts.get(id);
+    if (query.kind === 'all' && count != null) counts.push(name + ' — ' + count);
+  }
+  if (!lines.length) return 'Данные по подписке недоступны. Уточни название.';
+  if (query.kind === 'all') lines.unshift(report.time ? 'Лимиты · время отчёта ' + report.time : 'Лимиты');
+  if (counts.length) lines.push('Сбросы', ...counts);
+  const text = lines.join('\n');
+  return text.length <= 3800 ? text : unavailable;
+}
+
+export async function answerLimits(query: LimitsQuery, read: () => Promise<string>, inventory?: Subscription[]): Promise<string> {
+  try {
+    const raw = await read();
+    if (Buffer.byteLength(raw) > 16384) return unavailable;
+    const input = raw.trim();
+    const report = input.startsWith('{') ? jsonReport(input) : legacyReport(input);
+    return report ? format(query, report, inventory) : unavailable;
+  } catch {
+    return unavailable;
+  }
+}

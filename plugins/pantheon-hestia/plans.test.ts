@@ -75,6 +75,38 @@ test('calendar conflict: the original instant survives repeated offers but is ne
   expect(f.writes).toHaveLength(3);
 });
 
+test('calendar conflict: a manual reminder at the blocked first offer follows only after fresh agreement',async()=>{
+  const f=await fixture(conflict(0),conflict(1800));
+  f.items.push({...manual,at:start-1800});
+  await f.plan(await f.admit());
+  expect(f.questions[0]).toMatch(/уже есть.*17:30.*Второе не нужно/);
+  expect((await f.plan(await f.admit('да'),shifted(1800))).status).toBe('clarify');
+  expect(f.questions[1]).toMatch(/уже есть.*17:30.*перенесу его.*18:00.*19:00.*20:00/);
+  expect(f.writes.map(c=>c.args.originalAt)).toEqual([undefined,manual.at]);
+  const yes=await f.admit('да');
+  expect(await f.proposal(yes)).toEqual({op:'calendar.create',args:shifted(3600)});
+  expect((await f.plan(yes,shifted(3600))).status).toBe('ok');
+  expect(f.writes[2].args).toEqual({...shifted(3600),originalAt:start-1800});
+});
+
+test('calendar conflict: a repeated offer still requires one unchanged manual match across all three times',async()=>{
+  for(const change of ['removed','edited','replaced','initial','target']){
+    const f=await fixture(conflict(0),conflict(1800));
+    f.items.push({...manual,at:start-1800});
+    await f.plan(await f.admit());
+    await f.plan(await f.admit('да'),shifted(1800));
+    expect(f.questions).toHaveLength(2);
+    if(change==='removed')f.items.shift();
+    if(change==='edited')f.items[0].revision=2;
+    if(change==='replaced')f.items[0].ref='two';
+    if(change==='initial'||change==='target')f.items.push({...manual,ref:'two',at:change==='initial'?manual.at:start});
+    const yes=await f.admit('да');
+    expect((await f.plan(yes,shifted(3600))).status).toBe('clarify');
+    expect(f.bridge.calendarReply(yes)).toMatch(change==='initial'||change==='target'?/Какое оставить/:/Уточните/);
+    expect(f.writes).toHaveLength(2);
+  }
+});
+
 test('calendar conflict: only a completely checked equal-duration gap is proposed',async()=>{
   for(const data of [{},{start,end:walk.end,busy:[[start,start+1800]]},
       {start,end:walk.end+86400,busy:[[start,start+1800],[start+1200,start+3600]]},

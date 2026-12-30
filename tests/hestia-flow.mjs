@@ -848,6 +848,28 @@ test('calendar conflict: fresh occupancy requires a new offer and another confir
   assert.match(await second.finish(),/18:00/);
 });
 
+test('calendar conflict: fresh occupancy keeps the 17:30 reminder until the second confirmation',async t=>{
+  const {begin,google,plan,offer,agree,confirm}=await walkDialogue(t);
+  const seed=await begin('Напомни завтра в 17:30 про прогулку');
+  const manual=await seed.call('reminder.create',{text:plan.title,at:plan.start-1800});
+  assert.equal(manual.status,'ok');
+  const before=await seed.reminders();
+  assert.match(await offer(),/17:30/);
+  google.occupy([plan.start,plan.end]);
+  const first=await agree();
+  assert.deepEqual(await first.reminders(),before);
+  assert.equal((await first.call(first.proposal.op,first.proposal.args)).status,'clarify');
+  assert.deepEqual(google.writes(),[]);
+  assert.deepEqual(await first.reminders(),before);
+  const question=await first.finish();
+  assert.match(question,/19:00.*20:00/s);
+  assert.match(question,/18:00/);
+  const second=await agree(3600);
+  const rows=await confirm(second,3600);
+  assert.deepEqual(rows.map(r=>r.ref),[manual.data.ref]);
+  assert.match(await second.finish(),/18:00/);
+});
+
 test('calendar conflict: refusal prevents a separate reminder but a later explicit request works',async t=>{
   const {plan,google,begin,offer,shifted}=await walkDialogue(t);
   const manual={text:plan.title,at:plan.start-3600};

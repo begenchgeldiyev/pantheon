@@ -102,7 +102,7 @@ async function matches(plan:Plan,io:PlanIO){
   const at=reminderAt(plan);
   if(at===undefined)return [];
   return (await reminders(io))?.filter(r=>r.plan===null && r.topic===plan.topic && r.text===plan.title &&
-    (r.at===at || r.at===plan.originalAt));
+    (r.at===at || r.at===plan.originalAt || plan.manual && r.at===plan.manual.at));
 }
 
 function reminderIntent(plan:Plan){
@@ -238,7 +238,10 @@ export class Plans {
     }
     if(!this.current(origin)||plan.proposal.expires<=Date.now())return clarify;
     this.replies.set(origin,unknown);
-    const outcome=await io.write(plan.originalAt);
+    // A matched reminder may still be at a now-blocked earlier offer.
+    const matchedAt=manual[0]?.at,target=reminderAt(plan);
+    const outcome=await io.write(typeof matchedAt==='number' && target!==undefined && matchedAt<target?
+      matchedAt:plan.originalAt);
     if(outcome.status==='ok'){
       this.replies.set(origin,await success(plan,outcome.data,io));
     } else if(outcome.status==='clarify' && plan.proposal.op!=='cancel'){

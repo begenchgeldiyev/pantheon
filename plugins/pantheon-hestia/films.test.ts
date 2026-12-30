@@ -19,7 +19,7 @@ function screening(title:string,time:string,date='01.01.2027'){
 function listing(snippet:string,answer=snippet,title='Киноафиша'):Research{
   return async(_,guard)=>guard.citedAnswer({answer,citations:[0]},guard.sourcesFor([
     {title,url,snippet},{title:'Лишнее',url:'https://example.org/other',snippet:'Не цитировать'},
-  ]));
+  ],'opened'));
 }
 
 // Exercise the real admission, tool, research and outbound paths. Only the
@@ -227,9 +227,17 @@ test('whole rows survive whitespace flattening in cited pages',async()=>{
 });
 
 const citedRow=screening('Амели','21:02');
-test('a neutral schedule heading preserves the cited screening',async()=>{
+test('a matching search snippet and cited answer cannot verify a screening',async()=>{
   const {begin}=await fixture();
-  const turn=await begin(strict,listing('Расписание сеансов:\n'+citedRow,'Сеансы\n'+citedRow,'Афиша'));
+  const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[0]},
+    guard.sourcesFor([{title:'Афиша',url,snippet:citedRow}])));
+  expect(await turn.call()).toBe('failed');
+  expect(await turn.end()).toBe('Не удалось проверить афишу. Не могу подтвердить сеансы после 20:00.');
+});
+
+test.each(['\n',' '])('a neutral schedule heading preserves the cited screening with separator %j',async separator=>{
+  const {begin}=await fixture();
+  const turn=await begin(strict,listing('Расписание сеансов:'+separator+citedRow,'Сеансы'+separator+citedRow,'Афиша'));
   expect(await turn.call()).toBe('ok');
   expect(await turn.end()).toBe('По афише\n'+citedRow+'\n'+url);
 });
@@ -238,6 +246,8 @@ test.each([
   ...['Сеансы не будут проводиться','Сеансы не подтверждены','Предварительное расписание'].flatMap(heading=>[
     ['title: '+heading,citedRow,citedRow,heading],
     ['heading: '+heading,heading+'\n'+citedRow,citedRow,'Киноафиша'],
+    ['flattened heading: '+heading,heading+' '+citedRow,citedRow,'Киноафиша'],
+    ['flattened answer: '+heading,citedRow,heading+' '+citedRow,'Киноафиша'],
     ['answer: '+heading,citedRow,heading+'\n'+citedRow,'Киноафиша'],
   ]),
   ['cancelled title',citedRow,citedRow,'Сеансы отменены'],

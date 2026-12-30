@@ -6,7 +6,8 @@ const kinds={flights:'авиабилеты',concert:'билеты на конц�
 export type PublicCriteria={kind:keyof typeof kinds;subjects:string[];month?:string};
 export type Source={title:string;url:string;snippet:string;untrusted:true};
 export type Evidence={answer:string;sources:Source[];untrusted:true};
-export type Guard={current:()=>Promise<boolean>;signal:AbortSignal;sourcesFor:typeof sourcesFor;citedAnswer:typeof citedAnswer};
+export type Guard={current:()=>Promise<boolean>;signal:AbortSignal;
+  sourcesFor:(rows:unknown,provenance?:'opened')=>Source[];citedAnswer:typeof citedAnswer};
 export type Research={
   (query:string,guard:Guard):Promise<Evidence|null>;
   // The trusted native closure also revalidates its forum binding and profile.

@@ -83,8 +83,9 @@ function rows(text:string){
   const result:string[]=[];
   for(const line of text.split('\n')){
     if(!line.trim()||heading.test(normalize(line)))continue;
-    // Extraction can flatten several complete rows onto one line.
+    // Extraction can flatten a neutral heading and several rows onto one line.
     const parts=line.trim().split(/\s+(?=(?:\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4})\s+«)/u);
+    if(parts.length>1&&heading.test(normalize(parts[0])))parts.shift();
     if(!parts.every(part=>screening.test(normalize(part))))return [];
     result.push(...parts);
   }

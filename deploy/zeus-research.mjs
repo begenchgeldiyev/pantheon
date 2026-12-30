@@ -65,7 +65,7 @@ function openedPages(reply,guard,scheduled){
     const [title,...excerpt]=text.filter(Boolean);
     pages.push({title,url,snippet:scheduled?text.slice(text.indexOf(title)+1).join('\n'):excerpt.join(' ')});
   }
-  return guard.sourcesFor(pages);
+  return guard.sourcesFor(pages,'opened');
 }
 
 async function groqSources(query,key,check,guard,scheduled){
@@ -162,7 +162,7 @@ async function duckDuckGoSources(query,check,guard){
         pages[rank]={url,title:content.title,snippet:content.text.replace(/\s+/g,' ').trim()};
     }
   })).finally(()=>stop.abort());
-  return guard.sourcesFor(pages);
+  return guard.sourcesFor(pages,'opened');
 }
 
 async function ollamaSources(query,key,check,guard,assertCurrent){

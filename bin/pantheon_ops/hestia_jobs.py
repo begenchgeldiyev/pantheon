@@ -42,7 +42,8 @@ def times(plan, offsets=None):
     if offsets is not None:
         return sorted({start-o for o in offsets if o>0 or kind!='flight'})
     if 'reminder' in plan:
-        return [_requested_at(plan)]
+        at=_requested_at(plan)
+        return [at] if kind!='flight' or at<start else []
     if kind in DEFAULT_OFFSETS:
         return [start-DEFAULT_OFFSETS[kind]]
     if kind not in ('birthday','flight'):
@@ -67,7 +68,7 @@ def _single_rule(plan,offsets):
         return None
     if offsets is None:
         if 'reminder' in plan:
-            return plan['reminder']
+            return plan['reminder'] if times(plan) else None
         if plan['kind'] not in DEFAULT_OFFSETS:
             return None
     instants=times(plan,offsets)
@@ -118,7 +119,7 @@ def occurrences(plan,offsets,scheduled_at=None):
     for at in times(plan,offsets):
         if scheduled_at is None or at>scheduled_at:
             expires=plan['start'] if plan['kind'] in ('flight','cinema','restaurant') else max(plan['start'],at+3600)
-            if 'reminder' in plan and offsets is None and at>=expires:
+            if plan['kind']!='flight' and 'reminder' in plan and offsets is None and at>=expires:
                 expires=at+3600
             yield at,expires
 
@@ -129,10 +130,8 @@ def _manual_matches(db,key,topic,title,at,original_at,now):
                       (*key,topic,title,at,original_at,now)).fetchall()
 
 
-def _targets(db,key,cmd):
+def _proposed_schedule(db,key,cmd):
     args,src=cmd['args'],cmd['source']
-    if cmd['op'] not in ('calendar.create','calendar.move') or access._scope(src)!=key:
-        return
     offsets=None
     if cmd['op']=='calendar.move':
         detail,rules=db.execute('SELECT detail,offsets FROM reminder_plans WHERE '+KEY+' AND ref=?',
@@ -142,14 +141,20 @@ def _targets(db,key,cmd):
             offsets=json.loads(rules)
     else:
         plan=dict(args,topic=src['topic'])
-    for at in times(plan,offsets):
-        yield plan['topic'],plan['title'],at,args.get('originalAt')
+    return plan,offsets
 
 
-def ambiguous(db,cmd):
+def needs_clarification(db,cmd):
     _init(db)
     key,now=access._scope(cmd['source']),int(time.time())
-    return any(len(_manual_matches(db,key,*target,now))>1 for target in _targets(db,key,cmd))
+    plan,offsets=_proposed_schedule(db,key,cmd)
+    instants=times(plan,offsets)
+    # A fixed reminder can become invalid when a flight moves earlier.
+    # An offsets override (including []) supersedes the stored rule.
+    if offsets is None and 'reminder' in plan and not instants:
+        return True
+    return any(len(_manual_matches(db,key,plan['topic'],plan['title'],at,plan.get('originalAt'),now))>1
+               for at in instants)
 
 
 def _held(db,key):
@@ -159,10 +164,14 @@ def _held(db,key):
     held=set()
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calendar_requests'").fetchone():
         for raw, in db.execute('SELECT pending FROM calendar_requests'):
-            for topic,title,at,original in _targets(db,key,json.loads(raw)):
-                held.add((topic,title,at))
-                if original is not None:
-                    held.add((topic,title,original))
+            cmd=json.loads(raw)
+            if cmd['op'] not in ('calendar.create','calendar.move') or access._scope(cmd['source'])!=key:
+                continue
+            plan,offsets=_proposed_schedule(db,key,cmd)
+            for at in times(plan,offsets):
+                held.add((plan['topic'],plan['title'],at))
+                if 'originalAt' in plan:
+                    held.add((plan['topic'],plan['title'],plan['originalAt']))
     return held
 
 

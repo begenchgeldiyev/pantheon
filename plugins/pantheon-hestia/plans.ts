@@ -15,7 +15,8 @@ type PlanIO={
   write:(originalAt?:number)=>Promise<Result>;
 };
 const clean=(m:Message)=>!m.quote && !m.reply_to_message && !m.document && !m.photo && !m.video && !m.caption;
-const affirmative=/^(?:да|подтверждаю|согласен|согласна|точно отменяем|да, отменяем|договорились)[.!]?$/iu;
+const cancelConfirmation=/^(?:точно отменяем|да, отменяем)[.!]?$/iu;
+const affirmative=(text:string)=>cancelConfirmation.test(text)||/^(?:да|подтверждаю|согласен|согласна|договорились)[.!]?$/iu.test(text);
 const refusal=/^(?:нет|не надо|не нужно|отказываюсь|не хочу|не ставь|не добавляй|не переноси|не подходит|отбой|отмена)(?:[\s,.!]|$)/iu;
 const request=/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?(?:добавь|запиши|внеси|поставь|создай|запланируй)\s/iu;
 const move=/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?(?:перенеси|передвинь|сдвинь)\s/iu;
@@ -41,6 +42,12 @@ const day=86400;
 // This guard does not grant permission to write a calendar event.
 function scheduling(text:string,includeCancel=false){
   return text.split(sentenceEnd).some(sentence=>schedulesEvent(sentence,includeCancel));
+}
+
+export function calendarIntent(msg:Message){
+  const text=(msg.text??msg.caption??'').trim();
+  if(scheduling(text,true))return 'schedule';
+  if(reminderObject.test(text)||/(?<!\p{L})напомни(?!\p{L})/iu.test(text))return 'reminder';
 }
 
 function schedulesEvent(sentence:string,includeCancel:boolean){
@@ -147,8 +154,7 @@ export class Plans {
   reply(origin:Origin){return this.replies.get(origin)}
   blocksReminder(origin:Origin,msg:Message){
     const text=(msg.text??msg.caption??'').trim();
-    return this.replies.has(origin)||affirmative.test(text)||refusal.test(text)||
-      scheduling(text,true);
+    return this.replies.has(origin)||affirmative(text)||refusal.test(text)||calendarIntent(msg)==='schedule';
   }
   busy(origin:Origin,msg:Message,args:Data,outcome:Result){
     if(!scheduling(msg.text?.trim()??''))return;
@@ -171,10 +177,11 @@ export class Plans {
     const saved=this.pending.get(key);
     if(saved && (saved.first.origin.epoch!==origin.epoch || saved.proposal.expires<=Date.now()))this.pending.delete(key);
     else if(saved && id>saved.after){
-      if(awaitingVoice || !affirmative.test(text)){
+      const withdrawn=cancelConfirmation.test(text)&&saved.proposal.op!=='cancel';
+      if(awaitingVoice || withdrawn || !affirmative(text)){
         this.pending.delete(key);
         if(awaitingVoice)this.voice.set(origin,saved);
-        else if(refusal.test(text)||/^да[,! ]/iu.test(text))this.replies.set(origin,unchanged);
+        else if(withdrawn||refusal.test(text)||/^да[,! ]/iu.test(text))this.replies.set(origin,unchanged);
       } else this.replies.set(origin,'Не удалось подтвердить этот вариант. '+unchanged);
     }
     this.latest.set(key,Math.max(id,this.latest.get(key)??0));
@@ -261,13 +268,13 @@ export class Plans {
   async decide(origin:Origin,msg:Message,grant:Access,op:Proposal['op'],args:Data,io:PlanIO):Promise<Result> {
     const now=Date.now(),key=origin.topic,text=msg.text?.trim()??'';
     this.replies.set(origin,unchanged);
-    if(refusal.test(text))return denied;
+    if(refusal.test(text)||cancelConfirmation.test(text)&&op!=='cancel')return denied;
     if(!this.current(origin))return clarify;
     const previous=this.pending.get(key);
     if(previous && (previous.proposal.expires<=now || origin.epoch!==previous.first.origin.epoch))this.pending.delete(key);
     if('originalAt' in args || 'effectiveReminder' in args || grant.epoch!==origin.epoch || !grant.calendarEnabled || msg.quote || msg.reply_to_message || !Number.isSafeInteger(msg.date) ||
        Math.abs(msg.date*1000-now)>600000)return denied;
-    if(affirmative.test(text) && clean(msg)) {
+    if(affirmative(text) && clean(msg)) {
       const saved=this.pending.get(key);
       if(!saved || saved.proposal.op!==op || !isDeepStrictEqual(saved.args,args) ||
          Number(origin.message)<=saved.after || msg.date<Math.floor(saved.proposal.issued/1000))return clarify;
@@ -293,9 +300,6 @@ export class Plans {
       return this.commit(origin,saved,io);
     }
     const booking=!clean(msg) || /(?:билет|брони|бронь|рейс)/iu.test(text) || args.kind==='flight';
-    // A verb such as "поставь" may refer only to the reminder, even when the
-    // model replays the exact calendar arguments from an earlier offer.
-    if(reminderObject.test(text)&&!scheduling(text,true))return denied;
     if(op==='cancel' && (!clean(msg)||!cancel.test(text)))return denied;
     const explicit=!booking && (op==='create'?request:move).test(text) && !/[?«»"\n]/.test(text);
     const existing=op!=='create'?await io.describe(String(args.ref)):undefined;

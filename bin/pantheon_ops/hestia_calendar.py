@@ -152,7 +152,7 @@ def _reserve(db, cmd, op):
                 offset = _jobs().DEFAULT_OFFSETS.get(args['kind'])
                 if offset is None or args['originalAt'] >= args['start']-offset:
                     return result('denied')
-            if op in ('create','move') and _jobs().ambiguous(db,cmd):
+            if op in ('create','move') and _jobs().needs_clarification(db,cmd):
                 state.claim_in_transaction(db,cmd)
                 state.settle_in_transaction(db,cmd,result('clarify'))
                 return result('clarify')

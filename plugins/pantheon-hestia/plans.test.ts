@@ -272,13 +272,63 @@ test('calendar conflict: standalone reminder instructions keep their own reply a
   }
 });
 
-test('calendar conflict: a standalone reminder cannot authorize a discarded calendar proposal',async()=>{
-  const f=await fixture(conflict(0));
-  await f.plan(await f.admit());
-  const standalone=await f.admit('Поставь на завтра в 17:00 напоминание о прогулке');
-  expect(await f.proposal(standalone)).toBeUndefined();
-  expect((await f.plan(standalone,shifted(1800))).status).not.toBe('ok');
-  expect(f.writes).toHaveLength(1);
+test('calendar conflict: replay in either order leaves the standalone reminder and its reply alone',async()=>{
+  for(const text of ['Поставь на завтра в 17:00 напоминание о прогулке','Напомни завтра в 17:00 про прогулку']){
+    for(const first of [true,false]){
+      const f=await fixture(conflict(0));
+      await f.plan(await f.admit());
+      const turn=await f.admit(text);
+      expect(await f.proposal(turn)).toBeUndefined();
+      const replay=()=>f.plan(turn,shifted(1800));
+      if(first)expect((await replay()).status).toBe('denied');
+      expect((await f.remind(turn)).status).toBe('ok');
+      if(!first)expect((await replay()).status).toBe('denied');
+      expect(f.bridge.calendarReply(turn)).toBeUndefined();
+      expect(f.writes).toHaveLength(1);
+    }
+  }
+});
+
+test('calendar conflict: cancellation wording withdraws create and move offers even on a later yes',async()=>{
+  for(const op of ['calendar.create','calendar.move'] as const){
+    const f=await fixture(conflict(0));
+    const args=op==='calendar.create'?walk:{ref:'walk',revision:1,start,end:walk.end,zone:walk.zone};
+    const offer={...args,start:start+1800,end:walk.end+1800};
+    const turn=await f.admit(op==='calendar.create'?request:'Перенеси прогулку на 18:00');
+    await f.bridge.plan(turn,op,args,f.io);
+    expect(f.questions[0]).toContain('18:30');
+    const withdraw=await f.admit(op==='calendar.create'?'Да, отменяем':'Точно отменяем!');
+    expect(await f.proposal(withdraw)).toBeUndefined();
+    expect(f.bridge.calendarReply(withdraw)).toMatch(/Событие.*без изменений.*Напоминание не меняла/);
+    expect((await f.remind(withdraw)).status).toBe('denied');
+    await f.bridge.plan(withdraw,op,offer,f.io);
+    const yes=await f.admit('да');
+    expect(await f.proposal(yes)).toBeUndefined();
+    await f.bridge.plan(yes,op,offer,f.io);
+    expect(f.writes).toHaveLength(1);
+  }
+});
+
+test('calendar conflict: cancellation wording confirms an actual cancellation',async()=>{
+  const f=await fixture(),args={ref:'walk',revision:1};
+  await f.bridge.plan(await f.admit('Отмени прогулку'),'calendar.cancel',args,f.io);
+  await Bun.sleep(2); // Cancellation evidence must be newer than the question.
+  const yes=await f.admit('Да, отменяем');
+  expect((await f.bridge.plan(yes,'calendar.cancel',args,f.io)).status).toBe('ok');
+  expect(f.writes.map(c=>c.op)).toEqual(['calendar.cancel']);
+});
+
+test('calendar conflict: reactions leave room for scheduling before any calendar tool runs',async()=>{
+  const f=await fixture();
+  for(const text of ['Запланируй кино завтра в 18:00','Перенеси прогулку на завтра','Отмени прогулку']){
+    const turn=await f.admit(text);
+    expect(f.bridge.calendarReply(turn)).toBeUndefined();
+    expect(f.bridge.blocksReaction(turn)).toBe(true);
+  }
+  for(const text of ['Спасибо','да','Нет','Напомни про прогулку','Запиши расход на чай'])
+    expect(f.bridge.blocksReaction(await f.admit(text))).toBe(false);
+  await f.plan(await f.admit('Билеты в кино'));
+  expect(f.bridge.blocksReaction(await f.admit('да'))).toBe(true);
 });
 
 test('calendar conflict: simple create defaults follow the offer without changing public arguments',async()=>{

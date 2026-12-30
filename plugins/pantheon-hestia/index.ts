@@ -141,6 +141,12 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const run=ctx.runId && runs.get(ctx.runId);
     return run && !run.ending && !stopped && ctx.agentId==='hestia' && ctx.sessionKey===run.entry.turn.sessionKey?run:undefined;
   }
+  function runDelivery(ctx:Context,run:Run,audio?:Buffer){
+    return bridge.delivery(async(target,part)=>{
+      if(find(ctx)!==run||!await bridge.current(run.entry.turn,run.entry.research)||find(ctx)!==run)return 'failed';
+      return provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
+    });
+  }
   async function launch(entries:Entry[]){
     const entry=entries[0],{turn,msg}=entry;
     const id=randomUUID();
@@ -224,7 +230,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
     const {op,args}=input;
     if(op==='reaction'){
-      if(bridge.calendarReply(turn)!==undefined)return denied;
+      if(bridge.blocksReaction(turn))return denied;
       await run.status.idle();
       if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return denied;
       const result=await deliver(turn.origin,[{kind:'reaction',emoji:args.emoji}],io);
@@ -263,7 +269,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     }
     if(op==='suggest')return await bridge.suggest(turn.origin.epoch,{...args,topic:turn.origin.topic})?
       {status:'ok',data:{queued:true}}:denied;
-    if(['calendar.create','calendar.move','calendar.cancel'].includes(op))return bridge.plan(turn,op,args,io);
+    if(['calendar.create','calendar.move','calendar.cancel'].includes(op))return bridge.plan(turn,op,args,runDelivery(ctx,run));
     if(op==='reminder.create' && (msg.document||msg.video||msg.photo))return denied;
     const outcome=await bridge.invoke(turn,op,args);
     if(op==='budget.trip')run.tripResult=outcome.status==='ok'?
@@ -293,7 +299,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       const calendar=bridge.calendarReply(turn);
       if(calendar!==undefined){
         if(calendar){
-          const receipt=await deliver(turn.origin,[{kind:'text',text:calendar}],io);
+          const receipt=await deliver(turn.origin,[{kind:'text',text:calendar}],runDelivery(ctx,run));
           if(receipt.status==='failed')outcome='failed';
         }
         return;
@@ -327,10 +333,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
         else parts.push({kind:'text',text:url});
       }
-      const receipt=await deliver(turn.origin,parts,bridge.delivery(async(target,part)=>{
-        if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return 'failed';
-        return provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
-      }));
+      const receipt=await deliver(turn.origin,parts,runDelivery(ctx,run,audio));
       if(receipt.status==='failed')outcome='failed';
     } finally {run.ending=true;await run.status.finish(outcome);finish(ctx.runId!)}
   }

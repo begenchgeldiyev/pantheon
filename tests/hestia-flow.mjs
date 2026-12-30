@@ -600,8 +600,19 @@ test('observation failures, legacy numbers and replaced rules never produce aler
   await b.poll(provider);assert.equal(count,3);
 });
 
-async function stagedGateway(t,research=false,status,names){
+async function stagedGateway(t,research=false,status,names,afterSubmit){
   const {bridge,load,home}=await fixture(t,names);
+  if(afterSubmit){
+    const delivery=bridge.delivery.bind(bridge);
+    bridge.delivery=send=>{
+      const io=delivery(send);
+      return {...io,submit:async(...args)=>{
+        const submitted=await io.submit(...args);
+        if(submitted)afterSubmit(args[2]);
+        return submitted;
+      }};
+    };
+  }
   let start;
   const sent=[],requests=[];
   let gateway;
@@ -708,8 +719,9 @@ test('model-visible forum tool resolves Tomsk time and schedules one reminder fo
   assert.deepEqual(sent,[]);
 });
 
-async function walkDialogue(t,{fixed=false,cinema=false}={}){
-  const {gateway,bridge,home,requests,incoming,toolFor,provider,sent}=await stagedGateway(t);
+async function walkDialogue(t,{fixed=false,cinema=false,afterSubmit}={}){
+  const {gateway,bridge,home,requests,incoming,toolFor,provider,sent,root,native}=
+    await stagedGateway(t,false,undefined,undefined,afterSubmit);
   const google=calendarFixture(home);
   const tomorrow=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tomsk'}).format(Date.now()+86400000);
   const start=Date.parse(tomorrow+'T18:00:00+07:00')/1000,end=start+3600;
@@ -725,9 +737,9 @@ async function walkDialogue(t,{fixed=false,cinema=false}={}){
     sent.push({target,part});
     return {sent:++sequence};
   };
-  async function begin(text){
+  async function begin(text,research){
     const id=++sequence,previous=sent.length,requestCount=requests.length;
-    await incoming('test',update(id,text));await gateway.idle();
+    await incoming('test',update(id,text),research);await gateway.idle();
     assert.equal(requests.length,requestCount+1);
     const {sessionKey,idempotencyKey:runId}=requests.at(-1);
     const ctx={sessionKey,runId,agentId:'hestia'};
@@ -740,10 +752,13 @@ async function walkDialogue(t,{fixed=false,cinema=false}={}){
       assert.doesNotMatch(JSON.stringify(reply),/Секретный|private@example|a{31}\d/iu);
       return reply;
     }
-    async function finish(standaloneReply){
+    async function endTurn(standaloneReply){
       await gateway.end({success:true,runId,messages:[{role:'assistant',
         content:standaloneReply??'Подмена: поставила поверх занятого времени, напомню дважды!'}]},ctx);
-      const replies=sent.slice(previous);
+      return sent.slice(previous);
+    }
+    async function finish(standaloneReply){
+      const replies=await endTurn(standaloneReply);
       assert.equal(replies.length,1,JSON.stringify(replies));
       const [{target,part}]=replies;
       assert.deepEqual(target,{...scope,topic:'34',message:String(id)});
@@ -754,7 +769,7 @@ async function walkDialogue(t,{fixed=false,cinema=false}={}){
       assert.match(part.text,/напом/iu);
       return part.text;
     }
-    return {call,proposal,finish,reminders:async()=>(await call('reminder.list')).data.items};
+    return {call,proposal,finish,endTurn,reminders:async()=>(await call('reminder.list')).data.items};
   }
   async function offer(turn){
     turn??=await begin(request);
@@ -791,7 +806,7 @@ async function walkDialogue(t,{fixed=false,cinema=false}={}){
       [[saved.data.ref,'34',plan.title,start-3600+(fixed?0:delay)]]);
     return rows;
   }
-  return {google,bridge,plan,request,shifted,begin,offer,agree,confirm};
+  return {google,bridge,plan,request,shifted,begin,offer,agree,confirm,root,native};
 }
 
 test('calendar conflict: the requester accepts 18:30 and the one-hour reminder follows the walk',async t=>{
@@ -898,6 +913,68 @@ test('calendar conflict: refusal prevents a separate reminder but a later explic
   assert.equal((await later.call('reminder.create',manual)).status,'ok');
   assert.deepEqual((await later.reminders()).map(r=>[r.text,r.at,r.plan]),[[manual.text,manual.at,null]]);
   await later.finish('Напомню о прогулке в 17:00.');
+});
+
+for(const replayFirst of [true,false]){
+  test(`calendar conflict: a discarded offer cannot override a standalone reminder (${replayFirst?'calendar':'reminder'} first)`,async t=>{
+    const {begin,offer,plan,shifted,google}=await walkDialogue(t);
+    await offer();
+    const turn=await begin('Поставь на завтра в 17:00 напоминание о прогулке');
+    assert.equal(turn.proposal,undefined);
+    const replay=async()=>assert.equal((await turn.call('calendar.create',shifted(1800))).status,'denied');
+    if(replayFirst)await replay();
+    const manual={text:plan.title,at:plan.start-3600};
+    assert.equal((await turn.call('reminder.create',manual)).status,'ok');
+    if(!replayFirst)await replay();
+    assert.deepEqual((await turn.reminders()).map(r=>[r.text,r.at,r.plan]),[[manual.text,manual.at,null]]);
+    await turn.finish('Напомню о прогулке в 17:00.');
+    assert.deepEqual(google.writes(),[]);
+  });
+}
+
+test('calendar conflict: «Да, отменяем» withdraws the offer and a later yes cannot revive it',async t=>{
+  const {begin,offer,shifted,google}=await walkDialogue(t);
+  await offer();
+  for(const text of ['Да, отменяем','да']){
+    const turn=await begin(text);
+    assert.notEqual((await turn.call('calendar.create',shifted(1800))).status,'ok');
+    assert.equal(turn.proposal,undefined);
+    assert.deepEqual(await turn.reminders(),[]);
+    assert.match(await turn.finish(),/без изменений|не добав|не созд/iu);
+    assert.deepEqual(google.writes(),[]);
+  }
+});
+
+for(const question of [true,false]){
+  test(`calendar conflict: revoking the binding on submission suppresses the ${question?'question':'final status'}`,async t=>{
+    const submitted=[];
+    const {begin,plan,request,google,root,native}=await walkDialogue(t,{afterSubmit:part=>{
+      submitted.push(part.text);
+      setConfig?.({bindings:[]});
+    }});
+    // Packaged admission reads the runtime snapshot. Direct admission takes the same guard as input.
+    const setConfig=root?(await native('runtime-snapshot-CHOx-IX-')).O:undefined;
+    if(!question)google.occupy();
+    const turn=await begin(request,{current:()=>submitted.length===0});
+    assert.equal((await turn.call('calendar.create',plan)).status,question?'clarify':'ok');
+    assert.equal(submitted.length,question?1:0);
+    assert.deepEqual(await turn.endTurn(),[]);
+    assert.equal(submitted.length,1);
+    assert.match(submitted[0],question?/18:30.*19:30.*\?/s:/добавлено.*17:00/s);
+    assert.equal(google.writes().length,question?0:1);
+  });
+}
+
+test('calendar conflict: a reaction cannot replace the final status for cinema with its default reminder',async t=>{
+  const {begin,plan,request,google}=await walkDialogue(t,{cinema:true});
+  google.occupy();
+  const turn=await begin(request);
+  assert.equal((await turn.call('reaction',{emoji:'👍'})).status,'denied');
+  const saved=await turn.call('calendar.create',plan);
+  assert.equal(saved.status,'ok');
+  assert.deepEqual((await turn.reminders()).map(r=>[r.plan,r.at]),[[saved.data.ref,plan.start-3600]]);
+  assert.match(await turn.finish(),/Кино.*добавлено.*18:00.*17:00/is);
+  assert.equal(google.writes().length,1);
 });
 
 test('calendar conflict: refusal leaves an existing reminder untouched until a separate request',async t=>{

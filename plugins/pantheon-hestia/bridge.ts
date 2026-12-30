@@ -5,7 +5,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {active,admit,membershipChange} from './admission.ts';
 import {command,result,type Access,type Data,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
 import {topicContext} from './context.ts';
-import {Plans,type Message} from './plans.ts';
+import {calendarIntent,Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
@@ -251,8 +251,15 @@ export class Bridge {
     return this.plans.reply(turn.origin)??(this.decisions.has(turn)?
       'Не удалось проверить результат записи события и напоминания.':undefined);
   }
+  blocksReaction(turn:TrustedTurn):boolean{
+    const msg=this.turns.get(turn);
+    return this.calendarReply(turn)!==undefined||!!msg&&calendarIntent(msg)==='schedule';
+  }
   async plan(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
-    if(!writes.includes(op)||!this.turns.has(turn)||!args||Object.getPrototypeOf(args)!==Object.prototype)return denied;
+    const msg=this.turns.get(turn);
+    if(!writes.includes(op)||!msg||!args||Object.getPrototypeOf(args)!==Object.prototype)return denied;
+    // A discarded proposal must not claim the reminder's decision or reply.
+    if(calendarIntent(msg)==='reminder')return denied;
     const previous=this.decisions.get(turn);
     if(previous)return previous.op===op && isDeepStrictEqual(previous.args,args) && await this.current(turn)?previous.result:denied;
     const input=structuredClone(args);

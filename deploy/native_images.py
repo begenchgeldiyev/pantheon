@@ -429,7 +429,7 @@ PATCHES = {
           import {acceptsProfiles,sharedStatus} from './pantheon-agent-profiles.mjs';
           import {telegramReply} from './pantheon-image-reply.mjs';
           import {a as imageConfig} from './runtime-snapshot-CHOx-IX-.mjs';
-          import {originalTelegramMessage,telegramImages,telegramPhotoInput,privateReplyId} from './pantheon-native-images.mjs';'''),
+          import {originalTelegramMessage,telegramImages,telegramPhotoInput,privateReplyId,registerCalendarQuestion} from './pantheon-native-images.mjs';'''),
         ('{audioTranscribedMediaIndex:ae}', '{audioTranscribedMediaIndex:ae,preflightTranscript:J}'),
         _before('const ve=resolveAckReaction(f,G.agentId,', '''
           const original=t.update?.message;
@@ -439,7 +439,8 @@ PATCHES = {
              original.message_id===k.message_id && original.chat.id===k.chat.id && original.from?.id===k.from?.id)
             $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f,
               !j && !$[telegramPhotoInput] && $.InboundEventKind!=='room_event' &&
-              $.MessageSid===String(original.message_id) && originalTelegramMessage(original,k));
+              $.MessageSid===String(original.message_id) && originalTelegramMessage(original,k),
+              t.me?.id,Q.preflightTranscript,registerCalendarQuestion);
           if(original && G.agentId==='zeus' && !j && original.chat.type==='private' &&
              original.chat.id===original.from?.id && original.from.is_bot===false &&
              original.message_thread_id==null && !original.is_topic_message && !original.direct_messages_topic &&
@@ -617,7 +618,10 @@ PATCHES = {
           if(imageReply && f.some(tool=>tool.name==='message'||tool.name==='sessions_send'))f.push(imageReply);
           if(f.some(tool=>tool.name==='exec')) {
             const receipt=photoReceiptTool(e.setup.sessionAgentId,t.inputProvenance,t.config) ??
-              calendarReceiptTool(e.setup.sessionAgentId,t);
+              calendarReceiptTool(e.setup.sessionAgentId,t,()=>Z && !i.aborted &&
+                (!t.toolExecutionAllow || isToolExecutionAllowed(t.toolExecutionAllow,'message')) &&
+                a.some(tool=>tool.name==='message' && !getPluginToolMeta(tool) && isAgentToolExecutionAvailable(tool) &&
+                  tool.parameters?.properties?.action?.enum?.includes('send')));
             if(receipt) f.push(receipt);
           }'''),
         _before('const ce=m.getCompactionReserveTokens();const le=projectAgentRunAttemptTerminal(', '''

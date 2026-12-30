@@ -126,10 +126,61 @@ export async function illustrate({label,name,count,generate},current,request=fet
 // Carry an opaque, short-lived capability across sessions_send. No Telegram
 // credentials or destination are serialized, and a restart loses authority.
 const transfers=new Map();
-// Only Telegram ingress can bind a text instruction. Generic reply objects
+// Only Telegram ingress can bind an instruction. Generic reply objects
 // and reconstructed provenance carry no calendar authority.
-const textInstructions=new WeakMap();
-export function telegramReply(message,route,config,api,options={},admitted,originalText=false){
+const calendarInputs=new WeakMap();
+const telegramId=id=>Number.isSafeInteger(id)&&id>0;
+function originalPrivate(message,chat){
+  return message?.chat?.type==='private' && message.chat.id===chat && telegramId(message.message_id) &&
+    !Object.keys(message).some(key=>key.startsWith('forward_')) &&
+    !['is_automatic_forward','via_bot','edit_date','external_reply','quote','reply_to_story','sender_chat',
+      'business_connection_id','sender_business_bot','message_thread_id','direct_messages_topic','is_topic_message',
+      'media_group_id','photo','caption','document','audio','video','sticker'].some(key=>message[key]!==undefined);
+}
+
+function botQuestion(message,chat,botId){
+  return telegramId(botId) && originalPrivate(message,chat) && message.from?.id===botId &&
+    message.from.is_bot===true && typeof message.text==='string' && !!message.text.trim() && !message.voice;
+}
+
+function calendarInput(message,account,botId,transcript,api,registerQuestion){
+  const chat=message.chat.id, id=message.message_id;
+  if(!originalPrivate(message,chat)||typeof account!=='string'||!account.trim())return;
+  const voice=message.voice!==undefined;
+  if(voice && (message.text!==undefined||!message.voice?.file_id))return;
+  const text=voice?transcript:message.text;
+  if(typeof text!=='string'||!text.trim()||message.entities?.some(e=>
+    ['blockquote','expandable_blockquote','pre','code'].includes(e.type)))return;
+  const reply=message.reply_to_message;
+  const telegram={account,chat:String(chat)};
+  if(reply!==undefined){
+    if(!originalPrivate(reply,chat)||reply.message_id===id)return;
+    if(botQuestion(reply,chat,botId)){
+      telegram.replyTo=String(reply.message_id);
+      telegram.question=reply.text;
+    }else if(reply.from?.is_bot!==false||reply.from.id!==chat)return;
+  }
+  const affirmative=/^да(?:(?:[,.!]\s*|\s+)оставь\s+пересечение)?[.!]*$/iu.test(text.trim());
+  // A rejected or quoted answer must not turn into a fresh prepare. Match
+  // answer lines, leaving ordinary instructions with quoted event titles alone.
+  const answer=/(?:^|\n)\s*(?:[>«“„"'‘’]\s*|\[(?:reply|ответ)[^\]\n]*\]\s*)*(?:да|нет)(?![\p{L}\p{N}])/iu.test(text);
+  const canPrepare=!voice&&!telegram.replyTo&&!answer;
+  const instruction=Object.freeze({owner:String(chat),request:String(id),telegram:Object.freeze(telegram),
+    affirmative,canPrepare});
+  if(canPrepare&&telegramId(botId)&&typeof api?.sendMessage==='function'){
+    registerQuestion?.(instruction,async question=>{
+      const sent=await api.sendMessage(chat,question,{reply_parameters:{message_id:id,allow_sending_without_reply:false}});
+      const anchor=sent?.reply_to_message;
+      if(botQuestion(sent,chat,botId)&&sent.message_id!==id&&sent.text===question&&
+         anchor?.message_id===id && (!anchor.chat||anchor.chat.id===chat&&anchor.chat.type==='private') &&
+         (!anchor.from||anchor.from.id===chat&&anchor.from.is_bot===false) &&
+         (anchor.text===undefined||anchor.text===text))return String(sent.message_id);
+    });
+  }
+  return {text,instruction};
+}
+
+export function telegramReply(message,route,config,api,options={},admitted,original=false,botId,transcript,registerQuestion){
   const {agentId,sessionKey,accountId}=route;
   const chat=message.chat.id;
   const direct=message.chat.type==='private';
@@ -165,18 +216,12 @@ export function telegramReply(message,route,config,api,options={},admitted,origi
   });
   const soleOwner=cfg=>Array.isArray(cfg?.commands?.ownerAllowFrom)&&cfg.commands.ownerAllowFrom.length===1&&
     cfg.commands.ownerAllowFrom[0]===`telegram:${chat}`;
-  if(originalText && direct && chat>0 && sessionKey==='agent:zeus:main' && soleOwner(admitted) &&
-     Number.isSafeInteger(message.message_id) && message.message_id>0 &&
-     typeof message.text==='string' && message.text.trim() &&
-     !Object.keys(message).some(key=>key.startsWith('forward_')) &&
-     !['is_automatic_forward','via_bot','edit_date','external_reply','business_connection_id','sender_business_bot',
-       'message_thread_id','media_group_id','photo','caption','document','audio','video','voice','sticker']
-       .some(key=>message[key]!==undefined)){
-    const instruction=Object.freeze({owner:String(chat),request:String(message.message_id)});
-    // Snapshot the admitted string. The reply's message object can change later.
-    textInstructions.set(source,{text:message.text,current:()=>{
+  if(original && direct && chat>0 && sessionKey==='agent:zeus:main' && soleOwner(admitted)){
+    const input=calendarInput(message,accountId,botId,transcript,api,registerQuestion);
+    // Snapshot the admitted words and Reply. Telegram objects can change later.
+    if(input)calendarInputs.set(source,{text:input.text,current:()=>{
       const live=config();
-      if(live?.agents?.entries?.main && soleOwner(live) && source.current(true))return instruction;
+      if(live?.agents?.entries?.main && soleOwner(live) && source.current(true))return input.instruction;
     }});
   }
   return source;
@@ -191,7 +236,7 @@ export function delegateReply(source,session,forwardedText){
   if(source?.session!=='agent:zeus:main'||source.message.chat.type!=='private'||!source.current(true)||source.used||
      !['agent:main:main','agent:seneca:main'].includes(session))return;
   const id=randomUUID();
-  const admitted=textInstructions.get(source);
+  const admitted=calendarInputs.get(source);
   transfers.set(id,{session,source,instruction:admitted && admitted.text===forwardedText?admitted.current:undefined});
   setTimeout(()=>transfers.delete(id),600000).unref();
   return id;
@@ -215,7 +260,7 @@ export function calendarInstruction(turn){
 export function invalidateCalendarInstruction(turn){
   const ticket=delegatedTicket(turn);
   if(ticket)ticket.instruction=undefined;
-  if(turn.pantheonImageReply)textInstructions.delete(turn.pantheonImageReply);
+  if(turn.pantheonImageReply)calendarInputs.delete(turn.pantheonImageReply);
 }
 
 export function replyTool(turn,lookup=illustrate){

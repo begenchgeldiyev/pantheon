@@ -70,10 +70,16 @@ function privateMessage(cfg,args) {
   return Object.keys(args).every(k => fields.includes(k));
 }
 
+function calendarTool(agent,name) {
+  return agent === 'main' && /^google-calendar__[a-zA-Z0-9_-]+$/.test(name);
+}
+
 function privateTool(cfg,agent,name,args) {
   switch (name) {
     case 'dispatch_action': {
       if (typeof args?.id !== 'string' || !args.args || Object.keys(args).some(k => !['id','args'].includes(k))) return false;
+      const calendarPrefix = 'mcp:google-calendar:';
+      if (args.id.startsWith(calendarPrefix)) return calendarTool(agent,args.id.slice(calendarPrefix.length));
       const inner = args.id.replace(/^openclaw:core:/,'');
       return inner !== 'dispatch_action' && privateTool(cfg,agent,inner,args.args);
     }
@@ -86,8 +92,8 @@ function privateTool(cfg,agent,name,args) {
     case 'image_reply': return typeof args?.subject==='string' && Object.keys(args).every(k=>['subject','count','generate'].includes(k));
     case 'web_fetch': return typeof args?.url === 'string' && /^https?:\/\//i.test(args.url);
     case 'web_search': return true;
-    case 'photo_calendar_receipt': return agent === 'main';
-    default: return agent === 'main' && /^google-calendar__[a-zA-Z0-9_-]+$/.test(name);
+    case 'calendar_receipt': case 'photo_calendar_receipt': return agent === 'main';
+    default: return calendarTool(agent,name);
   }
 }
 

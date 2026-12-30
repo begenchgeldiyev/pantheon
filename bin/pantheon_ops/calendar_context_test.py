@@ -16,6 +16,8 @@ class CalendarTest(unittest.TestCase):
         self.ref = dict(owner='123', calendar='primary', request='msg1', item='a')
         self.event = dict(id='one', start={'dateTime': '2026-12-19T23:30:00+07:00'},
                           end={'dateTime': '2026-12-20T01:00:00+07:00'})
+        self.reading = dict(id='one', summary='Чтение', start='2026-12-19T15:00:00+07:00',
+                            end='2026-12-19T16:00:00+07:00')
 
     def run_item(self, action, at=100, **values):
         from calendar_context import request
@@ -28,6 +30,83 @@ class CalendarTest(unittest.TestCase):
     def prepare(self, **overrides):
         return self.run_item('prepare', **{**dict(operation='update', event=self.event,
                             change='move', minutes=-30), **overrides})
+
+    def prepare_mail(self, **overrides):
+        mail = dict(item='mail', operation='create', summary='Разбор почты', dependsOn='a',
+                    start='2026-12-19T15:00:00+07:00', end='2026-12-19T16:00:00+07:00')
+        return self.run_item('prepare', **{**mail, **overrides})
+
+    def verify_move(self, item='a', minutes=60):
+        move = self.prepare(item=item, event=self.reading, minutes=minutes)
+        event = dict(move['fields'], id='one')
+        self.assertEqual(self.run_item('resolve', item=item, event=event)['status'], 'verified')
+
+    def test_dependent_create_waits_for_verified_move_and_blocks_replay(self):
+        self.prepare(event=self.reading, minutes=60)
+        self.assertEqual(self.run_item('resolve', error='timeout')['status'], 'unknown')
+        skipped = self.prepare_mail()
+        self.assertEqual(skipped, {'status': 'skipped', 'reason': 'unverified_dependency'})
+        moved = dict(self.reading, start='2026-12-19T16:00:00+07:00', end='2026-12-19T17:00:00+07:00')
+        self.assertEqual(self.run_item('resolve', event=moved)['status'], 'verified')
+        ready = self.prepare_mail(start='2026-12-19T08:00:00Z', end='2026-12-19T09:00:00Z')
+        self.assertEqual(ready['status'], 'ready')
+        self.assertEqual(ready['fields']['summary'], 'Разбор почты')
+        self.assertEqual(ready['fields']['start'], self.reading['start'])
+        self.assertEqual(ready['fields']['end'], self.reading['end'])
+        marker = ready['fields']['extendedProperties']['private']
+        self.assertEqual(self.prepare_mail(), {'status': 'unknown', 'lookup': marker})
+        created = dict(ready['fields'], id='two')
+        self.assertEqual(self.run_item('resolve', item='mail', event=created)['status'], 'verified')
+        self.assertEqual(self.prepare_mail(), {'status': 'verified'})
+
+    def test_dependent_create_requires_exact_freed_interval(self):
+        for part, minutes, change in [('short', 60, dict(end='2026-12-19T15:30:00+07:00')),
+                                      ('early', 60, dict(start='2026-12-19T14:30:00+07:00')),
+                                      ('forward', 30, {}), ('backward', -30, {})]:
+            with self.subTest(part=part):
+                self.verify_move(part, minutes)
+                result = self.prepare_mail(item='mail-' + part, dependsOn=part, **change)
+                self.assertEqual(result, {'status': 'skipped', 'reason': 'slot_not_freed'})
+
+    def test_dependency_must_name_an_update_in_the_same_request(self):
+        self.verify_move()
+        self.prepare(item='remove', operation='delete', event=self.reading)
+        cancelled = dict(self.reading, status='cancelled')
+        self.assertEqual(self.run_item('resolve', item='remove', event=cancelled)['status'], 'verified')
+        for mismatch in [dict(owner='456'), dict(calendar='other'), dict(request='msg2'),
+                         dict(dependsOn='missing'), dict(dependsOn='remove'), dict(dependsOn='mail'),
+                         dict(dependsOn=None), dict(dependsOn=' '), dict(dependsOn=['a'])]:
+            with self.subTest(mismatch=mismatch):
+                result = self.prepare_mail(**mismatch)
+                self.assertEqual(result['status'], 'skipped')
+                self.assertNotIn('fields', result)
+        self.assertEqual(self.prepare(item='b', dependsOn='a'),
+                         {'status': 'skipped', 'reason': 'invalid_dependency'})
+
+    def test_pending_or_rejected_move_never_authorizes_dependent_confirmation(self):
+        self.prepare(event=self.reading, minutes=60, ask=True)
+        self.assertEqual(self.prepare_mail(ask=True)['status'], 'skipped')
+        self.assertNotIn('fields', self.run_item('confirm', item='mail'))
+        self.assertEqual(self.run_item('confirm')['status'], 'ready')
+        self.assertEqual(self.run_item('resolve', rejected=True)['status'], 'failed')
+        for ask in (False, True):
+            result = self.prepare_mail(ask=ask)
+            self.assertEqual(result['status'], 'skipped')
+            self.assertNotIn('proposal', result)
+            self.assertNotIn('fields', result)
+        self.assertNotIn('fields', self.run_item('confirm', item='mail'))
+        independent = self.run_item('prepare', operation='create', item='other', summary='Обед',
+                                    start='2026-12-19T13:00:00+07:00', end='2026-12-19T14:00:00+07:00')
+        self.assertEqual(independent['status'], 'ready')
+
+    def test_dependent_proposal_can_be_confirmed_only_once(self):
+        self.verify_move(minutes=-60)
+        proposal = self.prepare_mail(ask=True)
+        self.assertEqual(proposal['status'], 'confirm')
+        self.assertNotIn('fields', self.prepare_mail())
+        self.assertNotIn('fields', self.run_item('confirm', item='mail', revision=1))
+        self.assertEqual(self.run_item('confirm', item='mail'), {'status': 'ready', 'fields': proposal['proposal']})
+        self.assertNotIn('fields', self.run_item('confirm', item='mail'))
 
     def test_correction_uses_original(self):
         plan = self.prepare()

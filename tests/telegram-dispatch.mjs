@@ -378,10 +378,15 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const cfg={commands:{ownerAllowFrom:['telegram:123']},agents:{entries:{zeus:{default:true},main:{},seneca:{}}},
     bindings:[{agentId:'zeus',match:{channel:'telegram',peer:{kind:'direct',id:'123'}}}],
     session:{},channels:{telegram:{allowFrom:['123'],dmPolicy:'allowlist'}}};
-  if(december && process.env.PANTHEON_FIXTURE_SHARED==='1') {
-    cfg.agents.entries.hestia={workspace:join(dir,'workspace-hestia'),tools:{allow:['hestia']}};
-    cfg.bindings.push({agentId:'hestia',match:{channel:'telegram',accountId:'default',peer:{kind:'group',id:'-100111'}}});
+  function configureShared(enabled) {
+    cfg.bindings=cfg.bindings.filter(b=>b.agentId!=='hestia');
+    delete cfg.agents.entries.hestia;
+    if(enabled){
+      cfg.agents.entries.hestia={workspace:join(dir,'workspace-hestia'),tools:{allow:['hestia']}};
+      cfg.bindings.push({agentId:'hestia',match:{channel:'telegram',accountId:'default',peer:{kind:'group',id:'-100111'}}});
+    }
   }
+  if(december)configureShared(process.env.PANTHEON_FIXTURE_SHARED==='1');
   const registry=empty();
   if(december) {
     const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');
@@ -766,6 +771,48 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       assert.equal(dispatchResult.suppressTerminalFailureFallback,true);
       assert.equal(readTerminalOutcome(dispatchResult),'failed');
     }
+  }
+  if(december) {
+    const {exerciseOwnerCalendar}=await import('./owner-calendar-fixture.mjs');
+    const {O:setConfig}=await load('runtime-snapshot-vj1MIh8M.mjs');
+    const {t:makeRecorder}=await load('user-turn-transcript-DgrnXALb.mjs');
+    admission=undefined;
+    // Let the actual Zeus run issue sessions_send, stopping at the local gateway sink.
+    async function handoff(ctx,text) {
+      const before=dispatched.length;
+      ownerOutput='NO_REPLY';
+      action={id:'sessions_send',args:{sessionKey:'agent:main:main',message:text,timeoutSeconds:0}};
+      await dispatch({ctx,cfg,dispatcher:{getQueuedCounts:counts,getFailedCounts:counts,waitForIdle:async()=>{},
+        sendFinalReply:assert.fail}});
+      assert.equal(dispatched.length,before+1,JSON.stringify(requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')));
+      return dispatched[before];
+    }
+    async function embeddedPrepare(request,id,args) {
+      const {inputProvenance,sessionKey,idempotencyKey:runId}=request;
+      const {agentId,sessionId}=sessions.get(sessionKey);
+      const {prompt,existingImages}=await receiver(request);
+      assert.equal(existingImages,undefined);
+      const recorder=makeRecorder({input:{text:prompt,provenance:inputProvenance}});
+      await recorder.persistApproved({target:{agentId,sessionId,sessionKey,config:cfg,cwd:dir,storePath:join(dir,agentId,'sessions.json')}});
+      const tools=[];
+      ownerOutput='Проверяю календарь.';
+      action={id,args};
+      await run({agentId,sessionId,sessionKey,runId,sessionPersistence:'detached',workspaceDir:dir,config:cfg,
+        provider:'stale',model:'other',thinkLevel:'low',senderIsOwner:true,terminalReplyExpectation:'required',
+        toolsAllow:['exec','calendar_receipt'],preparedRunAdmission:admit(cfg,runId,agentId,'fixture'),timeoutMs:30000,
+        prompt,messageProvider:'telegram',inputProvenance,userTurnTranscriptRecorder:recorder,onAgentToolResult:e=>tools.push(e)});
+      const wrapped=tools.find(e=>e.toolName==='dispatch_action')?.result?.details;
+      const output=requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')?.output;
+      assert.equal(wrapped?.tool?.id,'openclaw:core:calendar_receipt',JSON.stringify({tools,output}));
+      const result=JSON.parse(wrapped.result.content[0].text);
+      assert.deepEqual(JSON.parse(output),result);
+      return result;
+    }
+    for(const enabled of [true,false])await t.test(`private text calendar with Hestia ${enabled?'enabled':'disabled'}`,async t=>{
+      configureShared(enabled);
+      setConfig(cfg);
+      await exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,sender,handoff,embeddedPrepare,enabled});
+    });
   }
   rmSync(path);
   const missing=await ingress({...message,message_id:102,text:'Добавь в календарь',reply_to_message:upload});

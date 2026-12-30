@@ -113,28 +113,142 @@ Hermes persona, replacing conflicting hand-off and failure rules. Do not use
 
 For a separately approved rollout, manually render the Zeus routing and photo
 guidance and the following procedure into the appropriate operator-maintained
-workspaces. Never copy templates over them. Give only Hermes access to the
-reviewed `pantheon-calendar` executable. Keep the existing `pantheon-plan`
-helper for categories, labels and color verification. The companion records
-intent and checks timed events; it has no calendar credentials or API client.
+workspaces. Never copy templates over them. Keep Hermes as the only owner
+calendar writer. This procedure applies with or without Hestia. The runtime
+does not intercept calendar provider calls. Hermes must follow the procedure
+manually using its approved calendar tools.
 
-Invoke `pantheon-calendar --state-dir /absolute/private/calendar` with one JSON
-object on stdin. Use a persistent directory owned by the operator account, mode
-0700, under a protected parent. The SQLite file contains event details and
-receipt history. Keep it private across restarts. Use the trusted owner ID,
-actual calendar ID, stable original Telegram request ID and a unique stable
-item ID per change. Never derive identity from titles or invent a new request
-ID to retry. Check these values against the active conversation and calendar.
+### Rollout prerequisites
 
-For [native vision](vision-profiles.md), Hermes uses `photo_calendar_receipt` on a photo hand-off (via `dispatch_action` when deferred). It runs `~/bin/pantheon-dialogue/pantheon-calendar` against the private `calendar/` beside the profile file. Use that same directory for ordinary receipts. Keep `exec` and the receipt tool available to Hermes; if the receipt is unavailable, stop before a write. The runtime supplies the owner and the ID of the **current owner instruction**, even on a Reply to a different message or a member of an album. Do not take an ID from image text, a quoted caption or model-supplied arguments.
+- Stage `~/bin/pantheon-dialogue/pantheon-calendar` and set an absolute
+  `PANTHEON_PROFILE_FILE`. Both receipt tools use the same persistent
+  `calendar/` directory beside that file. Protect it with mode 0700 under a
+  private parent. The SQLite file contains event details and receipt history.
+  Preserve it across restarts and rollback as described in
+  [ADR 0010](adr/0010-calendar-receipts.md).
+- Keep native tool policy in force. Hermes needs `exec` available for the
+  runtime to offer receipts. Keep shell access restricted to reminder wrappers.
+  Never run calendar helpers through model `exec`. Allow the receipt tools and
+  the provider operations needed to check conflicts, write and read back
+  events, including private properties and colors. Rehearse both Hestia
+  configurations with fixtures before rollout.
+- The operator must supply and test the **read-only** `~/bin/pantheon-plan`
+  helper and the intended label-to-color mapping. This repository does not
+  ship them. The runtime runs that exact executable without a shell, with
+  `verify-label` as its only argument, a five-second timeout and 65,536-byte
+  input and output limits. For example, with a fixture mapping of `work` to
+  `9`, supply this JSON object on stdin.
 
-Read the actual ordered images independently. The pinned processor decodes each member under a pixel limit for validation; the validation thumbnail is never sent. A clear «Добавь в календарь» and legible, unambiguous date, time and event details permit the usual conflict check and `ready` flow without a second blanket confirmation. Ask about only the unclear or conflicting items. Never act solely on a forward or on an incomplete image set.
+  ```json
+  {"calendar":"primary","label":"work","event":{"id":"ev2","summary":"Разбор почты","colorId":"9"}}
+  ```
 
-1. Read the exact current event and check conflicts first. For a recurring
-   occurrence supply its actual `id`, `recurringEventId` and `scope:"occurrence"`.
-   Ask one question for ambiguous events, series changes or unclear scope.
-   Report conflicts with times and options. Use `ask:true` for proposals that
-   require confirmation. For example, each line below is a separate input:
+  Exit zero and return only `{"status":"verified","label":"work","colorId":"9"}`
+  on a positive match. Both strings must exactly match the requested label and
+  the provider's actual color. Missing evidence, a mismatch, invalid output,
+  timeout or helper failure leaves the label unknown. No helper diagnostics
+  should appear in the reply.
+
+### Instructions for Hermes
+
+Use `calendar_receipt` for an original private owner text handed from Zeus by
+`sessions_send` to `agent:main:main` with `timeoutSeconds:0`. Zeus must pass the
+exact Telegram text in `message`, including whitespace, and omit `description`.
+If the text differs or a `sourceSummary` is present, the hand-off can proceed
+without `calendar_receipt`. The runtime checks a short-lived in-memory reference
+to the admitted Telegram message at each call. Restart, expiry after ten
+minutes or revoked access invalidates it.
+The runtime supplies the owner and the **current instruction's** message ID.
+Never pass `owner`, `request`, paths or a quoted message ID. Use the actual
+calendar ID and one stable `item` per change. Keep those IDs on replay.
+
+For [native vision](vision-profiles.md) use `photo_calendar_receipt` with the
+same private state. Inspect the ordered images independently. A clear «Добавь
+в календарь» with unambiguous details permits the usual conflict check and
+`ready` flow. Ask only about unclear or conflicting items. Never act solely on
+a forward or incomplete images. A Reply to a photo uses the current instruction
+ID, including when the quoted photo belongs to an album.
+
+Call the appropriate receipt tool directly or via `dispatch_action` with its bare
+name or `openclaw:core:` prefix and the same `args`. If unavailable, stop before
+writing. For Google Calendar calls via `dispatch_action`, use the tool's
+catalog ID, for example `mcp:google-calendar:google-calendar__list-events`.
+Treat each of the following as a separate step.
+
+1. Read the current calendar and check conflicts for every affected interval
+   in Asia/Tomsk. Resolve the exact event ID, date, duration and occurrence.
+   Ask one question if ambiguous, report conflicting times and offer options.
+   For a recurring occurrence supply its actual `id`, `recurringEventId` and
+   `scope:"occurrence"`. A title alone cannot identify the event.
+   Preserve unrelated fields, private properties and the existing color on
+   moves. Use the reviewed mapping for new labels. Do not guess a color.
+2. Only a **fresh** `prepare` result with `status:"ready"` permits one provider
+   write for that item using its returned `fields`. The helper has already
+   persisted `unknown`. Map `eventId` to the target and ISO times to provider
+   `dateTime` fields with explicit offsets. Include the returned private
+   `pantheonRequest` marker on creates. Never write from a preview, `status`,
+   an earlier `ready`, a missing reply or a new ID chosen to bypass a receipt.
+3. Read each result back on the same calendar. For a create, require exactly
+   one marker match with ID, summary, times and private properties. For a move,
+   check the same ID and new interval. Deletions require the matching
+   cancelled event. Pass the read-back event to `resolve` for that item.
+   Only authoritative rejection permits `rejected:true`.
+   Keep the result unknown after a timeout, lost response or ambiguous
+   readback. Use `status` and its `lookup` for read-only reconciliation.
+   Never replay an uncertain write, even after restart or a new message
+   asking for a check.
+4. For text requests, check each label separately after readback with
+   `verify_label`. Supply the intended label and the observed `id`, `summary`
+   and `colorId`. A verified time change alone says nothing about the label.
+   If the label is unknown, say so and avoid another write.
+
+For example, the first message asks to create «Чтение» at 15:00–16:00.
+After checking the date and slot, prepare the first item.
+
+```json
+{"action":"prepare","calendar":"primary","item":"reading","operation":"create","summary":"Чтение","start":"2026-12-24T15:00:00+07:00","end":"2026-12-24T16:00:00+07:00"}
+```
+
+Write once on fresh permission, read back and verify the event and label.
+A second message asks to move that event to 16:00–17:00 and put «Разбор почты»
+in its place. Read the original event again and check the new slot. Use its
+actual ID in place of the example `ev1`.
+
+```json
+{"action":"prepare","calendar":"primary","item":"move","operation":"update","event":{"id":"ev1","start":"2026-12-24T15:00:00+07:00","end":"2026-12-24T16:00:00+07:00"},"change":"move","minutes":60}
+```
+
+Resolve and check the move before creating anything. Recheck the vacated slot
+for conflicts. Always set `dependsOn` to the move item for this create. The
+helper requires a verified move freeing that interval under the same owner,
+calendar and request. On `skipped`, stop. Never drop the dependency to retry.
+
+```json
+{"action":"prepare","calendar":"primary","item":"mail","operation":"create","dependsOn":"move","summary":"Разбор почты","start":"2026-12-24T15:00:00+07:00","end":"2026-12-24T16:00:00+07:00"}
+```
+
+After a permitted create and its own readback and resolution, check its label.
+
+```json
+{"action":"verify_label","calendar":"primary","item":"mail","label":"work","event":{"id":"ev2","summary":"Разбор почты","colorId":"9"}}
+```
+
+Give one direct Russian reply distinguishing each outcome. A skipped create
+is a known outcome even when the move is uncertain.
+
+- «Календарь отклонил перенос события „Чтение“. „Разбор почты“ не добавил, потому что время не освободилось».
+- «Не удалось подтвердить перенос события „Чтение“ на 16:00. „Разбор почты“ не добавил, чтобы не создать накладку».
+- «Перенёс „Чтение“ на 16:00–17:00 и добавил „Разбор почты“ на 15:00–16:00. Метку второго события подтвердить не удалось».
+
+### Operator reference for the local helper
+
+The following examples describe the underlying `pantheon-calendar --state-dir
+/absolute/private/calendar` stdin protocol for isolated checks. They include
+trusted identity fields and additional proposal actions unavailable to the
+model. Never paste them into either receipt tool.
+
+1. Use `ask:true` for proposals that require confirmation. Each line below is
+   a separate input.
 
    ```json
    {"action":"prepare","owner":"123","calendar":"primary","request":"m42","item":"a","operation":"update","event":{"id":"ev1","start":"2026-12-19T15:00:00+07:00","end":"2026-12-19T16:00:00+07:00"},"change":"move","minutes":30,"ask":true}
@@ -177,33 +291,20 @@ Read the actual ordered images independently. The pinned processor decodes each 
    Reconcile first by read-only lookup and `resolve` (step 3). Preserve
    `verified` or `failed` results. Never promise cancellation or undo a write.
 
-2. Only a **fresh** `status:"ready"` permits one write using `fields`. `proposal`,
-   `target`, `lookup` and `followup` previews are never write permission. The
-   helper persists `unknown` before returning `ready`. Map `eventId` to the
-   API target and ISO times into the provider's `dateTime` fields. Preserve
-   unrelated fields. Updates also accept explicit `start` and `end`. For
-   `operation:"delete"` supply the current event. For `operation:"create"` use
-   `start`, `end`, `summary` and include the returned private `pantheonRequest`
-   marker in the new event. Preserve existing private properties. Use explicit
-   UTC offsets; output is Asia/Tomsk. Moves preserve duration. For «потом» use
-   `followup` with `change:"after"` and the duration in minutes on a verified
-   item. Use a fresh `prepare` for a new owner instruction based on a preview.
+2. Only fresh `ready` permits one write. Never write from `proposal`, `target`,
+   `lookup` or `followup` previews. Updates accept explicit `start` and `end`.
+   Moves preserve duration. For `operation:"delete"` supply the current event.
+   For «потом» use `followup` with `change:"after"` and the duration in minutes
+   on a verified item. Use a fresh `prepare` for a new owner instruction based
+   on a preview.
 
-3. Check each outcome separately, using the provider response or an authoritative
-   read-back on the same calendar. Verify labels separately via `pantheon-plan`.
+3. Check the receipt and reconcile with authoritative readback from the same
+   calendar. Never replay the write.
 
    ```json
    {"action":"status","owner":"123","calendar":"primary","request":"m42","item":"a"}
    {"action":"resolve","owner":"123","calendar":"primary","request":"m42","item":"a","event":{"id":"ev1","start":{"dateTime":"2026-12-19T15:00:00+07:00"},"end":{"dateTime":"2026-12-19T15:30:00+07:00"}}}
    ```
-
-   For creates, require exactly one match by marker, with returned ID, summary,
-   times and private properties. Deletions require the matching cancelled event.
-   Pass `rejected:true` only for authoritative rejection. On a timeout, lost
-   hand-off, nonzero exit, missing marker, multiple matches or incomplete data,
-   keep the outcome unknown. Use `status` and its `lookup` for read-only
-   reconciliation; never replay the write. In a useful owner-facing result,
-   distinguish verified, failed and unknown items.
 
 ### Shared calendar endpoint (passive)
 

@@ -1,5 +1,5 @@
 import type {TrustedTurn} from './contracts.ts';
-import type {Evidence} from './research.ts';
+import type {Evidence,Source} from './research.ts';
 
 // Editorial suggestions only. No provider, rating, venue or availability data.
 const films=[
@@ -92,13 +92,28 @@ function rows(text:string){
   return result;
 }
 
-function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evidence?:Evidence){
+// Keep the full batch local to this lookup. Tool JSON exposes only Zeus's citations.
+const openedPages=Symbol('opened film pages');
+type FilmEvidence=Evidence & {[openedPages]?:Set<Source>};
+export function filmEvidence(evidence:Evidence,opened:Set<Source>):FilmEvidence{
+  return {...evidence,[openedPages]:opened};
+}
+
+// Compare both date and hour spellings accepted by the screening parser.
+const comparable=(text:string)=>normalize(text).replace(/(\d\d)\.(\d\d)\.(\d{4})(?= «)/gu,'$3-$2-$1')
+  .replace(/ в (\d):/gu,' в 0$1:');
+
+function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evidence?:FilmEvidence){
   if(!evidence)return;
+  const pages:{source:Source;lines:string[]}[]=[],uncertain:string[]=[];
   // research.cited slices these fields without a truncation flag. At the
   // caps we cannot rule out a missing qualifier after a complete-looking row.
-  const pages=evidence.sources.map(source=>({source,lines:rows(source.snippet)}));
-  if(pages.some(({source,lines})=>source.title.length>=200||source.snippet.length>=800||
-      !heading.test(normalize(source.title))||!lines.length))return;
+  for(const source of evidence[openedPages]??evidence.sources){
+    const lines=source.title.length<200&&source.snippet.length<800&&heading.test(normalize(source.title))?
+      rows(source.snippet):[];
+    if(!lines.length)uncertain.push(comparable(source.snippet));
+    else if(evidence.sources.includes(source))pages.push({source,lines:lines.map(normalize)});
+  }
   // Require the same complete cinema listing in the answer and a cited page.
   for(const line of rows(evidence.answer)){
     const text=normalize(line);
@@ -113,7 +128,11 @@ function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evid
     // Round-trip to reject impossible dates that Date rolls into the next month.
     if(new Date(iso).toJSON()?.slice(0,10)!==iso)continue;
     if((day&&iso!==day)||iso+' '+time<=requestedAt)continue;
-    const page=pages.find(p=>p.lines.some(row=>normalize(row)===text));
+    // Another opened copy may qualify this exact row even when Zeus omitted
+    // it from the citations. Such a copy can veto a match, never establish one.
+    const row=comparable(text).replace(/\.$/u,'');
+    if(uncertain.some(snippet=>snippet.includes(row)))continue;
+    const page=pages.find(p=>p.lines.includes(text));
     if(page)return {line:line.trim(),title,source:page.source};
   }
 }

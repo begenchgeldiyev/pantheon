@@ -230,6 +230,44 @@ test('whole rows survive whitespace flattening in cited pages',async()=>{
 });
 
 const citedRow=screening('Амели','21:02');
+test.each([url+'#hall','https://cinema.example.org/poster'])('an uncited cancellation at %s blocks the same screening in either order',async link=>{
+  const {begin}=await fixture();
+  const listed={title:'Афиша',url,snippet:citedRow};
+  const cancelled={...listed,url:link,snippet:citedRow+' Сеанс отменён'};
+  for(const pages of [[listed,cancelled],[cancelled,listed]]){
+    const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[pages.indexOf(listed)]},
+      guard.sourcesFor(pages,'opened')));
+    expect(await turn.call()).toBe('ok');
+    expect(await turn.end()).toBe('Не могу подтвердить сеансы после 20:00.');
+  }
+});
+
+test('a cancellation with the other supported date format leaves the next screening available',async()=>{
+  const {begin}=await fixture();
+  const next=screening('Амели','21:05');
+  const answer=citedRow+'\n'+next;
+  const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer,citations:[0]},guard.sourcesFor([
+    {title:'Афиша',url,snippet:answer},
+    {title:'Сеансы отменены',url:url+'/changes',snippet:screening('Амели','21:02','2027-01-01')},
+  ],'opened')));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('По афише\n'+next+'\n'+url);
+});
+
+test('only a matching cited page can establish a screening and unrelated cancellations do not veto it',async()=>{
+  const {begin}=await fixture();
+  const pages=[{title:'Афиша',url,snippet:citedRow},
+    {title:'Афиша',url:url+'#other',snippet:screening('Амели','21:05')+'\nСеанс отменён'},
+    {title:'Афиша',url:url+'/next',snippet:screening('Дюна','21:02')}];
+  for(const citations of [[2],[2,0]]){
+    const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations},
+      guard.sourcesFor(pages,'opened')));
+    expect(await turn.call()).toBe('ok');
+    expect(await turn.end()).toBe(citations.includes(0)?'По афише\n'+citedRow+'\n'+url:
+      'Не могу подтвердить сеансы после 20:00.');
+  }
+});
+
 test('Groq cannot verify screenings across missing lines or discarded pages',async()=>{
   // Expose the deployed parser in a disposable copy without calling a provider.
   const dir=mkdtempSync(join(tmpdir(),'film-pages-'));

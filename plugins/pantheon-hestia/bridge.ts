@@ -9,7 +9,8 @@ import {calendarIntent,Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
-import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,matchedNames,questionTerms,type Guard,type PublicCriteria,type Research} from './research.ts';
+import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,matchedNames,questionTerms,type Guard,type PublicCriteria,type Research,type Source as ResearchSource} from './research.ts';
+import {filmEvidence} from './films.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
 import {FlightDrafts} from './flight-drafts.ts';
 import type {Providers,Rule} from './providers.ts';
@@ -345,7 +346,7 @@ export class Bridge {
       // Link ranking and search snippets also use sourcesFor. Only the page
       // readers mark opened sources, and citations retain their object identity.
       const guard:Guard={current,signal,citedAnswer,sourcesFor};
-      const opened=!flight&&criteria.kind==='film'?new Set<object>():undefined;
+      const opened=!flight&&criteria.kind==='film'?new Set<ResearchSource>():undefined;
       if(opened)guard.sourcesFor=(rows,provenance)=>{
         const sources=sourcesFor(rows);
         // Deduplication or source limits can hide a cancellation. Skip holes
@@ -356,7 +357,9 @@ export class Bridge {
       };
       try {
         const found=await Promise.race([research(query,guard),deadline.promise]);
-        if(!opened||(found?.sources.length&&found.sources.every(source=>opened.has(source))))evidence=found;
+        if(!opened)evidence=found;
+        else if(found?.sources.length&&found.sources.every(source=>opened.has(source)))
+          evidence=filmEvidence(found,opened);
       }
       catch { /* No fallback, even for a transient provider failure. */ }
       finally {signal.removeEventListener('abort',cancel)}

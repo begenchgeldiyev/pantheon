@@ -1,4 +1,4 @@
-# AGENTS.md — Hermes
+# AGENTS.md — Hermes-style template for a non-owner's agent
 
 ## Identity
 

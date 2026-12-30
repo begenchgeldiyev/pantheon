@@ -196,6 +196,6 @@ _Avoid_: live copy, credential store
 ## Naming hazards
 
 - `main` is the agent id of Hermes, not the git branch. Say which one you mean.
-- `workspace-template/` is the persona for a *non-owner* user's agent, not Hermes and not the owner's live workspace. Its current header still says Hermes (issue #3).
+- `workspace-template/` is a Hermes-style template for a *non-owner* user's own agent. The owner's Hermes (`main`) is a separate agent whose live workspace is outside this repository.
 - `god` is the household role, even though `gods/seneca/IDENTITY.md` calls Seneca mortal; the directory marks the role, not a claim of divinity (issue #4).
 - `submitted` (a stage) and `sent` (a delivery status) are different receipts; neither proves the owner read anything.

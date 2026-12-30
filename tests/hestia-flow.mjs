@@ -908,6 +908,74 @@ test('staged research and watch isolation',async t=>{
   assert.equal(readFileSync(process.env.PANTHEON_PROFILE_FILE,'utf8'),snapshot);
 });
 
+test('shopping.list reconciles both participants’ dinner updates without recording planned purchases',async t=>{
+  const {gateway,requests,incoming,toolFor,sent}=await stagedGateway(t);
+  const fetch=t.mock.method(globalThis,'fetch',assert.fail);
+  async function begin(id,actor,text,topic=34){
+    const count=requests.length;
+    await incoming('test',update(id,text,actor,topic));await gateway.idle();
+    assert.equal(requests.length,count+1);
+    const {sessionKey,idempotencyKey:runId,message,extraSystemPrompt}=requests[count];
+    assert.equal(sessionKey,`agent:hestia:telegram:group:-100111:topic:${topic}`);
+    const input=JSON.parse(message);
+    assert.deepEqual([input.actor,input.text],[String(actor),text]);
+    assert.match(extraSystemPrompt,/shopping\.list/);
+    const ctx={sessionKey,runId,agentId:'hestia'};
+    assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:message}]}));
+    let tool;
+    return {
+      async call(op,args={}){
+        tool??=await toolFor(ctx);
+        const result=JSON.parse((await tool.execute(crypto.randomUUID(),{op,args})).content[0].text);
+        assert.equal(result.status,'ok',op);
+        return result.data;
+      },
+      end:content=>gateway.end({success:true,runId,messages:[{role:'assistant',content}]},ctx),
+    };
+  }
+  // The simulated model chooses the current recipe, interprets updates and decides
+  // when to stay quiet. The installed tool computes every list from those inputs.
+  const quiet=async(id,actor,text)=>(await begin(id,actor,text)).end('NO_REPLY');
+  const question='Что в итоге купить?';
+  async function list(id,actor,args,text=question,topic=34){
+    const turn=await begin(id,actor,text,topic);
+    const data=await turn.call('shopping.list',args);
+    await turn.end(JSON.stringify(data));
+    return data;
+  }
+  await quiet(250,11,'Для пасты нужны макароны, томаты и сыр');
+  await quiet(251,11,'Макароны дома есть');
+  await quiet(252,22,'Возьми только томаты и маленькую упаковку сыра');
+  assert.deepEqual(sent,[]);
+  const ingredients=[{name:'макароны'},{name:'томаты'},{name:'сыр'}];
+  const updates=[{name:'макароны',covered:true},{name:'сыр',quantity:'маленькая упаковка'}];
+  const first=await list(253,11,{ingredients,updates});
+  assert.deepEqual(first,{required:[{name:'томаты'},{name:'сыр',quantity:'маленькая упаковка'}],optional:[]});
+  await incoming('test',update(253,question));await gateway.idle();
+  assert.equal(requests.length,4);
+  assert.deepEqual(await list(254,22,{ingredients,updates}),first);
+  await quiet(255,11,'Сыр уже взял');
+  assert.deepEqual(await list(256,22,{ingredients,updates:[...updates,{name:'сыр',covered:true}]}),
+    {required:[{name:'томаты'}],optional:[]});
+  assert.deepEqual(await list(257,11,{ingredients:[{name:'макароны'}]},'Для супа нужны макароны. Что купить?',1),
+    {required:[{name:'макароны'}],optional:[]});
+  assert.deepEqual(await list(258,22,{ingredients:[{name:'яйца'},{name:'зелень',optional:true}]},
+    'Вместо пасты омлет из яиц, зелень по желанию. Что купить?'),
+    {required:[{name:'яйца'}],optional:[{name:'зелень'}]});
+  assert.deepEqual(sent.map(({target})=>[target.message,target.topic]),
+    [['253','34'],['254','34'],['256','34'],['257','general'],['258','34']]);
+  assert.equal(fetch.mock.callCount(),0);
+
+  const purchase=await begin(259,11,'24 декабря 2026 за сыр заплатил 150 ₽');
+  assert.deepEqual((await purchase.call('context')).facts,[]);
+  for(const op of ['budget.list','reminder.list'])assert.deepEqual((await purchase.call(op)).items,[]);
+  const expense={date:'2026-12-24',currency:'RUB',amount:'150',purpose:'сыр',category:'еда',completed:true,payer:'11'};
+  const saved=await purchase.call('budget.add',expense);
+  assert.deepEqual(await purchase.call('budget.add',expense),saved);
+  assert.equal((await purchase.call('budget.totals')).kopecks,15000);
+  await purchase.end('NO_REPLY');
+});
+
 test('dinner follow-up produces one receipted photo in the same topic; misses remain text',async t=>{
   const states=[];
   const {gateway,requests,sent,incoming,toolFor}=await stagedGateway(t,false,(origin,emoji)=>states.push([origin.message,emoji]));

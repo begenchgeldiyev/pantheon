@@ -179,6 +179,23 @@ test('calendar conflict: a reminder first cannot escape the calendar decision or
   expect(f.writes).toHaveLength(1);
 });
 
+test('calendar conflict: a second sentence naming the reminder belongs to the proposed event',async()=>{
+  const f=await fixture(conflict(0));
+  const turn=await f.admit('Запланируй прогулку завтра с 18:00 до 19:00. Напоминание за час.');
+  expect((await f.remind(turn)).status).toBe('denied');
+  await f.bridge.invoke(turn,'calendar.busy',{start,end:walk.end});
+  expect(f.bridge.calendarReply(turn)).toMatch(/18:00.*19:00.*Занято.*18:30.*Событие.*Напоминание/);
+  expect(f.writes).toHaveLength(0);
+  expect((await f.plan(turn)).status).toBe('clarify');
+  expect(f.questions[0]).toMatch(/17:30.*18:30.*19:30/);
+  expect(f.bridge.calendarReply(turn)).toBe('');
+  expect(f.writes.map(c=>c.args)).toEqual([walk]);
+  const yes=await f.admit('да');
+  expect(await f.proposal(yes)).toEqual({op:'calendar.create',args:shifted(1800)});
+  expect((await f.plan(yes,shifted(1800))).status).toBe('ok');
+  expect(f.writes[1].args).toEqual({...shifted(1800),originalAt:manual.at});
+});
+
 test('calendar conflict: guard checks every calendar instruction regardless of order and punctuation',async()=>{
   const f=await fixture();
   for(const text of [
@@ -196,6 +213,10 @@ test('calendar conflict: guard checks every calendar instruction regardless of o
     'Сдвинь прогулку на час и поставь на 17:00 напоминание',
     'Перенеси прогулку с напоминанием на завтра',
     'Запланируй прогулку и напоминание за час',
+    'Запланируй прогулку завтра с 18:00 до 19:00! Напоминание за час.',
+    'Перенеси прогулку на 18:00; напоминание в 17:00',
+    'Запиши прогулку на 15.02.2035 в 18:00… Напоминание за час.',
+    'Добавь прогулку завтра в 18:00\nНапоминание за час',
   ]){
     const turn=await f.admit(text);
     for(const op of ['reminder.create','reminder.change','reminder.cancel','reminder.rules'] as const)
@@ -203,6 +224,26 @@ test('calendar conflict: guard checks every calendar instruction regardless of o
     await f.bridge.invoke(turn,'calendar.busy',{start,end:walk.end});
     expect(f.bridge.calendarReply(turn),text).toMatch(/Занято.*Событие.*Напоминание/);
   }
+});
+
+test('calendar conflict: punctuation within a reminder instruction cannot authorize a calendar write',async()=>{
+  const f=await fixture();
+  for(const text of [
+    'Поставь на 15.02.2035 в 17:00 напоминание о прогулке.',
+    'Поставь на 15 февраля 2035 г. в 17:00 напоминание о прогулке.',
+    'Поставь на завтра в 17 ч. напоминание о прогулке.',
+    'Поставь, пожалуйста, на завтра, 15 февраля, напоминание о прогулке!',
+    'Поставь на завтра в 17:00 — напоминание о прогулке.',
+    'Запиши расход на чай. Напоминание купить молоко в 17:00.',
+    'Напоминание о прогулке в 17:00. За час до начала.',
+  ]){
+    const turn=await f.admit(text);
+    await f.bridge.invoke(turn,'calendar.busy',{start,end:walk.end});
+    expect(f.bridge.calendarReply(turn),text).toBeUndefined();
+    expect((await f.remind(turn)).status,text).toBe('ok');
+    expect((await f.plan(turn)).status,text).toBe('denied');
+  }
+  expect(f.writes).toHaveLength(0);
 });
 
 test('calendar conflict: standalone reminder instructions keep their own reply and invalidate pending offers',async()=>{

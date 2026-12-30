@@ -823,6 +823,16 @@ test('calendar conflict: the requester accepts 18:30 and the one-hour reminder f
   assert.doesNotMatch(answer,/17:00/);
 });
 
+test('calendar conflict: a second sentence about a reminder still belongs to the walk',async t=>{
+  const {begin,plan,offer,agree}=await walkDialogue(t);
+  const turn=await begin('Запланируй прогулку завтра с 18:00 до 19:00. Напоминание за час.');
+  assert.equal((await turn.call('reminder.create',{text:plan.title,at:plan.start-3600})).status,'denied');
+  assert.deepEqual(await turn.reminders(),[]);
+  assert.match(await offer(turn),/17:30/);
+  const yes=await agree();
+  assert.deepEqual(await yes.reminders(),[]);
+});
+
 test('calendar conflict: a fixed 17:00 reminder stays fixed when the walk moves',async t=>{
   const {offer,agree,confirm}=await walkDialogue(t,{fixed:true});
   assert.match(await offer(),/17:00/);

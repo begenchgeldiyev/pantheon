@@ -24,7 +24,9 @@ const cancel=/^(?:гестия[,! ]+)?(?:отмени|удали)\s/iu;
 const remind=/^напомни(?:\s|$)/iu;
 const reminderObject=/(?<!\p{L})напоминани[еяй](?!\p{L})/iu;
 const otherObject=/^(?:в\s+)?(?:расходы?|покупку|трату|бюджет|память|список|заметку|наблюдение)(?!\p{L})/iu;
-const separator=/(?<=[,;.!?…—–\n])\s*|(?<=:|\s(?:и|а|затем|потом|также|ещ[её]))\s+/iu;
+// Keep dots inside numeric dates and after single-letter units (г., ч.).
+const sentenceEnd=/(?:[;!?…\n]|(?<!\s\p{L})\.(?!\d))\s*/u;
+const separator=/(?<=[,—–])\s*|(?<=:|\s(?:и|а|затем|потом|также|ещ[её]))\s+/iu;
 // Keep in sync with the single-offset defaults in hestia_jobs.py.
 const defaultOffsets=new Map([['cinema',3600],['restaurant',7200],['task',0]]);
 const clarify:Result={status:'clarify',data:{}};
@@ -34,12 +36,16 @@ const ambiguous='Нашла несколько подходящих напоми
 const unknown='Не удалось подтвердить запись события. Статус напоминания пока неизвестен.';
 const day=86400;
 
-// Scope a reminder object to its own instruction. Dates, recipients and polite
-// inserts may precede the object, and another instruction may follow it.
+// A new sentence can name a reminder without repeating a verb. Within one
+// sentence, keep dates, recipients and polite inserts with their instruction.
 // This guard does not grant permission to write a calendar event.
 function scheduling(text:string,includeCancel=false){
+  return text.split(sentenceEnd).some(sentence=>schedulesEvent(sentence,includeCancel));
+}
+
+function schedulesEvent(sentence:string,includeCancel:boolean){
   const clauses:string[]=[];
-  for(const fragment of text.split(separator)){
+  for(const fragment of sentence.split(separator)){
     const part=fragment.replace(/,$/,' ');
     if(!clauses.length || [request,move,cancel,agreement,remind].some(verb=>verb.test(part)))clauses.push(part);
     else clauses[clauses.length-1]+=' '+part;

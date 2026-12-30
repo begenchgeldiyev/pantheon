@@ -25,6 +25,7 @@ for (const kind of ['text', 'voice']) {
   test.each([
     { text: 'Верни встречу на 15:00' },
     { text: 'Купил билеты, добавь в календарь' },
+    { text: 'Купил подписку на журнал, добавь в расходы' },
     { text: 'Используй то же время' },
     { text: 'Верни Kimi', extra: { quote: { text: 'Верни Kimi' } } },
     { text: 'Верни Kimi', extra: { forward_origin: {} } },

@@ -48,6 +48,7 @@ function usage(s:State,id:string) {
 }
 const equal = (a:string,b:string) => a.toLowerCase()===b.toLowerCase();
 const identifier = (s:string) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(s) && !Object.hasOwn(Object.prototype,s);
+const connectionName = /^[\p{L}\d ._+-]{1,48}$/u;
 
 function readPrivate(file:string) {
   const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
@@ -72,7 +73,7 @@ function publish(file:string,s:State) {
 function validate(rows:Connection[]) {
   const ids=new Set(), aliases=new Set();
   for (const row of rows) {
-    if (!identifier(row.id) || !identifier(row.generation) || ids.has(row.id) || !/^[\p{L}\d ._+-]{1,48}$/u.test(row.name)) throw Error();
+    if (!identifier(row.id) || !identifier(row.generation) || ids.has(row.id) || !connectionName.test(row.name)) throw Error();
     ids.add(row.id);
     for (const m of row.models) {
       if (!identifier(m.provider) || !identifier(m.model) || !/^pantheon-[a-z0-9.-]{1,90}$/.test(m.route) || aliases.has(m.route)) throw Error();
@@ -105,6 +106,13 @@ function report(s:State,rows:Connection[],raw:string) {
   return lines;
 }
 
+function standaloneName(name:string) {
+  if(!connectionName.test(name))return false;
+  // Allow punctuation inside a label, but leave extra clauses to the conversation.
+  return name.split(' ').every(word=>/^[\p{L}\d]+(?:[._+-][\p{L}\d]+)*\+*$/u.test(word) &&
+    !/^(и|а|но|или|чтобы|для|на|в|во|из|с|со|к|по|потом|затем)$/.test(word));
+}
+
 function parse(text:string) {
   const cmd=text.trim().toLowerCase().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
   if (/^(лимиты|лимиьы|лимиы|kbvbns|\/limits|покажи лимиты)$/.test(cmd)) return {op:'limits',arg:''};
@@ -115,7 +123,11 @@ function parse(text:string) {
   const bare=cmd.match(/^(верни|(?:я )?купил|используй) (.+)$/);
   if(bare) {
     const [,verb,arg]=bare;
-    if(arg==='подписку' || arg.startsWith('подписку '))return {op:'clarify',arg};
+    const subscription=arg.match(/^подписку(?: (?:на )?(.+))?$/);
+    if(subscription) {
+      if(/[\r\n\u2028\u2029]/.test(text.trim()) || (subscription[1] && !standaloneName(subscription[1])))return;
+      return {op:'clarify',arg};
+    }
     const op=verb==='верни'?'track':verb==='используй'?'switch':'buy';
     return {op,arg,cmd,bare:true};
   }

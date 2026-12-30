@@ -25,17 +25,22 @@ function fixture(t:()=>void = ()=>{}) {
   return {run,read,rows,prompts,owner,make,file,restart(){controls=make();},cleanup(){rmSync(dir,{recursive:true});}};
 }
 
-for(const state of ['ready','locked','blocked']) {
+for(const state of ['ready','locked','blocked','switching']) {
   test(`ordinary requests and partial control targets pass through when ${state}`,async()=>{
     let calls=0; const f=fixture(()=>calls++);
     try {
       if(state==='locked')writeFileSync(f.file+'.lock','');
-      if(state==='blocked')writeFileSync(f.file,JSON.stringify({...f.read(),blocked:true}));
+      if(state==='blocked'||state==='switching')writeFileSync(f.file,JSON.stringify({...f.read(),[state]:true}));
       const before=readFileSync(f.file,'utf8');
       for(const text of [
         'Верни встречу на 15:00','Купил билеты, добавь в календарь','Используй то же время',
         'Я купил кофе','Верни Kimi в список гостей','Купил OpenCode Go и билеты',
         'Используй GPT Personal для письма','Используй Astra 6.3 medium для отчёта',
+        'Купил подписку на журнал, добавь в расходы','Я купил подписку Nova и запиши в расходы',
+        'Верни подписку Kimi. Напомни завтра.','Используй подписку GPT Team для отчёта',
+        'КУПИЛ ПОДПИСКУ NOVA И БИЛЕТЫ','Купил подписку Nova\nНапомни',
+        'Купил подписку на яндекс плюс и ещё одну','Верни подписку Nova в список',
+        'Используй подписку на Nova для отчёта','Купил подписку Nova. Запиши',
       ])expect(await f.run(text),text).toBeUndefined();
       expect(readFileSync(f.file,'utf8')).toBe(before);
       expect(f.prompts).toEqual([]);
@@ -70,7 +75,9 @@ test('disconnected and explicit unknown subscriptions get guidance without selec
     f.rows.splice(2);
     const before=f.read();
     for(const text of ['Купил OpenCode Go','Верни Kimi','Я купил подписку Nova',
-      'Верни подписку Nova','Используй подписку gpt-6.3-astra']) {
+      'Верни подписку Nova','Используй подписку gpt-6.3-astra','Используй подписку medium',
+      'Купил подписку nova pro plus!','Я купил подписку Яндекс Плюс','Верни подписку',
+      'купил подписку яндекс плюс','Купил подписку на Nova','я купил подписку на яндекс плюс']) {
       const reply=await f.run(text);
       expect(reply,text).toMatch(/подключ|подписк|авторизац/i);
       expect(reply).not.toMatch(/(?:пришли|введи|укажи) (?:ключ|токен|пароль)/i);

@@ -138,7 +138,7 @@ HTTPS links in the originating topic. Verification failure while authorized:
 explains that prices could not be verified and suggests a carrier or fare search
 site. This is not a second lookup. A revoked turn stays silent.
 
-For [additional public names](adr/0017-one-time-public-names.md), stage the
+For [additional public names](adr/0018-one-time-public-names.md), stage the
 following public snapshots separately from the repository. Save the Travelpayouts
 Russian [countries](https://api.travelpayouts.com/data/ru/countries.json),
 [cities](https://api.travelpayouts.com/data/ru/cities.json) and

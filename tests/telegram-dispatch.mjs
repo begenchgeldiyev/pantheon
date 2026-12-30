@@ -1,5 +1,5 @@
 // Disposable patched OpenClaw only. Drive its actual Telegram admission and gateway dispatcher.
-import {registerHooks} from 'node:module';
+import {createRequire,registerHooks} from 'node:module';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
@@ -25,6 +25,18 @@ registerHooks({
       return {...result,source:String(result.source)+'\nexport { completeEmbeddedRun, resolveEmbeddedRunTerminalTimeout };'};
     if(url.endsWith('/'+filename('transport-status-DiKPKDxR.mjs')))
       return {...result,source:String(result.source)+'\nexport { createTelegramCallbackRouter };'};
+    // Keep native tool and queue preparation. Replace only the transport
+    // boundaries so no message action opens a gateway connection.
+    if(december && url.endsWith('/route-reply-T6z4XRpg.mjs'))
+      return {...result,source:String(result.source).replace('=await messageRuntimeLoader.load();',
+        '=globalThis.fixtureQueuedTelegram??await messageRuntimeLoader.load();')};
+    if(december && url.endsWith('/message-action-runner-DstLiQFF.mjs'))
+      return {...result,source:String(result.source).replace('const{callGatewayLeastPrivilege:d}=await loadMessageGatewayRuntime();',
+        'const d=globalThis.fixtureTelegramGateway;')};
+    if(december && url.endsWith('/openclaw-tools-D0iswJkw.mjs'))
+      return {...result,source:String(result.source)+'\nexport { createMessageTool };'};
+    if(december && url.endsWith('/send-C1UedaRS.mjs'))
+      return {...result,source:String(result.source)+'\nexport { createGatewayInflightFailure };'};
     if(december && url.endsWith('/sessions-spawn-tool-DYaaV6rE.mjs'))
       return {...result,source:String(result.source).replace('function createSessionsSendTool(e){',
         'function createSessionsSendTool(e){e={callGateway:globalThis.fixtureGateway,...e};')};
@@ -34,7 +46,7 @@ registerHooks({
     return result;
   },
   resolve(spec,context,next) {
-    return next(['./controls','./notes'].includes(spec) && context.parentURL?.endsWith('/pantheon-dialogue/index.ts') ? spec+'.ts' : spec,context);
+    return next(['./controls','./notes','./voice'].includes(spec) && context.parentURL?.endsWith('/pantheon-dialogue/index.ts') ? spec+'.ts' : spec,context);
   },
 });
 const {buildTelegramMessageContext,y:synthetic,telegramSessionStoreRuntime}=await load('bot-message-B569oFnK.mjs');
@@ -45,7 +57,7 @@ const {n:dispatch}=await load('dispatch-from-config-iu2vUte6.mjs');
 const {a:initialize}=await load('hook-runner-global-BPBF8O1X.mjs');
 const {C:activate}=await load('runtime-DbAbpcIy.mjs');
 const {t:empty}=await load('registry-empty-mS6HujHb.mjs');
-const {Dialogue}=await import('../plugins/pantheon-dialogue/index.ts');
+const {Dialogue,default:dialogue}=await import('../plugins/pantheon-dialogue/index.ts');
 const {r:setRuntime}=await load('runtime-DafGL1dY.mjs');
 const {t:createRuntime}=await load('runtime-D5-O49JR.mjs');
 const {prepareReplyAgentPayloads,resolveFollowupDeliveryDecision,resolveFollowupCompletion,handleReplyAgentRunError,handleAgentExecutionError}=await load('agent-runner-run-3xhrTB12.mjs');
@@ -365,6 +377,16 @@ test('steered requests follow the busy specialist through fallback to final sett
   assert.deepEqual(states.slice(2),[[1,''],[2,'']]);
 });
 
+function telegramContext(cfg,bot) {
+  return async(message,allMedia=[],opts={},replyMedia=[])=> buildTelegramMessageContext({
+    primaryCtx:synthetic({message,update:{update_id:message.message_id,message},me:{id:999,username:'fixture'},getFile(){}},normalizeForum(message,false)),
+    replyMedia,replyChain:replyMedia.map(m=>({messageId:String(message.reply_to_message.message_id),senderId:'123',sender:'Test',body:'quoted text',mediaPath:m.path,mediaKind:m.kind,mediaType:m.contentType})),
+    allMedia,storeAllowFrom:[],options:{spooledReplay:true,ingressBuffer:'inbound-debounce',...opts},cfg,bot,sessionRuntime,
+    account:{accountId:'default',config:cfg.channels.telegram},dmPolicy:'allowlist',allowFrom:cfg.channels.telegram.allowFrom,groupAllowFrom:[],
+    historyLimit:0,dmHistoryLimit:0,ackReactionScope:'off',logger:console,resolveGroupActivation:async()=>false,
+    resolveGroupRequireMention:()=>false,resolveTelegramGroupConfig:()=>({}),sendChatActionHandler:{sendChatAction:async()=>{}}});
+}
+
 test('spooled owner controls, Telegram Reply through all three agents and calendar deduplication',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'gateway-'));
   t.after(()=>{delete process.env.PANTHEON_PROFILE_FILE;rmSync(dir,{recursive:true,force:true});});
@@ -404,13 +426,7 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const bot={api:{getChat:async()=>({}),answerCallbackQuery:async()=>true,editMessageReplyMarkup:async()=>true,
     async sendPhoto(chat,file,options){pictures.push({chat,file,options});return {chat:{id:chat},message_id:901,photo:[{}]};},
     async sendMessage(id,text,opts){assert.equal(id,123);if(opts?.reply_markup)prompts.push(opts.reply_markup.inline_keyboard);else responses.push(text);return {message_id:55};}}};
-  const context=async(message,allMedia=[],opts={},replyMedia=[])=> buildTelegramMessageContext({
-    primaryCtx:synthetic({message,update:{update_id:message.message_id,message},me:{id:999,username:'fixture'},getFile(){}},normalizeForum(message,false)),
-    replyMedia,replyChain:replyMedia.map(m=>({messageId:String(message.reply_to_message.message_id),senderId:'123',sender:'Test',body:'quoted text',mediaPath:m.path,mediaKind:m.kind,mediaType:m.contentType})),
-    allMedia,storeAllowFrom:[],options:{spooledReplay:true,ingressBuffer:'inbound-debounce',...opts},cfg,bot,sessionRuntime,
-    account:{accountId:'default',config:cfg.channels.telegram},dmPolicy:'allowlist',allowFrom:['123'],groupAllowFrom:[],
-    historyLimit:0,dmHistoryLimit:0,ackReactionScope:'off',logger:console,resolveGroupActivation:async()=>false,
-    resolveGroupRequireMention:()=>false,resolveTelegramGroupConfig:()=>({}),sendChatActionHandler:{sendChatAction:async()=>{}}});
+  const context=telegramContext(cfg,bot);
   const ingress=async(...args)=>(await context(...args)).ctxPayload;
   const states=[];
   bot.api.setMessageReaction=async(chat,id,parts)=>{states.push([chat,id,parts[0]?.emoji??'']);return true};
@@ -817,4 +833,422 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   rmSync(path);
   const missing=await ingress({...message,message_id:102,text:'Добавь в календарь',reply_to_message:upload});
   assert.deepEqual(missing[telegramPhotoInput].factIndexes,[]);
+});
+
+// Reserve Telegram message IDs 45000–45999 for reply format. Native deduplication
+// spans fixtures that share the same private chat, including the calendar tests.
+async function replyFormatFixture(t,failSpeech) {
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');
+  const {i:mediaTmp}=await load('tmp-openclaw-dir-DzGWtJB-.mjs');
+  const home=mkdtempSync(join(mediaTmp(),'format-')),previous=process.env.HOME;
+  const key=Symbol.for('pantheon.telegram.reply-format');
+  process.env.HOME=home;
+  t.after(()=>{
+    process.env.HOME=previous;delete globalThis[key];clear();activate(empty());initialize(empty());
+    rmSync(home,{recursive:true,force:true});
+  });
+  mkdirSync(join(home,'bin/remind-impl'),{recursive:true});
+  writeFileSync(join(home,'bin/remind-impl/owner-chat'),'123\n',{mode:0o600});
+  const audioPath=join(home,'fixture.ogg');
+  writeFileSync(audioPath,'OggS fixture');
+  const speech=[];
+  const account='default';
+  const cfg={commands:{ownerAllowFrom:['telegram:123']},agents:{entries:{zeus:{default:true},main:{},seneca:{}}},
+    bindings:[{agentId:'zeus',match:{channel:'telegram',peer:{kind:'direct',id:'123'}}}],
+    session:{dmScope:'main'},channels:{telegram:{allowFrom:['123','321'],dmPolicy:'allowlist'}},
+    plugins:{entries:{'pantheon-dialogue':{enabled:true,config:{account}}}}};
+  setConfig(cfg);
+  const registry=empty();
+  const channel={id:'telegram',meta:{},config:{listAccountIds:()=>[account],resolveAccount:()=>({accountId:account})},
+    capabilities:{chatTypes:['direct']},messaging:{targetResolver:{looksLikeId:()=>true}},
+    outbound:{deliveryMode:'direct',sendText:assert.fail,sendMedia:assert.fail},
+    actions:{resolveExecutionMode:()=>'gateway',handleAction:assert.fail,
+      describeMessageTool:()=>({actions:['send'],capabilities:[],schema:null})}};
+  registry.channels.push({plugin:channel});
+  dialogue.register({config:cfg,pluginConfig:{account},runtime:{tts:{async textToSpeech(input){
+    speech.push(input);
+    return failSpeech()?{success:false}:{success:true,audioPath,voiceCompatible:true,audioAsVoice:true,target:'voice-note'};
+  }}},on(hookName,handler){registry.typedHooks.push({pluginId:'pantheon-dialogue',hookName,handler});}});
+  activate(registry);initialize(registry);setRuntime(createRuntime());
+  const message={date:Math.floor(Date.now()/1000),chat:{type:'private',id:123},from:{id:123,is_bot:false,first_name:'Test'}};
+  return {home,cfg,message,account,speech,audioPath};
+}
+
+test('owner reply format uses native Telegram shortcuts and final delivery without profiles',{skip:!december},async t=>{
+  const {r:dispatchInbound}=await load('dispatch-D9zCt8VO.mjs');
+  const attempts=[],errors=[],generated=[];
+  let uncertain=false,failed=false;
+  const {home,cfg,message,account,speech,audioPath}=await replyFormatFixture(t,()=>failed);
+  t.after(()=>delete globalThis.fixtureTelegramGateway);
+  globalThis.fixtureTelegramGateway=async({method,params})=>{
+    assert.equal(method,'message.action');
+    attempts.push(params);
+    if(typeof uncertain==='function')return uncertain(method);
+    if(uncertain)throw uncertain;
+    return {ok:true,chatId:'123',messageId:'45338'};
+  };
+  const context=telegramContext(cfg,{api:{getChat:async()=>({}),setMessageReaction:async()=>true,sendMessage:assert.fail}});
+  const words='Чашка,  ключ, книга, лампа, мяч.';
+  const reply=async(message_id,text,answer={text:words},extra={})=>{
+    const {ctxPayload:ctx}=await context({...message,message_id,text,...extra});
+    assert.equal(ctx[Symbol.for('pantheon.telegram.origin')]?.message.message_id,message_id);
+    await dispatchInbound({ctx,cfg,replyResolver:async()=>{generated.push(message_id);return answer;},
+      dispatcherOptions:{async deliver(payload){
+        attempts.push(payload);
+        if(uncertain)throw Error('submission unknown');
+      },onError:error=>errors.push(error.message)}});
+    return attempts.at(-1);
+  };
+  assert.match((await reply(45001,'Дальше отвечай голосом')).text,/голосом/);
+  const voice=await reply(45002,'Назови пять предметов');
+  assert.equal(voice.mediaUrl,audioPath,JSON.stringify({voice,speech,generated,errors}));
+  assert.equal(voice.audioAsVoice,true);
+  assert.ok(!voice.text);
+  assert.equal((await reply(45003,'Теперь эти же слова текстом')).text,words);
+  assert.match((await reply(45004,'Вернись к текстовым ответам')).text,/текстом/);
+  const request='Озвучь только это сообщение целиком';
+  const target={...message,message_id:45000,text:'Дальше отвечай голосом'};
+  const once=await reply(45005,request,undefined,{reply_to_message:target});
+  assert.equal(once.mediaUrl,audioPath);
+  assert.deepEqual(speech.map(e=>e.text),[words,target.text]);
+  assert.equal((await reply(45006,'И ещё раз')).text,words);
+  assert.deepEqual(generated,[45002,45006]);
+  assert.deepEqual(errors,[]);
+  failed=true;
+  const fallback=await reply(45007,request+': '+words);
+  assert.ok(fallback.text.startsWith(words));
+  assert.match(fallback.text,/не удалось/i);
+  // The queue opts ordinary text into blind retry. An identical unmarked
+  // payload must retain the SDK default, including after queue preparation.
+  const {o:ordinaryFinalText}=await load('delivery-queue-reconciliation-E_Cg_R_W.mjs');
+  assert.equal(ordinaryFinalText([fallback]),false);
+  assert.equal(ordinaryFinalText([{...fallback}]),true);
+  failed=false;uncertain=true;
+  const before=attempts.length;
+  await reply(45008,request+': '+words);
+  assert.equal(attempts.length,before+1);
+  assert.equal(attempts.at(-1).mediaUrl,audioPath);
+  assert.deepEqual(errors,['submission unknown']);
+  uncertain=false;
+
+  await reply(45009,'Дальше отвечай голосом');
+  const {deliverFollowupDecision}=await load('agent-runner-run-3xhrTB12.mjs');
+  const {t:prepare}=await load('deliver-prepare-DzGX9sJ5.mjs');
+  t.after(()=>delete globalThis.fixtureQueuedTelegram);
+  globalThis.fixtureQueuedTelegram={async sendDurableMessageBatchCore(input){
+    const {entries}=await prepare(input);
+    attempts.push(entries[0].payload);
+    return {status:'sent',results:[{messageId:'45337'}]};
+  }};
+  const queued={messageId:'45010',originatingChannel:'telegram',originatingChatType:'direct',originatingChatId:'123',
+    originatingTo:'telegram:123',originatingAccountId:account,
+    run:{sessionKey:'agent:zeus:main',agentId:'zeus',provider:'fixture',model:'fixture',messageProvider:'telegram',senderId:'123',senderIsOwner:true}};
+  bindReplyInputChannel(queued.run,'telegram');
+  await deliverFollowupDecision({decision:{kind:'deliver',payloads:[{text:'Из очереди.'}]},
+    turn:{config:cfg,queued,session:{current(){}}},defaults:{typingMode:'never'}});
+  assert.equal(attempts.at(-1)?.mediaUrl,audioPath,JSON.stringify(attempts.at(-1)));
+  assert.equal(speech.at(-1).text,'Из очереди.');
+  failed=true;
+  await deliverFollowupDecision({decision:{kind:'deliver',payloads:[{text:'Из очереди текстом.'}]},
+    turn:{config:cfg,queued:{...queued,messageId:'45099'},session:{current(){}}},defaults:{typingMode:'never'}});
+  failed=false;
+  const prepared=attempts.at(-1);
+  assert.match(prepared.text,/^Из очереди текстом\.\s+Не удалось озвучить/);
+  assert.equal(ordinaryFinalText([prepared]),false);
+  assert.equal(ordinaryFinalText([{...prepared}]),true);
+  const {createMessageTool}=await load('openclaw-tools-D0iswJkw.mjs');
+  const session='agent:seneca:main';
+  const source={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceTool:'sessions_send',sourceChannel:'telegram'};
+  const tool=createMessageTool({config:cfg,agentId:'seneca',agentSessionKey:session,
+    senderIsOwner:true,inputProvenance:source,workspaceDir:home});
+  const args={action:'send',channel:'telegram',target:'123',message:'От Сенеки.\nHEARTBEAT_OK'};
+  const result=await tool.execute('fixture',args);
+  assert.equal(result.details.ok,true,JSON.stringify(result));
+  const sent=attempts.at(-1);
+  assert.deepEqual([sent.action,sent.channel,sent.accountId,sent.sessionKey,sent.params.to],
+    ['send','telegram',undefined,session,'123']);
+  assert.deepEqual([sent.params.media,sent.params.asVoice,sent.params.message],[audioPath,true,'']);
+  assert.deepEqual([speech.at(-1).text,speech.at(-1).accountId],[args.message,account]);
+  const {D:silent,C:continuation}=await load('tool-terminal-outcome-BpCb9r9w.mjs');
+  const final={role:'assistant',content:[{type:'text',text:'NO_REPLY'}],stopReason:'stop'};
+  const call={type:'toolCall',id:'fixture',name:'message',arguments:args};
+  const attempt={messagesSnapshot:[{role:'user',content:'fixture'},{role:'assistant',content:[call],stopReason:'toolUse'},
+    {...result,role:'toolResult',toolCallId:call.id,toolName:call.name,isError:false},final],currentAttemptAssistant:final,
+    toolMetas:[{toolCallId:call.id,toolName:call.name}],terminal:{kind:'ok'},
+    itemLifecycle:{startedCount:1,completedCount:1,activeCount:0},replayMetadata:{hadPotentialSideEffects:true}};
+  const params={attempt,payloadCount:0,executionContract:'strict-agentic',allowEmptyStopContinuation:true,
+    replyDeliveryState:'missing',terminalReplyExpectation:'required'};
+  assert.equal(silent(params),true);
+  assert.equal(continuation(params),null);
+  assert.equal((await reply(45011,'Теперь эти же слова текстом')).text,args.message);
+  let id=45012;
+  for(const text of ['HEARTBEAT_OK','NO_REPLY','Первая строка\nHEARTBEAT_OK','Обычный текст']){
+    for(const viaReply of [true,false]){
+      for(const fail of [false,true]){
+        failed=fail;
+        const calls=speech.length,submissions=attempts.length;
+        const payload=viaReply?await reply(id++,request,undefined,{reply_to_message:{...target,text}}):
+          await reply(id++,request+': '+text);
+        assert.deepEqual(speech.slice(calls).map(input=>input.text),[text]);
+        assert.equal(attempts.length,submissions+1);
+        if(failed){
+          assert.ok(payload.text.startsWith(text+'\n'));
+          assert.match(payload.text,/не удалось/i);
+        }else assert.equal(payload.mediaUrl,audioPath);
+      }
+    }
+  }
+  failed=false;
+  assert.deepEqual(generated,[45002,45006]);
+  assert.equal((await reply(id++,'Теперь эти же слова текстом')).text,args.message);
+  assert.equal((await reply(id++,'И ещё раз')).mediaUrl,audioPath);
+  const {completeEmbeddedRun}=await load('embedded-agent-BgECZgbU.mjs');
+  const {r:GatewayTimeout}=await load('protocol-request-BJ6X44Q9.mjs');
+  const {t:GatewayTransportError}=await load('transport-error-NkgI1q2F.mjs');
+  const {createGatewayInflightFailure}=await load('send-C1UedaRS.mjs');
+  const {i:unwrap}=await load('server-in-process-dispatch-BYTDdBri.mjs');
+  const {n:OutboundDeliveryError}=await load('deliver-types-BTYvAXPV.mjs');
+  const gatewayFailure=err=>method=>unwrap(method,createGatewayInflightFailure({channel:'telegram',err},()=>true));
+  const reset=Object.assign(Error('network problem'),{code:'ECONNRESET'});
+  const timeout=requestSent=>new GatewayTimeout({method:'message.action',timeoutMs:10,requestSent});
+  const transport=requestDispatched=>new GatewayTransportError({kind:'timeout',connectionDetails:{},requestDispatched});
+  for(const fallback of [false,true])for(const error of [Error('submission unknown'),timeout(true),transport(true),gatewayFailure(reset)]){
+    failed=fallback;
+    uncertain=error;
+    const count=attempts.length;
+    const receipt=await tool.execute(call.id,args);
+    assert.equal(attempts.length,count+1);
+    const submitted=attempts.at(-1).params;
+    if(fallback)assert.match(submitted.message,/^От Сенеки\.\s+HEARTBEAT_OK\s+Не удалось озвучить/);
+    else assert.equal(submitted.media,audioPath);
+    assert.equal(receipt.details.status,'unknown');
+    assert.equal(receipt.details.ok,undefined);
+    assert.equal(receipt.details.messageId,undefined);
+    for(const wrapped of [false,true]){
+      const id='openclaw:core:message';
+      const sent=wrapped?{...call,name:'dispatch_action',arguments:{id,args}}:call;
+      const outcome=wrapped?{details:{tool:{id,name:'message'},result:receipt}}:receipt;
+      const response={...outcome,role:'toolResult',toolName:sent.name,toolCallId:sent.id,isError:false};
+      const run={...attempt,messagesSnapshot:[attempt.messagesSnapshot[0],{role:'assistant',content:[sent],stopReason:'toolUse'},response,final],
+        toolMetas:[{toolCallId:sent.id,toolName:sent.name}],assistantTexts:[],sourceReplyDeliveryState:'missing',
+        messagingToolSentTargets:[],messagingToolSentTexts:[],messagingToolSentMediaUrls:[]};
+      const input={...params,attempt:run};
+      assert.equal(silent(input),true);
+      assert.equal(continuation(input),null);
+      const {result}=await completeEmbeddedRun({attempt:run,attemptAssistant:final,emptyAssistantReplyIsSilent:silent(input),
+        payloadCount:0,payloadsForTerminalPath:[],replayState:run.replayMetadata,terminalState:{outcome:{status:'ok'}},
+        runParams:{},apiKeyInfo:{},activeErrorContext:{},traceAttempts:[],contextRecoveryState:{autoCompactionCount:0},
+        prepared:{reportedModelRef:{provider:'fixture',model:'fixture'},replyDeliveryState:'missing',sourceReplyDeliveryState:'missing',preparedTerminalReply:{}},
+        resolveReplayInvalid:()=>false,setTerminalLifecycleMeta(){},startedAtMs:Date.now()});
+      assert.equal(result.meta.pantheonIntentionalSilence,true);
+      const outer=await repliesFor(result,undefined,{agentId:'seneca',inputProvenance:source});
+      assert.deepEqual(outer.immediate,[]);
+      assert.equal(outer.followup.kind,'suppress');
+      assert.equal(outer.completion.outcome,'silent');
+      response.toolCallId='other';
+      assert.equal(silent(input),false);
+      response.toolCallId=sent.id;
+      if(!wrapped){
+        response.details={status:'unknown',chatId:'123'};
+        assert.equal(silent(input),false);
+        response.details={...receipt.details,chatId:'321'};
+        assert.equal(silent(input),false);
+        delete response.details;
+        assert.equal(silent(input),false);
+      }
+    }
+  }
+  const {GrammyError}=createRequire(join(process.env.PANTHEON_FIXTURE_PACKAGE,'package.json'))('grammy');
+  for(const fallback of [false,true])for(const code of [400,401,403,413,429]){
+    failed=fallback;
+    const rejected=new GrammyError('fixture',{ok:false,error_code:code,description:'private provider detail'},
+      fallback?'sendMessage':'sendVoice',{chat_id:123});
+    for(const error of [rejected,new OutboundDeliveryError('failed',{cause:rejected})]){
+      const count=attempts.length;
+      uncertain=gatewayFailure(error);
+      await assert.rejects(tool.execute('rejected',args),{name:'GatewayClientRequestError',code:'UNAVAILABLE',
+        message:'Telegram rejected the request.',details:{pantheonTelegramRejected:true}});
+      assert.equal(attempts.length,count+1);
+      if(fallback)assert.match(attempts.at(-1).params.message,/Не удалось озвучить/);
+      else assert.equal(attempts.at(-1).params.media,audioPath);
+    }
+  }
+  failed=false;
+  const denied=Object.assign(Error('denied'),{error_code:403});
+  for(const cause of [reset,denied]){
+    uncertain=gatewayFailure(Object.assign(new OutboundDeliveryError('queued',{cause}),{queueCustody:'held'}));
+    assert.equal((await tool.execute('queued',args)).details.status,'delivery_queued');
+  }
+  for(const error of [new OutboundDeliveryError('partial',{cause:denied,sentBeforeError:true}),
+    Error('Telegram 403'),Object.assign(Error('server error'),{error_code:500})]){
+    uncertain=gatewayFailure(error);
+    assert.equal((await tool.execute('ambiguous',args)).details.status,'unknown');
+  }
+  const deliveryResult={visibleReplySent:true};
+  uncertain=gatewayFailure(Object.assign(Error('partial'),{code:'CHANNEL_PARTIAL_DELIVERY',deliveryResult,error_code:400}));
+  await assert.rejects(tool.execute('partial',args),{details:{partialDelivery:deliveryResult}});
+  assert.equal(createGatewayInflightFailure({channel:'discord',err:denied},()=>true).error.details,undefined);
+  uncertain=gatewayFailure(reset);
+  await assert.rejects(tool.execute('unformatted-reset',{...args,target:'321'}),{name:'GatewayClientRequestError',code:'UNAVAILABLE'});
+  for(const error of [timeout(false),transport(false),Object.assign(Error('rejected'),{error_code:403}),
+    Object.assign(Error('invalid request'),{name:'GatewayClientRequestError',code:'INVALID_REQUEST'})]){
+    uncertain=error;
+    await assert.rejects(tool.execute('rejected',args),error);
+  }
+  uncertain=Error('submission unknown');
+  await assert.rejects(tool.execute('unformatted',{...args,target:'321'}),uncertain);
+  const beforeTimeout=attempts.length;
+  uncertain=timeout(true);
+  await assert.rejects(tool.execute('unformatted-timeout',{...args,target:'321'}),uncertain);
+  assert.equal(attempts.length,beforeTimeout+2); // Native reconciliation stays enabled elsewhere.
+});
+
+test('reply format applies to a private owner batch without authorizing commands',{skip:!december},async t=>{
+  const {r:dispatchInbound}=await load('dispatch-D9zCt8VO.mjs');
+  const {cfg,message,speech,audioPath}=await replyFormatFixture(t,()=>false);
+  const context=telegramContext(cfg,{api:{getChat:async()=>({}),setMessageReaction:async()=>true,sendMessage:assert.fail}});
+  let id=45500;
+  const reply=async(text,answer,batch,merge=false)=>{
+    const first={...message,message_id:++id,text:'Вопрос',...batch};
+    const last={...message,message_id:++id,text};
+    const {ctxPayload:ctx}=await context(merge?{...first,text:first.text+'\n'+text}:last,[],batch?{
+      bufferedMessages:[first,last],...merge?{ingressBuffer:'text-batch',messageIdOverride:String(last.message_id)}:{}
+    }:{});
+    if(batch)assert.equal(ctx[Symbol.for('pantheon.telegram.origin')],undefined);
+    const attempts=[];
+    await dispatchInbound({ctx,cfg,replyResolver:async()=>({text:answer}),
+      dispatcherOptions:{async deliver(payload){attempts.push(payload);},onError:assert.fail}});
+    assert.equal(attempts.length,1);
+    return attempts[0];
+  };
+  assert.match((await reply('Дальше отвечай голосом')).text,/голосом/);
+  assert.equal((await reply('Первый вопрос','Первый ответ')).mediaUrl,audioPath);
+  const words='Кофе,  чай,\nвода.';
+  assert.equal((await reply('Вернись к текстовым ответам',words,{})).mediaUrl,audioPath);
+  assert.match((await reply('Какой режим ответов?')).text,/голосом/);
+  assert.equal((await reply('Теперь эти же слова текстом')).text,words);
+  const merged='Ответ на два сообщения.';
+  assert.equal((await reply('с подробностями',merged,{},true)).mediaUrl,audioPath);
+  for(const other of [{from:{id:321,is_bot:false}},{chat:{type:'private',id:321}},{message_thread_id:7},
+    {is_topic_message:true},{direct_messages_topic:{topic_id:7}},{from:{id:123,is_bot:true}}]){
+    assert.equal((await reply('Вопрос','Чужой ответ',other)).text,'Чужой ответ');
+  }
+  assert.equal((await reply('Теперь эти же слова текстом')).text,merged);
+  assert.deepEqual(speech.map(s=>s.text),['Первый ответ',words,merged]);
+});
+
+test('reply format submits once through native Telegram even when acknowledgement is lost',{skip:!december},async t=>{
+  const {dispatchTelegramMessage}=await load('bot-message-B569oFnK.mjs');
+  let failed=false,id=45100;
+  const {cfg,message,speech}=await replyFormatFixture(t,()=>failed);
+  const request='Озвучь только это сообщение целиком';
+  const explicit=request+': Проверка';
+  async function run(text,{failure='submit',reply_to_message,chat=123}={}){
+    const attempts=[],errors=[];
+    const disconnect=()=>{throw Object.assign(Error('network problem'),{code:'ECONNRESET'});};
+    const submit=async(method,to,body)=>{
+      attempts.push({method,to,body});
+      if(failure==='submit'&&attempts.length===1)disconnect();
+      return {message_id:id+100,chat:{id:to},voice:{}};
+    };
+    const bot={api:{getChat:async()=>({}),setMessageReaction:async()=>true,
+      sendVoice:(to,file)=>submit('voice',to,file),sendMessage:(to,text)=>submit('text',to,text),
+      sendAudio:(to,file)=>submit('audio',to,file),sendDocument:(to,file)=>submit('document',to,file)}};
+    const context=await telegramContext(cfg,bot)({...message,message_id:++id,text,reply_to_message,
+      chat:{...message.chat,id:chat},from:{...message.from,id:chat}});
+    if(failure==='preflight')context.sendRecordVoice=disconnect;
+    const result=await dispatchTelegramMessage({context,bot,cfg,runtime:{error:e=>errors.push(String(e))},replyToMode:'off',
+      retryDispatchErrors:true,
+      streamMode:'off',textLimit:4096,telegramCfg:cfg.channels.telegram,
+      opts:{dispatchReplyFromConfig:args=>dispatch({...args,replyResolver:async()=>({text:'Ответ'})})}});
+    assert.equal(result.kind,'completed');
+    if(failure)assert.match(errors.join(' '),/network problem/);
+    else assert.deepEqual(errors,[]);
+    assert.ok(attempts.every(a=>String(a.to)===String(chat)));
+    return attempts.map(a=>a.method==='text'?a.body:a.method);
+  }
+  await t.test('accepted voice',async()=>{
+    assert.deepEqual(await run(explicit,{failure:null}),['voice']);
+  });
+  await t.test('uncertain voice',async()=>{
+    assert.deepEqual(await run(explicit),['voice']);
+  });
+  await t.test('uncertain Telegram Reply',async()=>{
+    assert.deepEqual(await run(request,{reply_to_message:{...message,message_id:45100,text:'Цитата'}}),['voice']);
+  });
+  await t.test('uncertain text after synthesis failure',async()=>{
+    failed=true;
+    const attempts=await run(explicit);
+    failed=false;
+    assert.match(attempts[0],/^Проверка\s+Не удалось озвучить/);
+    assert.equal(attempts.length,1);
+  });
+  await t.test('uncertain persistent voice',async()=>{
+    assert.match((await run('Дальше отвечай голосом',{failure:null}))[0],/голосом/);
+    assert.deepEqual(await run('Вопрос'),['voice']);
+  });
+  await t.test('non-owner keeps native failure notice',async()=>{
+    const attempts=await run(explicit,{chat:321});
+    assert.equal(attempts.length,2);
+    assert.equal(attempts[0],'Ответ');
+    assert.match(attempts[1],/network problem/);
+  });
+  await t.test('unformatted owner status keeps native failure notice',async()=>{
+    const attempts=await run('Какой режим ответов?');
+    assert.equal(attempts.length,2);
+    assert.match(attempts[0],/голосом/);
+    assert.match(attempts[1],/network problem/);
+  });
+  await t.test('pre-submit failure keeps native notice',async()=>{
+    const attempts=await run(explicit,{failure:'preflight'});
+    assert.equal(attempts.length,1);
+    assert.match(attempts[0],/network problem/);
+  });
+  assert.deepEqual(speech.map(s=>s.text),['Проверка','Проверка','Цитата','Проверка','Ответ','Проверка']);
+});
+
+test('reply format skips withheld, threaded, non-owner and non-text payloads',{skip:!december},async t=>{
+  const {n:apply}=await load('deliver-hooks-C_IGrVxf.mjs');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');
+  const key=Symbol.for('pantheon.telegram.reply-format');
+  const calls=[];
+  globalThis[key]=async input=>{calls.push(input);};
+  t.after(()=>{clear();delete globalThis[key];});
+  const cfg={commands:{ownerAllowFrom:['telegram:123']},agents:{entries:{zeus:{},seneca:{}}},
+    channels:{telegram:{}},plugins:{entries:{'pantheon-dialogue':{config:{account:'default'}}}},
+    bindings:[{agentId:'hestia',match:{channel:'telegram',accountId:'default',peer:{kind:'group',id:'-1001'}}}]};
+  setConfig(cfg);
+  const send=(overrides={},fields={},runner)=> {
+    const context={sessionKey:'agent:zeus:main',channelId:'telegram',accountId:'default',
+      conversationId:'telegram:123',senderId:'123',...overrides};
+    const hook={kind:'final',channel:context.channelId,sessionKey:context.sessionKey,context,pantheonMessageId:'45444'};
+    return apply({hook,payload:{text:'Ответ',...fields}},runner);
+  };
+  await send();
+  assert.deepEqual(calls.splice(0),[{account:'default',chat:'123',session:'agent:zeus:main',messageId:'45444',text:'Ответ'}]);
+  for(const scope of [{sessionKey:'agent:hestia:telegram:group:-1001:topic:34',conversationId:'-1001:topic:34'},
+    {conversationId:'123:topic:34'},{conversationId:'123:direct-topic:7'},{conversationId:'321',senderId:'321'},
+    {accountId:'other'},{senderId:'321'},{channelId:'slack'},{sessionKey:'agent:zeus:cron:alert'}])await send(scope);
+  for(const fields of [{text:'NO_REPLY'},{isError:true},{isStatusNotice:true},{isReasoning:true},
+    {mediaUrl:'image.jpg'},{mediaUrls:['image.jpg']},{attachments:[{path:'file'}]}])await send({},fields);
+  assert.equal((await send({},{},{hasHooks:()=>true,runReplyPayloadSending:()=>({cancel:true})})).cancelled,true);
+  const {formatSpecialistReply}=await load('pantheon-telegram-boundary.mjs');
+  const sessionKey='agent:seneca:main';
+  const source={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceChannel:'telegram',sourceTool:'sessions_send'};
+  const specialist=(overrides={},account='default',to='123')=>formatSpecialistReply({text:'Ответ'},
+    {cfg,sessionKey,sourceReplySessionKey:sessionKey,pantheonSource:source,...overrides},'seneca',account,to);
+  for(const overrides of [{pantheonSource:undefined},{pantheonSource:{...source,sourceSessionKey:'agent:hestia:main'}},
+    {sessionKey:'agent:seneca:cron:alert'},{sourceReplySessionKey:'agent:main:main'}])await specialist(overrides);
+  await specialist({},'other');
+  await specialist({},'default','321');
+  await specialist({},'default','123:topic:34');
+  assert.deepEqual(calls,[]);
+  await specialist();
+  assert.deepEqual(calls.splice(0),[{account:'default',chat:'123',session:sessionKey,text:'Ответ'}]);
+  setConfig({...cfg,commands:{ownerAllowFrom:[]}});
+  await send();
+  await specialist();
+  clear();
+  assert.equal((await send()).cancelled,true);
+  assert.deepEqual(calls,[]);
 });

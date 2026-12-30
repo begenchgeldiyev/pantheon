@@ -1,6 +1,8 @@
 // This module runs in the staged gateway, before the ordinary plugin dispatch.
 import {a as snapshot} from './runtime-snapshot-CHOx-IX-.mjs';
 import {o as normalizeTarget, s as parseTarget} from './targets-CsXx-Ab0.mjs';
+import {n as defaultTelegramAccount} from './account-selection-UmyVcX3v.mjs';
+import {c as metadata, j as setMetadata, m as hostNotice, o as copyMetadata, x as terminalContent} from './reply-payload-ZGNrJSsP.mjs';
 import {researchAuthority,zeusResearch} from './pantheon-zeus-research.mjs';
 
 function forums(config) {
@@ -61,6 +63,86 @@ export async function admitTelegram(config, accountId, update) {
 
 export function protectedTurn(sessionKey) {
   return /^agent:hestia:/i.test(sessionKey ?? '');
+}
+
+// The plugin owns preferences and synthesis. Only replace the payload, leaving
+// routing, submission and uncertain outcomes with the original SDK caller.
+async function formatOwnerText(payload,account,to,session,messageId) {
+  const format=globalThis[Symbol.for('pantheon.telegram.reply-format')];
+  const chat=/^(?:telegram:)?([1-9]\d{0,18})$/.exec(to)?.[1];
+  const {text}=payload;
+  if(typeof format!=='function'||!chat||!account||typeof text!=='string'||!text.trim()||
+     ['NO_REPLY','REPLY_SKIP','ANNOUNCE_SKIP','HEARTBEAT_OK'].includes(text.trim())||
+     !terminalContent(payload)||hostNotice(payload)||payload.failure||payload.mediaUrl||payload.mediaUrls?.length||
+     payload.attachments?.length||payload.audioAsVoice||payload.spokenText||payload.ttsSupplement||
+     payload.location||payload.presentation||payload.interactive||payload.channelData||payload.btw)return payload;
+  const facts=metadata(payload);
+  if(facts?.runFailureReply||facts?.terminalProviderError||facts?.queueAdmissionNotice||facts?.ttsExplicit)return payload;
+  const cfg=snapshot();
+  const telegram=cfg?.channels?.telegram;
+  if(!telegram||telegram.enabled===false||cfg.plugins?.enabled===false)return payload;
+  const plugin=cfg?.plugins?.entries?.['pantheon-dialogue'];
+  if(plugin?.enabled===false||plugin?.config?.account!==account||
+     !cfg.commands?.ownerAllowFrom?.includes(`telegram:${chat}`)||
+     !cfg.agents?.entries?.[session.split(':')[1]]||telegram.accounts?.[account]?.enabled===false)return payload;
+  const result=await format({account,chat,session,...messageId?{messageId}:{},text});
+  if(result?.audioAsVoice===true&&result.mediaUrl)
+    return copyMetadata(payload,{...payload,text:undefined,mediaUrl:result.mediaUrl,audioAsVoice:true});
+  return result?.text?copyMetadata(payload,{...payload,text:result.text}):payload;
+}
+
+export async function formatTelegramFinal(payload,context,messageId) {
+  if(!messageId||context.channelId!=='telegram'||context.sessionKey!=='agent:zeus:main'||
+     !context.senderId||context.conversationId?.replace(/^telegram:/,'')!==context.senderId)return payload;
+  const formatted=await formatOwnerText(payload,context.accountId,context.conversationId,context.sessionKey,messageId);
+  // Native metadata follows payload copies without becoming model or Telegram data.
+  return formatted===payload?payload:setMetadata(formatted,{pantheonFormattedReply:true});
+}
+
+export function formatSpecialistReply(payload,input,agent,account,to) {
+  const source=input.pantheonSource;
+  if(!['main','seneca'].includes(agent)||input.sessionKey!==`agent:${agent}:main`||
+     input.sourceReplySessionKey!==input.sessionKey||source?.kind!=='inter_session'||
+     source.sourceSessionKey!=='agent:zeus:main'||source.sourceChannel!=='telegram'||
+     source.sourceTool!=='sessions_send')return payload;
+  // The tool may leave accountId implicit. Use Telegram's own selection and
+  // refuse ambiguous defaults or a changed route. Never override its target.
+  if(account==null) {
+    const cfg=snapshot();
+    if(!cfg||!input.cfg)return payload;
+    const selected=defaultTelegramAccount(cfg);
+    if(selected.shouldWarnMissingDefault||selected.accountId!==defaultTelegramAccount(input.cfg).accountId)return payload;
+    account=selected.accountId;
+  }
+  return formatOwnerText(payload,account,to,input.sessionKey);
+}
+
+// Keep this distinct from both a native request timeout (which the SDK
+// reconciles by resubmission) and a successful message action.
+export class UnknownSpecialistSubmission extends Error {
+  constructor(chatId,cause) {
+    super('Telegram submission outcome unknown',{cause});
+    this.receipt={status:'unknown',pantheonFormattedReply:true,chatId,
+      message:'Do not resend. End with NO_REPLY.'};
+  }
+}
+
+export async function submitSpecialistReply(to,request) {
+  try {
+    return await request();
+  } catch(error) {
+    const {u:provenNotSent}=await import('./delivery-recovery.shared-LpqALh5u.mjs');
+    const {p:safeToRetry,g:rejected}=await import('./fetch-transport-CVypkW4U.mjs');
+    // The gateway can flatten a lost acknowledgement to bare UNAVAILABLE.
+    // Structured outcomes such as queue custody still belong to the SDK.
+    if(error?.requestSent===false||error?.requestDispatched===false||
+       (error?.name==='GatewayTransportError'&&error.requestDispatched!==true)||
+       (error?.name==='GatewayClientRequestError'&&(error.code!=='UNAVAILABLE'||error.details!=null||error.retryable===true))||
+       ['GatewayPayloadLimitError','GatewayProtocolRequestError',
+        'MessageActionDeniedError','OutboundHandoffRejectedError','AbortError'].includes(error?.name)||
+       provenNotSent(error)||safeToRetry(error)||rejected(error))throw error;
+    throw new UnknownSpecialistSubmission(to.replace(/^telegram:/,''),error);
+  }
 }
 
 // Native hooks are best effort. A shared turn additionally requires a positive

@@ -5,11 +5,16 @@ import { promisify } from 'node:util';
 import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugin-sdk/plugin-entry';
 import { Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
+import { formatVoice, voiceCommand, type Reply, type Selection, type Speech } from './voice.ts';
 
+const replyFormat = Symbol.for('pantheon.telegram.reply-format');
 const origin = Symbol.for('pantheon.telegram.origin');
 const callback = Symbol.for('pantheon.telegram.callback');
 
 const route = 'agent:zeus:main';
+// Native normalization interprets silence tokens before the reply hook runs.
+// Keep selected words out of that path and leave a safe notice if the hook is absent.
+const formatUnavailable = 'Не удалось подготовить ответ в выбранном формате.';
 const unavailable = 'Лимиты сейчас недоступны.';
 const commands = new Set(['лимиты', 'лимиьы', 'лимиы', 'kbvbns', '/limits']);
 type Context = { senderId?: string; sessionKey?: string; messageId?: string; accountId?: string;
@@ -67,17 +72,49 @@ function formatLimits(raw: string) {
 }
 
 export class Dialogue {
-  private readonly recent = new Set<string>();
+  private readonly recent = new Map<string, 'plain' | Selection>();
+  private lastAnswer?: string;
   private readonly notes?: Notes;
   private currentOwner = '';
 
   constructor(private account: string, private owner: () => string, private read: () => Promise<string>,
-              fork?: Fork, now = Date.now, portfolio?: PortfolioEntry) {
+              fork?: Fork, now = Date.now, portfolio?: PortfolioEntry, private speech?: Speech) {
     if (fork) this.notes = new Notes(fork, now, filtersNotes(account, portfolio));
   }
 
   private identity() {
-    try { return this.owner(); } catch { return ''; }
+    let owner = '';
+    try { owner = this.owner(); } catch { /* Revoke transient state on read failure. */ }
+    if (this.currentOwner !== owner) {
+      this.notes?.clear();
+      this.lastAnswer = undefined;
+      this.recent.clear();
+      this.currentOwner = owner;
+    }
+    return owner;
+  }
+
+  private remember(key: string, selection?: Selection) {
+    this.recent.set(key, selection ?? 'plain');
+    if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!);
+  }
+
+  async format(reply: Reply) {
+    const { account, chat, session, messageId, text } = reply;
+    if (account !== this.account || !/^[1-9]\d{0,18}$/.test(chat) || this.identity() !== chat ||
+        ![route, 'agent:main:main', 'agent:seneca:main'].includes(session) ||
+        !text.trim() || /^(?:NO_REPLY|REPLY_SKIP|ANNOUNCE_SKIP|HEARTBEAT_OK)$/.test(text.trim())) return;
+    const key = session === route && messageId ? chat + ':' + messageId : undefined;
+    const selection = key && this.recent.get(key);
+    if (selection === 'plain') return;
+    if (selection && key) {
+      if (!text.endsWith(formatUnavailable)) return;
+      this.remember(key);
+      if (selection.mode === 'text') return { text: selection.text };
+      reply = { ...reply, text: selection.text };
+    } else this.lastAnswer = text.length <= 65536 ? text : undefined;
+    const result = await formatVoice(reply, !!selection, this.speech);
+    if (chat === this.identity()) return result;
   }
 
   async click(account:string, session:string, sender:string, chat:string, data:string, prompt:string) {
@@ -91,32 +128,40 @@ export class Dialogue {
   async dispatch(event: Message, ctx: Context) {
     if (ctx.channelId !== 'telegram' || ctx.accountId !== this.account || ctx.sessionKey !== route ||
         event.isGroup !== false || !event.messageId || (ctx.messageId && ctx.messageId !== event.messageId) ||
-        (event.channel && event.channel !== ctx.channelId) || (event.sessionKey && event.sessionKey !== route)) return;
+        (event.channel && event.channel !== ctx.channelId) || (event.sessionKey && event.sessionKey !== route) ||
+        (event.accountId && event.accountId !== this.account) ||
+        (event.conversationId && event.conversationId !== ctx.conversationId)) return;
     const owner = this.identity();
-    if (this.currentOwner !== owner) {
-      this.notes?.clear();
-      this.currentOwner = owner;
-    }
     if (!/^[1-9]\d{0,18}$/.test(owner) || ctx.senderId !== owner || ctx.conversationId !== owner ||
         (event.senderId && event.senderId !== owner)) return;
     const key = owner + ':' + event.messageId;
     if (this.recent.has(key)) return { handled: true };
     const command = event.content.trim().toLowerCase();
-    const controls = installedControls(this.account+':'+owner);
-    if(controls && !this.notes?.accepts(command)) {
-      const source=event[origin];
-      if(!source || source.account!==this.account || source.session!==route || String(source.message.message_id)!==event.messageId)return;
-      const raw=originalCommand(source.message,owner,source.transcript);
-      if(!raw)return;
-      const current=()=>this.identity()===owner && !this.notes?.collecting();
-      const text=await controls.command(raw,event.messageId,current,source.send,this.read,source.effective,source.sharedStatus);
-      if(text===undefined)return;
-      return text && current()?{handled:true,text}:{handled:true};
+    if (!this.notes?.accepts(command)) {
+      const source = event[origin];
+      const trusted = source && source.account === this.account && source.session === route &&
+        String(source.message?.message_id) === event.messageId;
+      const request = trusted && voiceCommand(source, owner, this.lastAnswer);
+      if (request) {
+        this.remember(key, request.selection);
+        const text = request.selection ? formatUnavailable : request.text;
+        return text ? { handled: true, text } : { handled: true };
+      }
+      const controls = installedControls(this.account + ':' + owner);
+      if (controls) {
+        if (!trusted) return;
+        const raw = originalCommand(source.message, owner, source.transcript);
+        if (!raw) return;
+        const current = () => this.identity() === owner && !this.notes?.collecting();
+        const text = await controls.command(raw, event.messageId, current, source.send, this.read, source.effective, source.sharedStatus);
+        if (text === undefined) return;
+        this.remember(key);
+        return text && current() ? { handled: true, text } : { handled: true };
+      }
     }
     const quota = commands.has(command) && !this.notes?.collecting();
     if (!quota && !this.notes?.accepts(command)) return;
-    this.recent.add(key);
-    if (this.recent.size > 512) this.recent.delete(this.recent.values().next().value!);
+    this.remember(key);
     let text: string | undefined;
     if (quota) {
       try { text = formatLimits(await this.read()); } catch { text = unavailable; }
@@ -133,7 +178,12 @@ export default {
     const account = api.pluginConfig?.account;
     if (typeof account !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(account)) return;
     const plugin = new Dialogue(account, ownerChat, limits, request => api.runtime.subagent.forkSession(request),
-      Date.now, api.config.plugins?.entries?.['pantheon-portfolio']);
+      Date.now, api.config.plugins?.entries?.['pantheon-portfolio'],
+      reply => api.runtime.tts.textToSpeech({
+        text: reply.text, cfg: api.config, channel: 'telegram', disableFallback: true,
+        accountId: reply.account, agentId: reply.session.split(':')[1],
+      }));
+    Object.assign(globalThis, { [replyFormat]: plugin.format.bind(plugin) });
     if(process.env.PANTHEON_PROFILE_FILE) Object.assign(globalThis,{[callback]:plugin.click.bind(plugin)});
     api.on('before_dispatch', (event, ctx) => plugin.dispatch(event, ctx), { priority: 9000 });
   },

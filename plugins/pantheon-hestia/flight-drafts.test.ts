@@ -257,8 +257,54 @@ test('a trailing alternative or rejected date keeps the fare and asks only for d
 });
 
 const missingCount='Казань → Сочи, Альфа-Тревел, 2027-05-18, эконом, без багажа. Сколько взрослых?';
+const noCount=complete.replace(', двое взрослых','');
+const forAdults=(text:string,count:string)=>text.replace('05-19','05-18').replace('взрослых: 2','взрослых: '+count);
+
+test('short passenger replies use the same counts as labelled replies and require confirmation',async()=>{
+  const {bridge,open,reply,response,blocked,search,queries,calls}=await fixture();
+  for(const [answer,count] of [['Один','1'],['Два','2'],['Двух','2'],['Три','3'],['Трёх','3'],['Троих','3'],['9','9']]){
+    expect(await reply(noCount)).toBe(missingCount);
+    const edit=await open(answer);
+    await blocked(edit);
+    expect((await bridge.invoke(edit,'budget.add',{})).status).toBe('denied');
+    expect(response(edit)).toContain(forAdults(itinerary,count));
+    expect((await search(await open(approval(response(edit))))).status).toBe('ok');
+    expect(queries.at(-1)).toBe(forAdults(expected,count));
+  }
+  expect(calls).toEqual([]);
+});
+
+test('unresolved short passenger replies keep the departure and ask only for adults',async()=>{
+  const {bridge,open,reply,response,blocked,calls}=await fixture();
+  for(const answer of ['2 или 3','2 либо 3','2 или 3 или 4','Два или три','0','10','01','-1','1,5','2–3','Четверо','Пять']){
+    await reply(noCount);
+    const edit=await open(answer);
+    await blocked(edit);
+    expect((await bridge.invoke(edit,'budget.add',{})).status).toBe('denied');
+    expect(response(edit)).toBe(missingCount);
+    const summary=await reply('3 взрослых');
+    expect(summary).toContain(forAdults(itinerary,'3'));
+    approval(summary);
+  }
+  expect(calls).toEqual([]);
+});
+
+test('an explicit date still changes the date while waiting for a passenger count',async()=>{
+  const {reply}=await fixture();
+  await reply(noCount);
+  expect(await reply('2027 или 2028')).toContain('18 мая, эконом, без багажа. Уточните, пожалуйста, год вылета, сколько взрослых?');
+  expect(await reply('2027')).toBe(missingCount);
+  expect(await reply('Нет, не 18, а 19 мая')).toBe(missingCount.replace('05-18','05-19'));
+  expect(await reply('2 или 3 мая')).toBe('Казань → Сочи, Альфа-Тревел, 2027 г., эконом, без багажа. Уточните, пожалуйста, дата вылета, сколько взрослых?');
+  expect(await reply('На 19 мая')).toBe(missingCount.replace('05-18','05-19'));
+  expect(await reply('Два')).toContain(itinerary);
+});
+
+const threeAdults=['Нет, не 2, а 3 взрослых','Не два, а три взрослых','Не на 2, а на 3 взрослых',
+  'Нет, не 2 взрослых, а 3 взрослых','Три'];
 for(const count of ['Два или три взрослых','Двое или трое взрослых','2 или 3 взрослых',
-  '0 взрослых','10 взрослых','четверо взрослых','2–3 взрослых','Нет, -1 взрослый','1,5 взрослых']){
+  '0 взрослых','10 взрослых','четверо взрослых','2–3 взрослых','Нет, -1 взрослый','1,5 взрослых',
+  '0','10','Четверо','Два или три','Нет, не 2, а 10 взрослых','Не 2, а 3 или 4 взрослых',...threeAdults]){
   test(`a passenger constraint revokes pending and repeated approval: ${count}`,async()=>{
     const {bridge,open,reply,response,blocked,search,queries,calls}=await fixture();
     await reply(start);
@@ -270,12 +316,16 @@ for(const count of ['Два или три взрослых','Двое или т�
     expect((await bridge.invoke(edit,'budget.add',{})).status).toBe('denied');
     await blocked(pending);
     await blocked(await open(old));
-    expect(response(edit)).toBe(missingCount);
-    const summary=await reply('Трое взрослых');
+    let summary=response(edit);
+    if(!threeAdults.includes(count)){
+      expect(summary).toBe(missingCount);
+      summary=await reply('Трое взрослых');
+    }
+    expect(summary).toContain(forAdults(itinerary,'3'));
     const current=approval(summary);
     expect(current).not.toBe(old);
     expect((await search(await open(current))).status).toBe('ok');
-    expect(queries).toEqual([expected.replace('05-19','05-18').replace('взрослых: 2','взрослых: 3')]);
+    expect(queries).toEqual([forAdults(expected,'3')]);
     expect(calls).toEqual([]);
   });
 }

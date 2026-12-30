@@ -20,9 +20,17 @@ const alternative=/(?<!\p{L})(?:или|либо)(?: же)?(?!\p{L})/gu;
 const otherClass=/(?<!\p{L})(?:бизнес(?:[- ]?класс)?|премиум|первый класс)(?!\p{L})/gu;
 const children=/ребен|дет[еиья]|младен/u;
 const roundTrip=/обратно|туда[- ]обратно/u;
+const yearOnly=/^(20\d\d)(?: год[ау]?)?$/u;
 
-function adultCount(word:string){
-  return Object.hasOwn(adults,word)?adults[word]:/^[1-9]$/u.test(word)?Number(word):undefined;
+// An unlabelled reply can be an attempted count without being a usable
+// value. Keep this vocabulary bounded so unrelated words remain independent.
+function shortCount(word:string){
+  if(Object.hasOwn(adults,word))return {count:adults[word]};
+  if(/^[1-9]$/u.test(word))return {count:Number(word)};
+  if(yearOnly.test(word))return;
+  if(/^(?:[+\p{Pd}−]?\d+(?:, ?\d+)?|\d ?[\p{Pd}+/−] ?\d)$/u.test(word)||
+    /^(?:ноль|четыре|четверо|пять|пятеро|шесть|шестеро|семь|семеро|восемь|восьмеро|девять|девятеро|десять|десятеро)$/u.test(word))
+    return {count:undefined};
 }
 
 // Protect a sign, decimal comma or range from the clause and correction
@@ -60,7 +68,7 @@ function fareField(text:string,edge:'start'|'end'){
   const atEdge=(pattern:RegExp)=>edge==='start'?text.search(pattern)===0:
     [...text.matchAll(pattern)].some(m=>m.index+m[0].length===text.length);
   const word=edge==='start'?text.split(' ',1)[0]:text.slice(text.lastIndexOf(' ')+1);
-  if(atEdge(passengers)||Object.hasOwn(adults,word))return 'count';
+  if(atEdge(passengers)||/^\p{L}/u.test(word)&&shortCount(word))return 'count';
   if(atEdge(bags))return 'baggage';
   if(atEdge(economy)||atEdge(otherClass))return 'economy';
 }
@@ -88,7 +96,7 @@ function choiceField(left:string,right=''){
 // field, including short alternatives such as "18 или 19 мая".
 function details(fields:Fields,text:string,initial=false){
   const people=[...text.matchAll(passengers)];
-  if(people.length)fields.count=people.length===1?adultCount(people[0][1]??people[0][2]):undefined;
+  if(people.length)fields.count=people.length===1?shortCount(people[0][1]??people[0][2])?.count:undefined;
   const departureText=text.replace(passengers,' ');
   const candidates=[...departureText.matchAll(dates)];
   const found=candidates.filter(m=>!initial||
@@ -153,7 +161,8 @@ function fareDetails(text:string){
   const options=text.trim().split(alternative);
   if(options.length===2&&sharedPassengerLabel(options[0].trimEnd(),options[1]))text=options[1];
   return !withoutFare(text)
-    .replace(/(?<!\p{L})(?:или|либо) (?:[1-9]|один|двое|два|трое|три|без|20\d\d(?: года)?)(?![\p{L}\d])/gu,' ')
+    .replace(/(?<!\p{L})(?:или|либо) (?:без|20\d\d(?: года)?)(?![\p{L}\d])/gu,' ')
+    .replace(/(?<!\p{L})(?:или|либо)(?: же)? ([^\s,;]+)/gu,(phrase,word)=>shortCount(word)?' ':phrase)
     .replace(/(?<!\p{L})(?:и|или|либо)(?!\p{L})|[,\s]/gu,'');
 }
 
@@ -276,7 +285,11 @@ export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields
   // Reject X first. A bare replacement can then fill that particular gap.
   if(text.startsWith('не ')){
     const [rejected,replacement]=text.slice(3).split(/,? а /u);
-    const field=editField(saved,rejected,names);
+    // A bare rejection can share the unit of the replacement, even in
+    // "не 2, а 3 или 4 взрослых". Parse the full replacement below.
+    const options=shortCount(rejected.replace(/^(?:на|для) /u,''))?replacement?.split(alternative):undefined;
+    const unit=options?.find(value=>!shortCount(value.trim()))??options?.at(-1);
+    const field=editField(saved,rejected,names,unit);
     if(field){
       const cleared={...saved,[field]:undefined};
       if(!replacement)return cleared;
@@ -303,6 +316,9 @@ function editField(saved:Fields,left:string,names:PublicNames,right=''){
   const city=cityName(names,left);
   if(city&&city[0]===saved.from?.key)return 'from';
   if(city&&city[0]===saved.to?.key)return 'to';
+  // Bare numbers answer the outstanding passenger question. A labelled
+  // alternative ("3 взрослых", "3 мая") supplies its own unit instead.
+  if(!saved.count&&shortCount(left)&&(!right||shortCount(revision(right).body.trimEnd())))return 'count';
   if(!sharedPassengerLabel(left,right)&&!/^(?:на )?~$/u.test(dateShape(left))&&!parseOption(saved,left,names))return;
   return choiceField(left,right);
 }
@@ -366,9 +382,10 @@ function parseOption(saved:Fields,text:string,names:PublicNames,previousDay=save
   delete fields.unclear;
   const ordinal=text.match(/^(?:на )?(\d{1,2})-?(?:го|е)$/u);
   if(ordinal)return {...fields,day:previousDay&&previousDay.slice(0,3)+ordinal[1].padStart(2,'0')};
-  const year=text.match(/^(20\d\d)(?: год[ау]?)?$/u);
+  const year=text.match(yearOnly);
   if(year)return {...fields,year:year[1]};
-  if(/^(?:[1-9]|один|двое|трое)$/u.test(text))return {...fields,count:adultCount(text)};
+  const people=shortCount(text);
+  if(people)return {...fields,...people};
   const stripped=withoutFare(text).replace(dates,' ')
     .replace(/(?<!\p{L})(?:туда и обратно|в одну сторону|только взрослые)(?!\p{L})/gu,' ');
   const remaining=stripped.replace(/(?<![\p{L}\d])(?:на|для|вылет|года?|и)(?![\p{L}\d])/gu,' ')

@@ -1,8 +1,11 @@
 import {afterEach,expect,test} from 'bun:test';
+import {copyFileSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {Bridge,type Settings} from './bridge.ts';
 import {start} from './index.ts';
 import type {Providers} from './providers.ts';
-import type {Research} from './research.ts';
+import {sourcesFor,type Research} from './research.ts';
 
 const scope={account:'test',forum:'-100111'};
 const settings:Settings={...scope,pair:['11','22'],bot:'33',topics:{general:'General',34:'Кино'},
@@ -227,6 +230,34 @@ test('whole rows survive whitespace flattening in cited pages',async()=>{
 });
 
 const citedRow=screening('Амели','21:02');
+test('Groq cannot join a screening across a missing page line',async()=>{
+  // Expose the deployed parser in a disposable copy without calling a provider.
+  const dir=mkdtempSync(join(tmpdir(),'film-pages-'));
+  try{
+    const deploy=new URL('../../deploy/',import.meta.url);
+    copyFileSync(new URL('agent-profiles.mjs',deploy),join(dir,'pantheon-agent-profiles.mjs'));
+    const module=join(dir,'zeus-research.mjs');
+    writeFileSync(module,readFileSync(new URL('zeus-research.mjs',deploy),'utf8')+'\nexport {openedPages};');
+    const {openedPages}=await import(module);
+    const {begin}=await fixture();
+    const search={type:'mcp_call',status:'completed',name:'browser.search',output:'snippet'};
+    const done={type:'message',role:'assistant',status:'completed'};
+    for(const line of [4,5]){
+      const output=['L0: page','L1: URL: '+url,'L2: Афиша',
+        'L3: Расписание сеансов: 01.01.2027 «Амели» в кинотеатре «Мир»',`L${line}: в 21:02`].join('\n');
+      const reply={model:'openai/gpt-oss-120b',status:'completed',
+        output:[search,{...search,name:'browser.open',output},done]};
+      expect(openedPages(reply,{sourcesFor},false)[0].snippet).toBe('Расписание сеансов: '+citedRow);
+      expect(openedPages(reply,{sourcesFor},true)).toHaveLength(line===4?1:0);
+      const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[0]},
+        openedPages(reply,guard,false)));
+      expect(await turn.call()).toBe(line===4?'ok':'failed');
+      expect(await turn.end()).toBe(line===4?'По афише\n'+citedRow+'\n'+url:
+        'Не удалось проверить афишу. Не могу подтвердить сеансы после 20:00.');
+    }
+  }finally{rmSync(dir,{recursive:true,force:true})}
+});
+
 test('a matching search snippet and cited answer cannot verify a screening',async()=>{
   const {begin}=await fixture();
   const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[0]},

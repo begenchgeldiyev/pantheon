@@ -633,8 +633,9 @@ workspace-only fs, exec allowlist only.
 
 ### Seneca — the counsel for work
 
-`gods/seneca/` is no god: the one mortal at the court, a Stoic who keeps the
-owner's work at Synecta. Every weekday morning he formats the laptop's complete
+In `gods/seneca/`, `god` names Seneca's role in the household. He is the one
+mortal at court, a Stoic who advises the owner on work at Synecta.
+Every weekday morning he formats the laptop's complete
 summary for Telegram, preserving every fact, warning, status and reporting window;
 he adds no letter, philosophy, greeting or signature. The exact formatting-only
 protocol is in `gods/seneca/AGENTS.md`: a normal Markdown reply, automatic intake

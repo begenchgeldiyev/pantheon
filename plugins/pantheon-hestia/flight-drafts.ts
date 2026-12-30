@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto';
 import type {TrustedTurn} from './contracts.ts';
 import type {Message} from './plans.ts';
-import type {PublicNames} from './research.ts';
+import {matchedNames,type PublicNames} from './research.ts';
 import {cancelled,flightFields,flightQuestion,flightResult,flightSummary,normalize,reviseFlight,type Fields,type Flight} from './flights.ts';
 
 type Draft={topic:string;fields:Fields;after:number;issued:number;expires:number;code?:string;claimed?:boolean};
@@ -11,6 +11,8 @@ const lifetime=600000;
 const topicKey=({origin:o}:TrustedTurn)=>JSON.stringify([o.account,o.forum,o.topic,o.epoch]);
 const key=(turn:TrustedTurn)=>topicKey(turn)+':'+turn.origin.actor;
 const explicitTrip=/(?:^|[.!?;,]| и )\s*(?:веди|учитывай|записывай|начни вести|перестань вести|не веди) расходы (?:на |по |для |в )?поездк\p{L}*/iu;
+// Apostrophes inside city names are part of the spelling, not quotation.
+const quotes=/(?!['’])\p{Quotation_Mark}|[<>`]|(?<![\p{L}\p{M}])['’]|['’](?![\p{L}\p{M}])/gu;
 const confirmation=/^подтверждаю поиск ([a-f0-9]{8})$/u;
 const attempted=/(?:подтверждаю|подтверди|подтверждение)\s+поиск/iu;
 const flightIntent=/(?:билет|рейс|перелет)/u;
@@ -19,22 +21,32 @@ const cancelReply=/^(?:отмена|отмени|хватит|стоп|не на
 const assent=/^(?:да|ага|конечно|давай(?:те)?|ок|окей|ok|поехали|верно|правильно|договорились|подходит)(?!\p{L})/u;
 const approval=/(?<![\p{L}\d])(?:подтверждаю|подтверждаем|одобряю|соглас(?:ен|на|ны)|код [a-z0-9]+|[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})(?![\p{L}\d])/u;
 const flightSubject=/(?<!\p{L})(?:авиабилет|билет(?!ы? (?:на концерт|в кино|в театр))|рейс|перелет|вылет|маршрут|аэропорт|багаж|поиск|вариант|параметр|услови)/u;
-const lookup=/^(?:ищи|проверь|найди|поищи|посмотри|сравни)(?: (.*))?$/u;
-const independent=/^(?:покажи|расскажи|напомни|запиши|добавь|веди|сколько|когда|где|что|купил[аи]?|потратил[аи]?) /u;
+const lookup=/^(?:ищи|проверь|найди|поищи|посмотри|сравни|покажи)(?: (.*))?$/u;
+const separateSubject=/^(?:расход|бюджет|музе|погод|отел|гостиниц|ресторан|кафе|кино|фильм|сериал|концерт|билеты? (?:на концерт|в кино|в театр))/u;
+const independent=/^(?:расскажи|напомни|запиши|добавь|веди|сколько|когда|где|что|купил[аи]?|потратил[аи]?) /u;
 const edit=/^(?:поменяй|измени|исправь|поправь|замени|перенеси|поменяем|изменим) /u;
+const field=/^(?:дат[ау](?! встреч)|день|город|пункт|направление|откуда|куда|отправление|прибытие|класс|тариф|эконом|(?:пассажир|взросл|багаж|вылет|маршрут)\p{L}*)(?!\p{L})/u;
+const modifier=/^(?:\d|(?:на|в|из|до|через|для|с|без|по|туда|обратно|их|это|его|эти|так|там|пожалуйста|дешевле|подешевле)(?!\p{L}))/u;
 
-// Only the exact command can grant authority. An assent may have arbitrary
-// wording after it, but "Да, проверь музеи Томска" starts another request.
-function draftReply(text:string){
+function startsWithCity(words:string,names:PublicNames){
+  const first=matchedNames(names,words).next().value;
+  return first&&!first.previous&&first.key.startsWith('city_');
+}
+
+// Assent followed by a search still refers to the draft unless it names
+// a separate task. Without assent, guard flight subjects and constraints.
+function draftReply(text:string,names:PublicNames){
   const words=(text.match(/[\p{L}\d]+/gu)??[]).join(' ').replace(/^(?:гестия |пожалуйста |я |все )+/u,'');
   const request=words.replace(assent,'').replace(/^нет(?!\p{L})/u,'').trim().replace(/^(?:пожалуйста |я )+/u,'');
   const flight=flightSubject.test(request);
   const search=request.match(lookup),confirm=approval.test(words);
   if(!confirm){
     if(search){
-      const subject=search[1];
-      if(subject&&!/^(?:их|это|его|пожалуйста)$/u.test(subject)&&(!flight||/^расход/u.test(subject)))return;
-      return 'assent';
+      const subject=search[1]??'';
+      if(separateSubject.test(subject))return;
+      if(assent.test(words)||!subject||flight||seller.test(subject)||field.test(subject)||
+        modifier.test(subject)||startsWithCity(subject,names))return 'assent';
+      return;
     }
     if(independent.test(request))return;
   }
@@ -42,10 +54,14 @@ function draftReply(text:string){
     flight&&/(?:^не | не (?:подходит|устраивает|тот|та|верн))/u.test(words))return 'reject';
   if(edit.test(request)){
     const subject=request.replace(edit,'');
-    if(flight||/^(?:дату(?! встреч)|день|город|направление|класс|на|в|из)(?!\p{L})/u.test(subject))return 'reject';
+    if(flight||field.test(subject)||modifier.test(subject)||startsWithCity(subject,names))return 'reject';
     return;
   }
   if(confirm||assent.test(words))return 'assent';
+  // An unsupported correction must revoke the old code even if no new
+  // field can be parsed. Never infer a replacement from this fallback.
+  if(field.test(request)||startsWithCity(request.replace(/^(?:из|в|до) /u,''),names))return 'reject';
+  if(flight||seller.test(request))return 'assent';
 }
 
 // A separately named trip can coexist with a flight request. Exclude its
@@ -54,7 +70,7 @@ function withoutTripLabel(text:string){
   const trip=explicitTrip.exec(text);
   if(!trip)return text;
   const end=trip.index+trip[0].length;
-  return text.slice(0,end)+text.slice(end).replace(/^\s+(?:«[^«»]*»|“[^“”]*”|"[^"]*")(?=\s*(?:[.!?;,]|и |$))/u,'');
+  return text.slice(0,end)+text.slice(end).replace(/^\s+(?:«[^«»]*»|‹[^‹›]*›|“[^“”]*”|„[^„“]*“|"[^"]*"|‘[^‘’]*’|'[^']*')(?=\s*(?:[.!?;,]|и |$))/u,'');
 }
 
 export class FlightDrafts {
@@ -71,7 +87,7 @@ export class FlightDrafts {
     const request=withoutTripLabel(participant);
     const initial=flightFields(request,names);
     const formatted=Array.isArray(msg.entities)&&msg.entities.some(e=>e?.type==='code'||e?.type==='pre');
-    const quoted=/[«»“”"<>]/u.test(initial?request:raw);
+    const quoted=(initial?request:raw).search(quotes)>=0;
     const clean=!!msg.text&&participant===raw&&!msg.quote&&!msg.reply_to_message&&!msg.caption&&!formatted&&
       !msg.photo&&!msg.document&&!msg.video&&!msg.media_group_id&&!quoted;
     const original=clean&&!msg.voice;
@@ -80,7 +96,7 @@ export class FlightDrafts {
     const record=(flight:Flight=silent,draft?:Draft,trip=false)=>this.decisions.set(turn,{flight,draft,trip});
 
     const active=saved??[...this.drafts.values()].find(d=>d.topic===topicKey(turn));
-    const reply=active&&draftReply(text);
+    const reply=active&&draftReply(text,names);
     if(attempted.test(raw)&&reply!=='reject'){
       const code=text.match(confirmation)?.[1];
       if(original&&fresh&&later&&saved&&code&&code===saved.code)record(flightResult(saved.fields),saved);
@@ -97,12 +113,12 @@ export class FlightDrafts {
     }
     // A verified voice may authorize its own complete one-shot request.
     // Only original text can create, revise or confirm a multi-turn draft.
-    const spokenRequest=verifiedVoice&&clean&&initial&&!flightQuestion(initial);
+    const spokenRequest=verifiedVoice&&clean&&initial&&!initial.revised&&!flightQuestion(initial);
     if((!original&&!spokenRequest)||(active&&!saved&&!initial)){
       // A foreign continuation can only veto tool use on that turn.
       // A masked city can justify a question, never a lookup or an edit.
       if(initial)record({clarify:!quoted&&flightQuestion(initial)?flightSummary(initial)+'. '+flightQuestion(initial):''});
-      else if(alfa||reply||active&&reviseFlight(active.fields,raw.replace(/[«»“”"<>]/gu,''),names))record();
+      else if(alfa||reply||active&&reviseFlight(active.fields,raw.replace(quotes,' '),names))record();
       return;
     }
     const fields=initial??(saved&&reviseFlight(saved.fields,raw,names));
@@ -120,7 +136,7 @@ export class FlightDrafts {
     const trip=!!initial&&explicitTrip.test(participant);
     const question=flightQuestion(fields);
     const flight=flightResult(fields);
-    if(initial&&!question&&flight.query){
+    if(initial&&!fields.revised&&!question&&flight.query){
       this.drafts.delete(id);
       record(flight,undefined,trip);
       return;

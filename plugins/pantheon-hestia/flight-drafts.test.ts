@@ -172,6 +172,7 @@ for(const [detail,question,fix] of [
 }
 
 for(const correction of ['Нет, не 18, а 19 мая','Не на 18 мая, а на 19 мая, пожалуйста','Не 18-го а 19.05.2027',
+  'Дата вылета: 19 мая','Вылет: 19 мая','Вылет — 19 мая','Дата вылета – на 19 мая','Дата:19 мая',
   'Нет, 19-го','Нет, не 18-го, а 19-го']){
   test(`a date replacement supersedes both pending and repeated approval: ${correction}`,async()=>{
     const {open,reply,blocked,response,search,queries}=await fixture();
@@ -189,6 +190,53 @@ for(const correction of ['Нет, не 18, а 19 мая','Не на 18 мая, �
     expect(queries).toEqual([expected]);
   });
 }
+
+test('a combined answer keeps the route and fare while asking only about the date choice',async()=>{
+  const {open,reply,response,blocked}=await fixture();
+  for(const answer of ['В Сочи, на 19 мая или 20 мая','В Сочи, на 19 или 20 мая',
+    'В Сочи на 19 или 20 мая','В Сочи и на 19 мая или 20 мая','На 19 или 20 мая, в Сочи',
+    'В Сочи, вылет: 19 мая (либо 20 мая), без багажа']){
+    await reply(start);
+    const edit=await open(answer);
+    await blocked(edit);
+    expect(response(edit)).toBe('Казань → Сочи, Альфа-Тревел, 2027 г., взрослых: 2, эконом, без багажа. Дата вылета?');
+    const summary=await reply('На 20 мая');
+    expect(summary).toContain(itinerary.replace('05-19','05-20'));
+    approval(summary);
+  }
+});
+
+test('conflicting years in grouped alternatives cannot supply a year for a short answer',async()=>{
+  const {open,reply,response,blocked}=await fixture();
+  for(const choice of [' на 18 мая 2027 (или 19 мая 2028)',', на 18 мая 2027 (или 19 мая 2028)',
+    ' на 18 мая 2027 либо (19 мая 2028)']){
+    const first=await open(complete.replace(' на 18 мая 2027',choice));
+    await blocked(first);
+    expect(response(first)).toEndWith('Дата вылета с годом?');
+    expect(await reply('На 19 мая')).toEndWith('Год вылета?');
+    expect(await reply('2028')).toContain(itinerary.replace('2027','2028'));
+  }
+});
+
+test('an immediate correction revises a complete request and requires confirmation',async()=>{
+  const {open,blocked,response,search,queries}=await fixture();
+  const first=await open(complete+'. Нет, на 19 мая. Встреча в Коломбо на 20 мая 2028.');
+  await blocked(first);
+  expect(response(first)).toContain(itinerary);
+  expect((await search(await open(approval(response(first))))).status).toBe('ok');
+  expect(queries).toEqual([expected]);
+  const invalid=await open(complete+'. Нет, на другую дату.');
+  await blocked(invalid);
+  expect(response(invalid)).not.toContain('Подтверждаю поиск');
+  const repeated=await open(complete+'.\nНет, на 20 мая. Точнее, на 19 мая.');
+  await blocked(repeated);
+  expect(response(repeated)).toContain(itinerary);
+  for(const sentence of ['Встреча в Коломбо на 20 мая 2028.','Не записывай цену билетов.']){
+    const adjacent=await open(complete+'. '+sentence);
+    expect((await search(adjacent)).status).toBe('ok');
+    expect(queries.at(-1)).toBe(expected.replace('05-19','05-18'));
+  }
+});
 
 for(const [correction,replaced] of [
   ['Нет, не в Сочи, а в Коломбо',true],['Не в Сочи, а Коломбо',true],['Нет, не Сочи, а Коломбо',true],

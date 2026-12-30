@@ -6,7 +6,7 @@ const adults:Record<string,number>={один:1,одного:1,два:2,двое:
 type City={key:string;term:string;previous?:string};
 export type Flight={query?:string;link?:string;clarify?:string};
 export type Fields={seller:string;from?:City;to?:City;day?:string;year?:string;count?:number;
-  economy?:boolean;baggage?:string;returnTrip?:boolean;children?:boolean;unclear?:boolean};
+  economy?:boolean;baggage?:string;returnTrip?:boolean;children?:boolean;unclear?:boolean;revised?:boolean};
 
 export const normalize=(text:string)=>text.toLowerCase().replaceAll('ё','е').replace(/[\r\n\u2028\u2029]+/gu,';').replace(/\s+/gu,' ').trim();
 export const cancelled=/(?<!\p{L})(?:отмени(?:ть)? поиск|отмена поиска|не (?:надо |нужно )?(?:искать|ищи|смотри|проверяй|отправляй|передавай))(?!\p{L})/u;
@@ -18,6 +18,15 @@ const alternative=/(?<!\p{L})(?:или|либо)(?!\p{L})/gu;
 const otherClass=/(?<!\p{L})(?:бизнес(?:[- ]?класс)?|премиум|первый класс)(?!\p{L})/u;
 const children=/ребен|дет[еиья]|младен/u;
 const roundTrip=/обратно|туда[- ]обратно/u;
+
+// Unwrap choices before checking date prefixes, so every explicit year
+// participates. Only a flight label can introduce a value after punctuation.
+function flightText(text:string){
+  return text.replace(/ ?\( *((?:или|либо) [^()]+?) *\)/gu,' $1')
+    .replace(/((?:или|либо) )\( *([^()]+?) *\)/gu,'$1$2')
+    .replace(/(^|[,;] ?)(?:дат[ау](?: вылета)?|вылет)(?: ?[:\p{Pd}] ?| )(не |на |(?=\d))/gu,
+      (_,start,prefix)=>start+(prefix||'на '));
+}
 
 // Only a full date (#) supplies a departure. A bare day (~) can still
 // signal a choice or a correction. Keep literal markers out of the grammar.
@@ -130,8 +139,8 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
     return /(?<!\p{L})(?:авиабилет|билет|рейс|перелет)/u.test(clause);
   });
   if(!request||/(?<!\p{L})(?:не|нельзя|отмени) $/u.test(words.slice(0,request.index)))return;
-  const [first,...rest]=words.slice(request.index).split(/[!?;]|\.(?!\d)/u);
-  const [path,...clauses]=first.split(/,| (?:и|а|но) /u);
+  const [first,...rest]=words.slice(request.index).split(/(?:[!?;]|\.(?!\d))+/u);
+  const [path,...clauses]=flightText(first).split(/,| (?:и|а|но) /u);
   let sentence=path;
   for(const part of clauses){
     const clause=part.trim();
@@ -154,24 +163,32 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
   const matches=[...matchedNames(names,sentence)];
   const seller=matches.find(m=>m.key==='alfa_travel');
   if(!seller)return;
-  if(rest[0]&&fareDetails(rest[0]))sentence+=' '+rest[0];
+  if(rest[0]&&fareDetails(rest[0]))sentence+=' '+rest.shift();
   else if(/^\s*\(?(?:или|либо)(?!\p{L})/u.test(rest[0]??''))sentence+=' или';
   const text=sentence.replace(/\S+/gu,t=>/[@_/\\]|:\S/u.test(t)?',':t).replace(/\s+/gu,' ').trim();
-  const fields:Fields={seller:seller.term};
+  let fields:Fields={seller:seller.term};
   route(fields,matches.filter(m=>/^city_[a-z]{3}$/.test(m.key)));
   details(fields,text,true);
   if(children.test(first))fields.children=true;
   if(roundTrip.test(first))fields.returnTrip=true;
   if(otherClass.test(first))fields.economy=false;
+  // An immediate retraction revokes one-shot authority. Do not scan later
+  // sentences for replacement dates, cities or other details.
+  for(const part of rest){
+    const correction=part.trim();
+    if(/^не (?:веди|учитывай|записывай) /u.test(correction))break;
+    if(!/^(?:нет|не|лучше|точнее|поправка|поменяй|исправь|дата вылета|вылет)(?!\p{L})/u.test(correction))break;
+    const edit=reviseFlight(fields,correction,names);
+    fields={...(edit??{...fields,unclear:true}),revised:true};
+  }
   return fields;
 }
 
 // Continuations must consist entirely of route, departure and fare details.
 // A city mentioned in an unrelated request is never an edit.
 export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields|undefined {
-  const text=normalize(input).replace(/[.!?]+$/u,'').replace(/[, ]+пожалуйста$/u,'')
-    .replace(/^(?:(?:нет|лучше|тогда|давай|поменяй|исправь|пожалуйста)[, ]+)+/u,'')
-    .replace(/^(?:дат[ау](?: вылета)?|вылет) (не |на |(?=\d))/u,(_,prefix)=>prefix||'на ');
+  const text=flightText(normalize(input).replace(/[.!?]+$/u,'').replace(/[, ]+пожалуйста$/u,'')
+    .replace(/^(?:(?:нет|лучше|точнее|поправка|тогда|давай|поменяй|исправь|пожалуйста)[:, ]+)+/u,''));
   // Reject X first. A bare replacement can then fill that particular gap.
   if(text.startsWith('не ')){
     const [rejected,replacement]=text.slice(3).split(/,? а /u);
@@ -207,9 +224,30 @@ function editField(saved:Fields,left:string,names:PublicNames,right=''){
 }
 
 function parseEdit(saved:Fields,text:string,names:PublicNames,previousDay=saved.day):Fields|undefined {
+  if(!text.match(alternative))return parseOption(saved,text,names,previousDay);
+  // Keep a choice local to its clause. Never skip an unrecognized clause
+  // to harvest a city or a date from another instruction.
+  let fields=saved;
+  for(const clause of text.replace(/, ?(?=(?:или|либо) )/gu,' ').split(/ *[,;] */u)){
+    const edit=parseChoice(fields,clause,names,previousDay);
+    if(!edit)return;
+    fields=edit;
+  }
+  return fields;
+}
+
+function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:string):Fields|undefined {
   const [option,right]=text.split(alternative);
   if(right===undefined)return parseOption(saved,text,names,previousDay);
-  const left=option.replace(/[, (]+$/u,'');
+  // "В Сочи на 19 или 20 мая" has the same boundary without a comma.
+  const prefix=option.match(/^(.+?) (?:и )?(?=на \d)/u);
+  if(prefix){
+    const edit=parseOption(saved,prefix[1],names,previousDay);
+    if(!edit)return;
+    saved=edit;
+    text=text.slice(prefix[0].length);
+  }
+  const left=option.slice(prefix?.[0].length??0).replace(/[, (]+$/u,'');
   // A bare list answers the open question, even when only the second
   // city is known or has a preposition. It cannot supply a new route.
   if((!saved.from||!saved.to)&&(cityName(names,left)||

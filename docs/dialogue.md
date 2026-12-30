@@ -145,10 +145,37 @@ Read the actual ordered images independently. The pinned processor decodes each 
 
    The correction proposes 15:00–15:30 from the original interval. Recheck
    conflicts and ask for approval of the revised proposal before `confirm`.
-   Use the revision actually shown to the owner (initially 0). Never map an old
-   reply to a newer revision. `context` is for a short unqualified reply; use
-   the original request/item if explicit. On `ask`, ambiguity, cancellation,
-   changed remote state or expiry (15 idle minutes), stop and clarify.
+   Bind each reply to the original question, including its request, item and
+   shown revision (initially 0). Zeus passes the owner's words verbatim.
+   Telegram reply metadata may be absent. Use `context` only as a hint for a
+   short reply. If the target is uncertain or you get `ask:"target"`, leave
+   everything unchanged and offer a short choice from known alternatives,
+   e.g. «Что не переносить — созвон в 15:00 или встречу в 17:00?»
+
+   For «Стой, не переноси» or «Последнее делать не надо», use `cancel` instead
+   of `confirm` on that one pending proposal. This example withdraws the
+   revised proposal above.
+
+   ```json
+   {"action":"cancel","owner":"123","calendar":"primary","request":"m42","item":"a","revision":1}
+   ```
+
+   Both actions default to revision 0. A mismatch on a fresh pending proposal
+   returns `ask:"confirmation"`. On that result, `expired` (15 idle minutes)
+   or changed remote state, stop and clarify. Never apply an old reply to a
+   newer revision.
+
+   Only `cancelled` confirms withdrawal. It leaves events and other proposals
+   intact. The receipt survives restarts and repeats of `cancel`, `prepare`,
+   `resolve` or a late `confirm`. A `followup` on it asks for a target.
+   `context` excludes withdrawn proposals before checking ambiguity. Even if
+   only one other proposal remains, never redirect a late «Да» or repeated
+   stop to it. If you cannot identify the original question, ask.
+
+   Only one of `cancel` and `confirm` can win. If confirmation won, `cancel`
+   returns `unknown` with the same `lookup` while the write is unresolved.
+   Reconcile first by read-only lookup and `resolve` (step 3). Preserve
+   `verified` or `failed` results. Never promise cancellation or undo a write.
 
 2. Only a **fresh** `status:"ready"` permits one write using `fields`. `proposal`,
    `target`, `lookup` and `followup` previews are never write permission. The

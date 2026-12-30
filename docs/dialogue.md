@@ -516,7 +516,9 @@ user with mode 0700. Before invoking the wrapper the plugin exclusively creates
 an empty mode-0600 file keyed by account, owner and Telegram message ID.
 During note capture the plugin reserves the same identity for standalone text
 timer requests and every eligible standalone voice fragment, even when its
-transcript is missing. The marker stores no text or audio and schedules no job.
+transcript is missing. Standalone voice commands for private project tasks
+also reserve this identity, including list queries. The marker stores no
+text or audio and schedules no job.
 Ordinary messages outside capture and unrelated text notes create no timer state.
 Markers survive cancellation, draft expiry and restart. Before interpreting
 any shortcut, the plugin silently consumes a replay if the matching entry
@@ -529,6 +531,63 @@ privately before deciding on any new request. Never delete the record to
 force a retry. Preserve this directory with the corresponding job state in
 the [recovery capture](openclaw-recovery.md#2-prepare-a-consistent-recovery-capture)
 and retain it on rollback.
+
+### Private project tasks
+
+The Zeus shortcut uses the original owner text or one uncaptioned voice
+transcript on the configured account. It requires the trusted Telegram origin
+and an absolute `PANTHEON_PROFILE_FILE` in an existing private directory
+(0700, gateway user). It does not read the profile or connections inventory.
+Keep one gateway writer for this DM. The first task change or replay record
+creates `tasks.<account>.<owner>.json` (0600) beside the profile. Each atomic
+replacement includes the project lists and processed Telegram message IDs,
+even for removed tasks. Capture and restore that file with the private state.
+Keep the latest file through upgrades and rollback. A missing file starts
+with empty lists and no replay protection for earlier messages.
+
+Keep the [timer markers](#short-timers) with the task file. The plugin
+reserves a recognized voice command before reading or writing a list, even
+for a lookup or a rejected change. If it cannot reserve the message, it
+declines the command. After restart, a different transcription of that
+message cannot trigger a timer, change a setting or edit a list.
+
+Try these as separate messages. Project names may be quoted or spoken.
+
+1. «В задачи проекта “Маяк” добавь фильтр и экспорт» saves both items.
+   «Запомни задачи проекта Маяк: фильтр и экспорт» also works.
+2. «Экспорт уже готов, ещё нужен импорт» completes export and adds import
+   together. An unnamed update needs a unique matching task across projects.
+   With no match, the message follows normal routing. The shortcut records
+   only its ID so a replay cannot change a project added later.
+   A question such as «Экспорт уже готов, ещё нужен импорт?» with a matching
+   task prompts one clarification and leaves the list unchanged. The same
+   applies to conflicting instructions such as «Экспорт уже готов, ещё нужен
+   импорт, но пока не записывай». Send a new instruction to make the change.
+   List queries can end in a question mark.
+3. After a different topic or restart, «Покажи, что осталось по Маяку» or
+   «Покажи задачи проекта Маяк» lists фильтр and импорт. «Покажи все задачи
+   проекта Маяк» also shows экспорт marked complete.
+4. «Переименуй задачу фильтр в поиск в проекте Маяк», «Отметь задачу поиск
+   выполненной в проекте Маяк» and «Удали задачу поиск из проекта Маяк» act
+   on that project alone. If asked to clarify, repeat the command with the
+   project name. If «в» could belong to either task title, quote the titles,
+   as in «Переименуй задачу “вход в систему” в “авторизацию” в проекте Маяк».
+
+During note capture, commands are draft material. For a recognized task
+command the shortcut saves only the message ID, including when the draft
+has just expired. A replay after «Отмена», «Готово» or restart cannot apply
+the command. If the configured task file cannot record the ID, the shortcut
+refuses that fragment with a warning. Other note fragments leave no record
+in the task file.
+«Составь список из этого текста» is a one-time summary. Neither temporary
+notes nor one-time summaries save tasks. Scheduling requires a
+separate request. The shortcut never invokes a calendar, tracker or shared chat.
+Keep names and individual items within 256 characters and full lists within
+3,800 characters. If a change would exceed the limit, the plugin keeps the
+original lists and records the message ID. Freeing space cannot make that
+message take effect on replay. The private file has a 64 KiB limit. If the
+file cannot fit even the ID or storage is unsafe, the plugin reports that
+the list is unavailable. Preserve the file and investigate privately.
 
 ### Voice and text replies
 

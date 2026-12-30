@@ -11,13 +11,26 @@ export type Fields={seller:string;from?:City;to?:City;day?:string;year?:string;c
 export const normalize=(text:string)=>text.toLowerCase().replaceAll('ё','е').replace(/[\r\n\u2028\u2029]+/gu,';').replace(/\s+/gu,' ').trim();
 export const cancelled=/(?<!\p{L})(?:отмени(?:ть)? поиск|отмена поиска|не (?:надо |нужно )?(?:искать|ищи|смотри|проверяй|отправляй|передавай))(?!\p{L})/u;
 const dates=/(?<![\p{L}\d_.-])(?:(20\d\d)-(\d\d)-(\d\d)|(\d{1,2})(?:\.(\d{1,2})(?:\.(20\d\d))?|(?:-го)? (января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?: (20\d\d))?))(?![\p{L}\d_]|\.\d)/gu;
-const passengers=/(?<![\p{L}\d])(?:(один|одного|два|двое|двух|три|трое|трех|[1-9]) (?:взрослых|взрослого|взрослый|человек[а]?|пассажир[аов]*)|(?:на|для) (двоих|троих))(?!\p{L})/gu;
+// Match the whole labelled value even when it cannot supply a count. A
+// range, an unsupported word or a second count must revoke an earlier one.
+const passengers=/(?<![^\s,;])(?:(?:(?:на|для) )?(\d{1,2}(?:,| ?[\p{Pd}+/−] ?)\d+|[^\s,;]+) (?:взрослых|взрослого|взрослый|человека?|пассажир[аов]*)|(?:на|для) (двоих|троих))(?!\p{L})/gu;
 const economy=/(?<!\p{L})эконом(?:[- ]?класс)?(?!\p{L})/gu;
 const bags=/(?<!\p{L})(?:без багажа|с багажом)(?!\p{L})/gu;
-const alternative=/(?<!\p{L})(?:или|либо)(?!\p{L})/gu;
-const otherClass=/(?<!\p{L})(?:бизнес(?:[- ]?класс)?|премиум|первый класс)(?!\p{L})/u;
+const alternative=/(?<!\p{L})(?:или|либо)(?: же)?(?!\p{L})/gu;
+const otherClass=/(?<!\p{L})(?:бизнес(?:[- ]?класс)?|премиум|первый класс)(?!\p{L})/gu;
 const children=/ребен|дет[еиья]|младен/u;
 const roundTrip=/обратно|туда[- ]обратно/u;
+
+function adultCount(word:string){
+  return Object.hasOwn(adults,word)?adults[word]:/^[1-9]$/u.test(word)?Number(word):undefined;
+}
+
+// Protect a sign, decimal comma or range from the clause and correction
+// separators. Keep the label, but never let a fragment become a valid count.
+function flightInput(input:string){
+  return normalize(input).replace(passengers,(phrase,value)=>
+    value&&/[, \p{Pd}]/u.test(value)?phrase.replace(value,'…'):phrase);
+}
 
 // Unwrap choices before checking date prefixes, so every explicit year
 // participates. Only a flight label can introduce a value after punctuation.
@@ -43,20 +56,29 @@ function departure({year,day}:Fields){
   if(Number.isFinite(+date)&&date.toISOString().startsWith(iso))return iso;
 }
 
-// A date can refer back past intervening fare details. Otherwise the
-// preceding field also works for unknown options ("эконом или комфорт").
-function fieldAtEnd(left:string,right=''){
-  if(right&&/^(?:же )?(?:лучше )?(?:на [#~]|#)/u.test(dateShape(right.trim())))return 'day';
+function fareField(text:string,edge:'start'|'end'){
+  const atEdge=(pattern:RegExp)=>edge==='start'?text.search(pattern)===0:
+    [...text.matchAll(pattern)].some(m=>m.index+m[0].length===text.length);
+  const word=edge==='start'?text.split(' ',1)[0]:text.slice(text.lastIndexOf(' ')+1);
+  if(atEdge(passengers)||Object.hasOwn(adults,word))return 'count';
+  if(atEdge(bags))return 'baggage';
+  if(atEdge(economy)||atEdge(otherClass))return 'economy';
+}
+
+// An explicit second option can reach back across unrelated details.
+// For shorthand or unknown options ("эконом или комфорт"), use the first.
+function choiceField(left:string,right=''){
+  const next=revision(right).body;
+  const explicit=fareField(next,'start');
+  if(explicit)return explicit;
+  if(/^(?:(?:на|в) )?20\d\d(?!\d|-\d)/u.test(next))return 'year';
+  if(/^(?:на |#)/u.test(dateShape(next)))return 'day';
+  if(/^из /u.test(next))return 'from';
+  if(/^(?:в|до) /u.test(next))return 'to';
   const text=left.replace(/[, (]+$/u,'');
-  const ends=(pattern:RegExp)=>[...text.matchAll(pattern)].some(m=>m.index+m[0].length===text.length);
-  if(ends(passengers)||/(?:^| )(?:один|двое|два|трое|три)$/u.test(text))return 'count';
-  if(ends(bags))return 'baggage';
-  if(ends(economy)||text.match(otherClass)?.[0]===text)return 'economy';
-  if(/[#~](?: года)?$/u.test(dateShape(text))){
-    if(/^\s*(?:же )?(?:(?:на|в) )?20\d\d(?!\d|-\d)/u.test(right))return 'year';
-    if(/(?:^| )[1-9]$/u.test(text)&&right.trimStart().search(passengers)===0)return 'count';
-    return 'day';
-  }
+  const fare=fareField(text,'end');
+  if(fare)return fare;
+  if(/[#~](?: года)?$/u.test(dateShape(text)))return 'day';
   if(/(?:^| )20\d\d(?: года?)?$/u.test(text))return 'year';
   const side=[...text.matchAll(/(?:^| )(из|в|до) /gu)].at(-1);
   if(side&&/^[\p{L}\p{Pd}'’ ]+$/u.test(text.slice(side.index+side[0].length)))return side[1]==='из'?'from':'to';
@@ -65,9 +87,12 @@ function fieldAtEnd(left:string,right=''){
 // Missing fields survive an edit. Multiple candidates clear just the affected
 // field, including short alternatives such as "18 или 19 мая".
 function details(fields:Fields,text:string,initial=false){
-  const candidates=[...text.matchAll(dates)];
+  const people=[...text.matchAll(passengers)];
+  if(people.length)fields.count=people.length===1?adultCount(people[0][1]??people[0][2]):undefined;
+  const departureText=text.replace(passengers,' ');
+  const candidates=[...departureText.matchAll(dates)];
   const found=candidates.filter(m=>!initial||
-    /(?:^|\s)(?:на|вылет|вылетом|билеты|авиабилеты|рейс|перелет|(?:или|либо)(?: же)?(?: лучше)?) $/u.test(text.slice(0,m.index)));
+    /(?:^|\s)(?:на|вылет|вылетом|билеты|авиабилеты|рейс|перелет|(?:или|либо)(?: же)?(?: лучше)?) $/u.test(departureText.slice(0,m.index)));
   if(found.length){
     const years=new Set(found.map(m=>m[1]??m[6]??m[8]).filter(Boolean));
     if(years.size)fields.year=years.size===1?[...years][0]:undefined;
@@ -76,19 +101,15 @@ function details(fields:Fields,text:string,initial=false){
     fields.day=candidates.length===1?
       [month??m??String(months.indexOf(name)+1),day??d].map(v=>v.padStart(2,'0')).join('-'):undefined;
   }
-  const people=[...text.matchAll(passengers)];
-  if(people.length){
-    const word=people[0][1]??people[0][2];
-    fields.count=people.length===1?adults[word]??Number(word):undefined;
-  }
-  if(text.match(economy)||otherClass.test(text))fields.economy=!otherClass.test(text);
+  if(text.match(otherClass))fields.economy=false;
+  else if(text.match(economy))fields.economy=true;
   const baggage=text.match(bags);
   if(baggage)fields.baggage=baggage.length===1?baggage[0]:undefined;
   if(children.test(text))fields.children=true;
   if(roundTrip.test(text))fields.returnTrip=true;
   const options=text.split(alternative);
   for(let i=1;i<options.length;i++){
-    const field=fieldAtEnd(options[i-1],options[i]);
+    const field=choiceField(options[i-1],options[i]);
     if(field)delete fields[field];
     else fields.unclear=true;
   }
@@ -123,8 +144,15 @@ function withoutFare(text:string){
   return text.replace(passengers,' ').replace(economy,' ').replace(otherClass,' ').replace(bags,' ');
 }
 
+// In "два или три взрослых" only the second value has the label.
+function sharedPassengerLabel(left:string,right:string){
+  return /^(?:(?:на|для) )?[^\s,;]+$/u.test(left)&&revision(right).body.search(passengers)===0;
+}
+
 function fareDetails(text:string){
-  return !withoutFare(text).replace(/(?<![\p{L}\d])(?:[1-9]|один|двое|два|трое|три) (?=(?:или|либо) )/gu,' ')
+  const options=text.trim().split(alternative);
+  if(options.length===2&&sharedPassengerLabel(options[0].trimEnd(),options[1]))text=options[1];
+  return !withoutFare(text)
     .replace(/(?<!\p{L})(?:или|либо) (?:[1-9]|один|двое|два|трое|три|без|20\d\d(?: года)?)(?![\p{L}\d])/gu,' ')
     .replace(/(?<!\p{L})(?:и|или|либо)(?!\p{L})|[,\s]/gu,'');
 }
@@ -174,7 +202,7 @@ function instructions(text:string){
 // Only the participant's flight instruction can start a request. Later
 // instructions cannot fill gaps in the route or supply a calendar date.
 export function flightFields(input:string,names:PublicNames):Fields|undefined {
-  const words=normalize(input);
+  const words=flightInput(input);
   if(cancelled.test(words))return;
   const command=/(?<!\p{L})(?:найди|поищи|посмотри|проверь|подбери|ищи|сравни|можешь (?:найти|поискать|посмотреть|проверить))(?!\p{L})/gu;
   const request=[...words.matchAll(command)].find(m=>{
@@ -226,7 +254,7 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
   for(const {body,left} of choices)fields=questionOption(fields,body,names,left);
   if(children.test(restrictions))fields.children=true;
   if(roundTrip.test(restrictions))fields.returnTrip=true;
-  if(otherClass.test(restrictions))fields.economy=false;
+  if(restrictions.match(otherClass))fields.economy=false;
   // An immediate retraction revokes one-shot authority. Do not scan later
   // sentences for replacement dates, cities or other details.
   for(const part of rest){
@@ -241,7 +269,7 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
 // Continuations must consist entirely of route, departure and fare details.
 // A city mentioned in an unrelated request is never an edit.
 export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields|undefined {
-  const reply=normalize(input).replace(/[.!?;]+$/u,'').replace(/^\( *([^()]+?) *\)$/u,'$1');
+  const reply=flightInput(input).replace(/[.!?;]+$/u,'').replace(/^\( *([^()]+?) *\)$/u,'$1');
   const {body,choice}=revision(reply.replace(/[, \p{Pd}]+пожалуйста$/u,''));
   if(choice)return questionOption(saved,body,names);
   const text=flightText(body);
@@ -275,8 +303,8 @@ function editField(saved:Fields,left:string,names:PublicNames,right=''){
   const city=cityName(names,left);
   if(city&&city[0]===saved.from?.key)return 'from';
   if(city&&city[0]===saved.to?.key)return 'to';
-  if(!/^(?:на )?~$/u.test(dateShape(left))&&!parseOption(saved,left,names))return;
-  return fieldAtEnd(left,right);
+  if(!sharedPassengerLabel(left,right)&&!/^(?:на )?~$/u.test(dateShape(left))&&!parseOption(saved,left,names))return;
+  return choiceField(left,right);
 }
 
 // An explicit option can refer back past intervening fare details. It
@@ -284,7 +312,7 @@ function editField(saved:Fields,left:string,names:PublicNames,right=''){
 function questionOption(saved:Fields,body:string,names:PublicNames,left=''){
   const fields={...saved};
   body=flightText(body);
-  const field=editField(saved,body,names)??(body.startsWith('на ')?'day':fieldAtEnd(left,body));
+  const field=editField(saved,body,names)??choiceField(left,body);
   if(!field)return {...fields,unclear:true};
   delete fields[field];
   if(field==='day'){
@@ -340,8 +368,8 @@ function parseOption(saved:Fields,text:string,names:PublicNames,previousDay=save
   if(ordinal)return {...fields,day:previousDay&&previousDay.slice(0,3)+ordinal[1].padStart(2,'0')};
   const year=text.match(/^(20\d\d)(?: год[ау]?)?$/u);
   if(year)return {...fields,year:year[1]};
-  if(/^(?:[1-9]|один|двое|трое)$/u.test(text))return {...fields,count:adults[text]??Number(text)};
-  const stripped=withoutFare(text.replace(dates,' '))
+  if(/^(?:[1-9]|один|двое|трое)$/u.test(text))return {...fields,count:adultCount(text)};
+  const stripped=withoutFare(text).replace(dates,' ')
     .replace(/(?<!\p{L})(?:туда и обратно|в одну сторону|только взрослые)(?!\p{L})/gu,' ');
   const remaining=stripped.replace(/(?<![\p{L}\d])(?:на|для|вылет|года?|и)(?![\p{L}\d])/gu,' ')
     .replace(/[,;\s]+/gu,' ').trim();

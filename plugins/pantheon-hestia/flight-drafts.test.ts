@@ -256,17 +256,70 @@ test('a trailing alternative or rejected date keeps the fare and asks only for d
   expect(queries).toEqual(requests.map(()=>expected));
 });
 
-test('a separate option only questions the named field, including conflicting explicit years',async()=>{
+const missingCount='Казань → Сочи, Альфа-Тревел, 2027-05-18, эконом, без багажа. Сколько взрослых?';
+for(const count of ['Два или три взрослых','Двое или трое взрослых','2 или 3 взрослых',
+  '0 взрослых','10 взрослых','четверо взрослых','2–3 взрослых','Нет, -1 взрослый','1,5 взрослых']){
+  test(`a passenger constraint revokes pending and repeated approval: ${count}`,async()=>{
+    const {bridge,open,reply,response,blocked,search,queries,calls}=await fixture();
+    await reply(start);
+    const old=approval(await reply('В Сочи'));
+    const pending=await open(old);
+    const edit=await open(count);
+    await blocked(edit);
+    expect(bridge.allowed(edit,'budget.add')).toBeFalse();
+    expect((await bridge.invoke(edit,'budget.add',{})).status).toBe('denied');
+    await blocked(pending);
+    await blocked(await open(old));
+    expect(response(edit)).toBe(missingCount);
+    const summary=await reply('Трое взрослых');
+    const current=approval(summary);
+    expect(current).not.toBe(old);
+    expect((await search(await open(current))).status).toBe('ok');
+    expect(queries).toEqual([expected.replace('05-19','05-18').replace('взрослых: 2','взрослых: 3')]);
+    expect(calls).toEqual([]);
+  });
+}
+
+test('only a single validated passenger count can complete a one-shot request',async()=>{
+  const {open,response,blocked,reply,search,queries}=await fixture();
+  const requests=['0 взрослых','10 взрослых','01 взрослый','-1 взрослый','четверо взрослых',
+    '2–3 взрослых','два или три взрослых','10 или 11 взрослых','двое взрослых, 10 взрослых']
+    .map(count=>complete.replace('двое взрослых',count));
+  for(const count of ['2 - 3 взрослых','1,5 взрослых','1.5 взрослых'])
+    requests.push(complete.replaceAll(',','').replace('двое взрослых',count));
+  for(const request of requests){
+    const turn=await open(request);
+    await blocked(turn);
+    expect(response(turn)).toBe(missingCount);
+    approval(await reply('Трое взрослых'));
+  }
+  for(const count of [1,9]){
+    const request=await open(complete.replace('двое взрослых',count===1?'1 взрослый':'9 взрослых')+'. Запиши на 3 взрослых.');
+    expect((await search(request)).status).toBe('ok');
+    expect(queries.at(-1)).toBe(expected.replace('05-19','05-18').replace('взрослых: 2','взрослых: '+count));
+  }
+});
+
+test('a trailing option only questions the named field, including conflicting explicit years',async()=>{
   const {open,reply,response,blocked}=await fixture();
   for(const [suffix,question,clarify] of [
-    [', или трое взрослых','Сколько взрослых?','Двое'],
+    [' или трое взрослых','Сколько взрослых?','Трое взрослых'],
+    [' (или трое взрослых)','Сколько взрослых?','Трое взрослых'],
+    [', или трое взрослых','Сколько взрослых?','Трое взрослых'],
+    [' либо трое','Сколько взрослых?','Трое взрослых'],
+    [' либо на двоих','Сколько взрослых?','Двое'],
+    [' или бизнес','Подходит ли экономкласс?','Эконом'],
+    [' или 2028 года','Год вылета?','2027'],
     ['. Или в Москву','Куда летим?','В Сочи'],
     [', либо на 19 мая 2028','Дата вылета с годом?','На 18 мая 2027'],
   ]){
     const turn=await open(complete+suffix);
     await blocked(turn);
     expect(response(turn)).toEndWith(question);
-    expect(await reply(clarify)).toContain(itinerary.replace('05-19','05-18'));
+    const summary=await reply(clarify);
+    const original=itinerary.replace('05-19','05-18');
+    expect(summary).toContain(clarify==='Трое взрослых'?original.replace('взрослых: 2','взрослых: 3'):original);
+    approval(summary);
   }
 });
 
@@ -369,7 +422,8 @@ test('a draft expires ten minutes after creation, including a pending confirmati
 });
 
 test('a correction, cancellation or replacement wins during the final asynchronous access check',async()=>{
-  for(const edit of ['Нет, на 19 мая','Нет, не 18, а 19 мая','Отмени поиск','Не ищи','Передумала',start.replace('Казани','Томска')]){
+  for(const edit of ['Нет, на 19 мая','Нет, не 18, а 19 мая','Два или три взрослых','10 взрослых',
+    'Отмени поиск','Не ищи','Передумала',start.replace('Казани','Томска')]){
     const {open,reply,search,research,blocked,queries}=await fixture();
     await reply(start);
     const code=approval(await reply('В Сочи'));
@@ -406,6 +460,8 @@ test('one-shot lookup keeps an explicit independent trip and unrelated operation
   await reply(start);
   const unrelated=await open('Проверь расходы в Сочи на 3 взрослых');
   expect(bridge.flight(unrelated)).toBeUndefined();
+  expect(bridge.flight(await open('Проверь расходы на 2 или 3 взрослых'))).toBeUndefined();
+  expect(bridge.flight(await open('Запиши на 10 взрослых'))).toBeUndefined();
   expect((await bridge.invoke(unrelated,'budget.list',{})).status).toBe('ok');
   expect(bridge.flight(await open('Проверь расходы в Сочи или в Коломбо'))).toBeUndefined();
   expect(await reply('В Сочи')).toContain('взрослых: 2');

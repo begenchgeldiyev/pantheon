@@ -107,18 +107,19 @@ function report(s:State,rows:Connection[],raw:string) {
 }
 
 function standaloneName(arg:string,inventory:()=>Connection[]) {
-  const quoted=arg.match(/^«(.+)»$|^"(.+)"$/);
-  const name=quoted?.[1]??quoted?.[2]??arg;
+  const target=arg.replace(/^на /,'');
+  const quoted=target.match(/^«(.+)»$|^"(.+)"$/);
+  const name=quoted?.[1]??quoted?.[2]??target;
   if(!/^.{1,48}$/u.test(name))return false;
   const words=name.split(' ');
   const plausible=words.every(word=>/^[\p{L}\p{Nd}][\p{L}\p{M}\p{Nd}]*(?:[._+-][\p{L}\p{M}\p{Nd}]+)*\+*$/u.test(word));
   if(plausible && (quoted || words.length===1))return true;
   if(!plausible && !connectionName.test(name))return false;
 
-  // A longer configured name can itself start with a known name or alias.
+  // A configured name can start with «на» or with a shorter known name.
   const known=[...documentedConnections,...validate(inventory()).flatMap(r=>[r.name,r.id])];
-  if(known.some(label=>equal(label,name)))return true;
-  if(!plausible || known.some(label=>name.startsWith(label.toLowerCase()+' ')))return false;
+  if(known.some(label=>equal(label,arg) || equal(label,name)))return true;
+  if(!plausible || known.some(label=>arg.startsWith(label.toLowerCase()+' ') || name.startsWith(label.toLowerCase()+' ')))return false;
   return words.length===2 || /^[\p{Script=Latin}\p{M}\d ._+-]+$/u.test(name);
 }
 
@@ -132,7 +133,7 @@ function parse(text:string) {
   const bare=cmd.match(/^(верни|(?:я )?купил|используй) (.+)$/);
   if(bare) {
     const [,verb,arg]=bare;
-    const subscription=arg.match(/^подписку(?: (?:на )?(.+))?$/);
+    const subscription=arg.match(/^подписку(?: (.+))?$/);
     if(subscription) {
       if(/[\r\n\u2028\u2029]/.test(text.trim()))return;
       return {op:'clarify',arg:subscription[1]??'',bare:true};

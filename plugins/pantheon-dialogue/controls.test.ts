@@ -111,6 +111,27 @@ test('explicit subscriptions accept the whole configured name even when a shorte
   } finally {f.cleanup();}
 });
 
+test('a configured subscription name can start with the optional preposition на',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    f.rows[2].name='На связи';
+    f.rows[3].name='На связи без границ';
+    const before=f.read();
+    for(const text of ['Купил подписку На связи без границ','Верни подписку на На связи без границ',
+      'Используй подписку «На связи без границ»','Купил подписку на "На связи без границ"'])
+      expect(await f.run(text),text).toContain('Уточни');
+    const after=readFileSync(f.file,'utf8');
+    for(const text of ['Верни подписку На связи завтра','Купил подписку На связи без границ завтра',
+      'Используй подписку на На связи без границ завтра'])
+      expect(await f.run(text),text).toBeUndefined();
+    expect(readFileSync(f.file,'utf8')).toBe(after);
+    expect(f.read().profiles).toEqual(before.profiles);
+    expect(f.read().revision).toBe(before.revision);
+    expect(f.prompts).toEqual([]);
+    expect(calls).toBe(0);
+  } finally {f.cleanup();}
+});
+
 test('explicit Hestia override survives common change, reserve in use',async()=>{
   const f=fixture();
   try {

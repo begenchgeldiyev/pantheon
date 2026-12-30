@@ -1290,6 +1290,7 @@ test('Alfa: missing or quoted route needs clarification; quoted intent and negat
 
 const kazan='Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых, эконом, без багажа';
 const sochiQuery='авиабилеты Казань Сочи Альфа-Тревел 2027-05-19 взрослых: 2 эконом без багажа';
+const ticketExpense=(actor=11)=>({date:'2026-12-24',currency:'RUB',amount:'5000',purpose:'билеты',category:'транспорт',completed:true,payer:String(actor)});
 async function alfaFlow(t){
   const {begin,sent}=await questions(t,undefined,{...publicNames,
     'казани':['city_kzn','Казань'],'сочи':['city_aer','Сочи']});
@@ -1312,8 +1313,9 @@ async function alfaFlow(t){
   async function blocked(text,options){
     const before=queries.slice();
     const turn=await open(text,options);
-    // This general query would be valid on an ordinary turn.
-    assert.ok(['denied','clarify'].includes((await turn.call('search',museum)).status));
+    // Both calls would be valid on an ordinary turn.
+    assert.equal((await turn.call('budget.add',ticketExpense(options?.actor))).status,'denied',text);
+    assert.ok(['denied','clarify'].includes((await turn.call('search',museum)).status),text);
     await turn.end('NO_REPLY');
     assert.deepEqual(queries,before);
   }
@@ -1329,10 +1331,9 @@ function confirmation(summary){
 test('Alfa: collect only the destination, revise the date and search exactly the confirmed public fields',async t=>{
   const {open,blocked,sent,queries}=await alfaFlow(t);
   async function rejectWrites(turn){
-    const expense={date:'2026-12-24',currency:'RUB',amount:'5000',purpose:'билеты',category:'транспорт',completed:true,payer:'11'};
     const booking={title:'Рейс',kind:'flight',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk'};
     const watch={criteria:flight,threshold:150,once:true,deadline:now()+1200};
-    for(const [op,args] of [['budget.add',expense],['calendar.create',booking],['watch.start',watch]])
+    for(const [op,args] of [['budget.add',ticketExpense()],['calendar.create',booking],['watch.start',watch]])
       assert.equal((await turn.call(op,args)).status,'denied',op);
   }
   const first=await open(kazan);
@@ -1368,26 +1369,23 @@ test('Alfa: collect only the destination, revise the date and search exactly the
 });
 
 test('Alfa: foreign replies and incomplete confirmations cannot search or write records',async t=>{
-  const {open,reply,queries}=await alfaFlow(t);
+  const {open,reply,blocked,queries}=await alfaFlow(t);
   await reply(kazan);
   const current=confirmation(await reply('В Сочи'));
   const code=current.split(' ').at(-1);
   for(const [actor,text] of [[22,'Да, подтверждаю'],[22,'Ок, давай искать!'],[22,code],
     [22,'Не ищи'],[22,'Отмена'],[22,'Отмени поиск'],[22,'Да, но мне не подходит этот день'],
-    [11,'Да'],[11,'Не ищи музеи Томска'],
+    [22,'Отмена, пожалуйста'],[22,'Пожалуйста, отмени этот поиск!'],[22,'А лучше на 19 мая'],
+    [22,'Да, если на 19 мая'],[22,'Мне эта дата не подходит'],[11,'Да, подтверждаю этот маршрут'],
+    [11,'Да'],[11,'Маршрут подтверждаю!'],[11,'Не ищи музеи Томска'],
     [22,'Да, подтверждаю маршрут'],[22,'Да, с этими условиями всё отлично'],[22,'Маршрут подтверждаю!'],
     [22,'Да, проверь эти билеты'],[22,'Подходит, вот код '+code],[11,'Согласен со всеми условиями'],
     [22,'В Коломбо'],[22,'Нет, маршрут мне совсем не подходит'],[22,'Да, ищи в Сочи'],
     [22,'Ищи Сочи'],[22,'Да, ищи на 19 мая'],[22,'Ищи эконом'],[22,'Вылет: позже'],[22,'Да, ищи как договорились'],
     [11,'Подтверждаю '+code],[22,'Подтверждаю, код: '+code.slice(1)]]){
-    const turn=await open(text,{actor});
-    const expense={date:'2026-12-24',currency:'RUB',amount:'5000',purpose:'билеты',category:'транспорт',completed:true,payer:String(actor)};
-    assert.equal((await turn.call('budget.add',expense)).status,'denied',text);
-    assert.ok(['denied','clarify'].includes((await turn.call('search',museum)).status),text);
-    await turn.end('NO_REPLY');
-    assert.deepEqual(queries,[],text);
+    await blocked(text,{actor});
   }
-  for(const [actor,text] of [[22,'Да, проверь музеи Томска'],[11,'Да, но проверь музеи Томска']]){
+  for(const [actor,text] of [[22,'Да, проверь музеи Томска'],[11,'Да, но проверь музеи Томска на 19 мая']]){
     const other=await open(text,{actor});
     assert.deepEqual((await other.call('budget.list',{})).data.items,[]);
     assert.equal((await other.call('search',museum)).status,'ok');
@@ -1395,6 +1393,54 @@ test('Alfa: foreign replies and incomplete confirmations cannot search or write 
   }
   await reply(current);
   assert.deepEqual(queries,['информация Томск','информация Томск',sochiQuery.replace('05-19','05-18')]);
+});
+
+test('Alfa: malformed search approvals stay silent outside their topic and after consumption',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const current=confirmation(await reply('В Сочи'));
+  const malformed=current.replace('поиск','этот поиск');
+  const before=sent.length;
+  for(const text of [malformed,malformed+'!',current.replace('поиск','поиск билетов, код:')]){
+    await blocked(text,{topic:1});
+    assert.equal(sent.length,before);
+  }
+  const other=await open('Проверь музеи Томска. Код '+current.split(' ').at(-1),{topic:1});
+  assert.deepEqual((await other.call('budget.list',{})).data.items,[]);
+  assert.equal((await other.call('search',museum)).status,'ok');
+  await other.end('NO_REPLY');
+  await reply(current);
+  await blocked(malformed);
+  assert.deepEqual(queries,['информация Томск',sochiQuery.replace('05-19','05-18')]);
+  const independent=await open('Запиши расход на билеты, 5000 рублей');
+  assert.deepEqual((await independent.call('budget.list',{})).data.items,[]);
+  assert.equal((await independent.call('budget.add',ticketExpense())).status,'ok');
+  await independent.end('NO_REPLY');
+});
+
+test('Alfa: corrections and polite cancellation revoke pending and repeated approval',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  for(const edit of ['А лучше на 19 мая','Да, если на 19 мая','Отмена, пожалуйста']){
+    await reply(kazan);
+    const old=confirmation(await reply('В Сочи'));
+    const pending=await open(old);
+    await blocked(edit);
+    const summary=sent.at(-1).part.text;
+    if(edit.startsWith('Отмена'))assert.equal(summary,'Поиск отменён.');
+    else{
+      assert.match(summary,/Казань → Сочи.*2027-05-19.*взрослых: 2.*эконом.*без багажа/u);
+      assert.notEqual(confirmation(summary),old);
+    }
+    await pending.end('NO_REPLY');
+    await blocked(old);
+  }
+  const count=sent.length;
+  await (await open('В Сочи')).end('NO_REPLY');
+  assert.equal(sent.length,count);
+  const check=await open('Покажи расходы');
+  assert.deepEqual((await check.call('budget.list',{})).data.items,[]);
+  await check.end('NO_REPLY');
+  assert.deepEqual(queries,[]);
 });
 
 test('Alfa: invalid confirmations block general search and overlapping confirmations dispatch once',async t=>{
@@ -1432,11 +1478,12 @@ test('Alfa: the same initiator can collect and confirm two routes in separate to
 test('Alfa: correction and cancellation supersede admitted confirmations before dispatch',async t=>{
   const {open,reply,blocked,sent,queries}=await alfaFlow(t);
   await reply(kazan);
-  for(const correction of ['Нет, маршрут мне совсем не подходит','Вылет: позже','Да, но мне не подходит этот день']){
+  for(const correction of ['Нет, маршрут мне совсем не подходит','Вылет: позже','Да, но мне не подходит этот день',
+    'Да, если получится позже','Мне эта дата не подходит','Мне удобнее на 19 мая']){
     const old=confirmation(await reply('В Сочи'));
     const rejected=await open(old);
     await blocked(correction);
-    assert.equal(sent.at(-1).part.text,'Что изменить в параметрах перелёта?');
+    assert.equal(sent.at(-1).part.text,'Что изменить в параметрах перелёта?',correction);
     await rejected.end('NO_REPLY');
     await blocked(old);
   }

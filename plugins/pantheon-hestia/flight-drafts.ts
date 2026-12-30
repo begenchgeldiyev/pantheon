@@ -14,16 +14,21 @@ const explicitTrip=/(?:^|[.!?;,]| и )\s*(?:веди|учитывай|запис
 // Apostrophes inside city names are part of the spelling, not quotation.
 const quotes=/(?!['’])\p{Quotation_Mark}|[<>`]|(?<![\p{L}\p{M}])['’]|['’](?![\p{L}\p{M}])/gu;
 const confirmation=/^подтверждаю поиск ([a-f0-9]{8})$/u;
-const attempted=/(?:подтверждаю|подтверди|подтверждение)\s+поиск/iu;
+const approval=/(?<!\p{L})(?:подтверждаю|подтверждаем|подтверди|подтверждение|одобряю|соглас(?:ен|на|ны))(?!\p{L})/u;
+const version=/(?<![\p{L}\d])(?:код [a-z0-9]+|[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})(?![\p{L}\d])/u;
+const searchWord=/(?:^| )поиск(?:а|у|ом|е)?(?![а-я])/u;
 const flightIntent=/(?:билет|рейс|перелет)/u;
 const seller=/(?:альфа[\p{Pd} ]?тр[аеэ]вел|alfa travel)/u;
-const cancelReply=/^(?:отмена|отмени|хватит|стоп|не надо|не нужно|уже не надо|передумал[аи]?|забудь)(?: поиск| искать)?[.!]?$/u;
+const cancelReply=/^(?:отмена|отменим?|хватит|стоп|не надо|не нужно|уже не надо|передумал[аи]?|забудь)(?: (?:этот )?поиска?| искать)?(?: (?:авиа)?билет(?:ы|ов)?)?$/u;
 const assent=/^(?:да|ага|конечно|давай(?:те)?|ок|окей|ok|хорошо|поехали|верно|правильно|договорились|подходит)(?!\p{L})/u;
-const approval=/(?<![\p{L}\d])(?:подтверждаю|подтверждаем|одобряю|соглас(?:ен|на|ны)|код [a-z0-9]+|[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})(?![\p{L}\d])/u;
+const qualification=/(?:^| )(?:но|однако|только|если|при условии|лучше|точнее|поправка|вместо|кроме)(?: |$)/u;
+const objection=/(?:^| )(?:нет|не|против|отклоняю|передумал[аи]?)(?: |$)/u;
+const dateHint=/(?:^| )(?:на \d|20\d\d |\d{1,2}(?:$| (?:го|е|янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя|дек|\d)))/u;
+const constraint=/(?:^| )(?:дат[ауые]|день|недел[еюи]|завтра|послезавтра|позже|раньше|с багажом|без багажа)(?: |$)/u;
 const flightSubject=/(?<!\p{L})(?:авиабилет|билет(?!ы? (?:на концерт|в кино|в театр))|рейс|перелет|вылет|маршрут|аэропорт|багаж|поиск|вариант|параметр|услови)/u;
 const lookup=/^(?:ищи|проверь|найди|поищи|посмотри|сравни|покажи)(?: (.*))?$/u;
 const separateSubject=/^(?:расход|бюджет|музе|погод|отел|гостиниц|ресторан|кафе|кино|фильм|сериал|концерт|билеты? (?:на концерт|в кино|в театр))/u;
-const independent=/^(?:расскажи|напомни|запиши|добавь|веди|сколько|когда|где|что|купил[аи]?|потратил[аи]?) /u;
+const independent=/^(?:не )?(?:расскажи|напомни|запиши|добавь|веди|сколько|когда|где|что(?! если)|купил[аи]?|потратил[аи]?) /u;
 const edit=/^(?:поменяй|измени|исправь|поправь|замени|перенеси|поменяем|изменим) /u;
 const field=/^(?:дат[ау](?! встреч)|день|город|пункт|направление|откуда|куда|отправление|прибытие|класс|тариф|эконом|(?:пассажир|взросл|багаж|вылет|маршрут)\p{L}*)(?!\p{L})/u;
 const modifier=/^(?:\d|(?:на|в|из|до|через|для|с|без|по|туда|обратно|их|это|его|эти|так|там|пожалуйста|дешевле|подешевле)(?!\p{L}))/u;
@@ -33,45 +38,43 @@ function startsWithCity(words:string,names:PublicNames){
   return first&&!first.previous&&first.key.startsWith('city_');
 }
 
-// Assent followed by a search still refers to the draft unless it names
-// a separate task. Without assent, guard flight subjects and constraints.
-function draftReply(text:string,names:PublicNames){
-  const words=(text.match(/[\p{L}\d]+/gu)??[]).join(' ').replace(/^(?:гестия |пожалуйста |я |все )+/u,'');
-  // Check a qualification for a separate command before treating it as
-  // an objection. Only reviseFlight may extract replacement fields.
-  const [lead,condition]=words.split(/ (?:но|однако|только)(?: |$)/u,2);
-  const qualified=condition!==undefined&&(lead.split(' ').every(word=>assent.test(word))||approval.test(lead));
-  const request=(qualified?condition:words.replace(assent,'')).replace(/^нет(?!\p{L})/u,'').trim().replace(/^(?:пожалуйста |я )+/u,'');
-  const flight=flightSubject.test(request);
-  const search=request.match(lookup),confirm=approval.test(words);
-  if(qualified){
-    const subject=search?.[1]??(edit.test(request)?request.replace(edit,''):'');
-    if(independent.test(request)||separateSubject.test(subject)||
-      /^(?:дат[ау] |время )?(?:встреч|напоминани|событи)/u.test(subject))return;
-    return 'reject';
-  }
-  if(!confirm){
-    if(search){
-      const subject=search[1]??'';
-      if(separateSubject.test(subject))return;
-      if(assent.test(words)||!subject||flight||seller.test(subject)||field.test(subject)||
-        modifier.test(subject)||startsWithCity(subject,names))return 'assent';
-      return;
-    }
-    if(independent.test(request))return;
-  }
-  if(/^(?:нет|отклоняю|передумал[аи]?|не подходит|не согласен|не согласна|не подтверждаю)(?!\p{L})/u.test(words)||
-    flight&&/(?:^не | не (?:подходит|устраивает|тот|та|верн))/u.test(words))return 'reject';
-  if(edit.test(request)){
-    const subject=request.replace(edit,'');
-    if(flight||field.test(subject)||modifier.test(subject)||startsWithCity(subject,names))return 'reject';
-    return;
-  }
-  if(confirm||assent.test(words))return 'assent';
-  // An unsupported correction must revoke the old code even if no new
-  // field can be parsed. Never infer a replacement from this fallback.
-  if(field.test(request)||startsWithCity(request.replace(/^(?:из|в|до) /u,''),names))return 'reject';
-  if(flight||seller.test(request))return 'assent';
+// Loose matching can only withhold permission. Never use these words to
+// authorize a search or extract a field, even if they contain a valid code.
+function replyWords(text:string){
+  return (text.match(/[\p{L}\d]+/gu)??[]).filter(w=>w!=='пожалуйста').join(' ')
+    .replace(/^(?:гестия |я |все |а )+/u,'');
+}
+
+function attemptedConfirmation(words:string){
+  // With no topic context require a search reference or an approval with
+  // just a version. A code in an ordinary message is not a flight reply.
+  if(searchWord.test(words))return approval.test(words)||version.test(words);
+  return approval.test(words)&&/^(?:код )?[a-z0-9]{8}$/u.test(words.replace(assent,'').replace(approval,'').trim());
+}
+
+function draftReply(words:string,names:PublicNames){
+  const body=words.replace(assent,'').trim();
+  if(cancelReply.test(body))return 'cancel';
+
+  // Look at the command before scanning its arguments for dates or conditions.
+  const request=body.replace(/^(?:нет |я |а |но |однако |только |лучше )+/u,'');
+  const search=request.match(lookup);
+  const subject=search?.[1]??request.replace(edit,'');
+  if(independent.test(request)||separateSubject.test(subject)||
+    /^(?:дат[ау] |время )?(?:встреч|напоминани|событи)/u.test(subject))return;
+
+  // Objections and proposed constraints supersede a code even when no
+  // replacement can be parsed. Plain assent must leave that code usable.
+  const flight=flightSubject.test(subject)||seller.test(subject);
+  const city=startsWithCity(subject.replace(/^(?:из|в|до) /u,''),names);
+  const detail=field.test(subject)||city;
+  const related=flight||detail||modifier.test(subject);
+  if(qualification.test(body)||objection.test(body)||dateHint.test(body)||constraint.test(body)||
+    edit.test(request)&&related)return 'reject';
+  if(approval.test(words)||version.test(words)||assent.test(words))return 'assent';
+  if(search)return !search[1]||related?'assent':undefined;
+  if(detail)return 'reject';
+  if(flight)return 'assent';
 }
 
 // A separately named trip can coexist with a flight request. Exclude its
@@ -95,7 +98,8 @@ export class FlightDrafts {
     const id=key(turn),saved=this.drafts.get(id),sequence=Number(turn.origin.message);
     const raw=msg.text??msg.caption??'',text=normalize(raw);
     const request=withoutTripLabel(participant);
-    const initial=flightFields(request,names);
+    const words=replyWords(text),attempted=attemptedConfirmation(words);
+    const initial=attempted?undefined:flightFields(request,names);
     const formatted=Array.isArray(msg.entities)&&msg.entities.some(e=>e?.type==='code'||e?.type==='pre');
     const quoted=(initial?request:raw).search(quotes)>=0;
     const clean=!!msg.text&&participant===raw&&!msg.quote&&!msg.reply_to_message&&!msg.caption&&!formatted&&
@@ -106,19 +110,22 @@ export class FlightDrafts {
     const record=(flight:Flight=silent,draft?:Draft,trip=false)=>this.decisions.set(turn,{flight,draft,trip});
 
     const active=saved??[...this.drafts.values()].find(d=>d.topic===topicKey(turn));
-    const reply=active&&draftReply(text,names);
-    if(attempted.test(raw)&&reply!=='reject'){
-      const code=text.match(confirmation)?.[1];
-      if(original&&fresh&&later&&saved&&code&&code===saved.code)record(flightResult(saved.fields),saved);
+    const reply=active&&draftReply(words,names);
+    const code=text.match(confirmation)?.[1];
+    // Even a malformed attempt in a topic with no draft must stay out of
+    // generic tools. Never consult another topic or author for a code.
+    if(code){
+      if(original&&fresh&&later&&saved&&code===saved.code)record(flightResult(saved.fields),saved);
       else record();
       return;
     }
+    if(attempted&&reply!=='reject'){record();return}
     const alfa=flightIntent.test(text)&&seller.test(text);
     // Any participant can decline a search on this turn. Only the
     // initiator can cancel their version, including a pending confirmation.
-    const cancel=cancelled.exec(text);
-    if(active&&cancelReply.test(text)||cancel&&(active||alfa||text.includes('поиск'))){
-      const unrelated=cancel&&separateSubject.test(text.slice(cancel.index+cancel[0].length).trim());
+    const cancel=cancelled.exec(words);
+    if(reply==='cancel'||cancel&&(active||alfa||searchWord.test(words))){
+      const unrelated=cancel&&separateSubject.test(words.slice(cancel.index+cancel[0].length).trim());
       if(original&&fresh&&later&&saved&&!unrelated){
         this.drafts.delete(id);
         record({clarify:'Поиск отменён.'});

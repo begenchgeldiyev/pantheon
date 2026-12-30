@@ -136,7 +136,7 @@ for(const dates of ['18 мая 2027 либо 19 мая 2027','18 либо 19 м�
   '18 мая 2027 (или 19-го)','18 мая 2027 либо позже','5 или 19 мая 2027',
   '18 мая 2027 или же 19 мая 2027','18 мая 2027 или 19-го','18 мая 2027 или 19',
   '18 мая 2027 или лучше 19 мая','18-го либо же 19 мая 2027','18 мая 2027 либо на 19-е',
-  '18 мая 2027 года или 19-го','18 мая 2027 или может 19-го','18 мая 2027, или же 19 мая']){
+  '18 мая 2027 года или 19-го','18 мая 2027 или может 19-го','18 мая 2027, или же 19 мая','18 мая, или 19 мая 2027']){
   test(`initial date choice keeps the year and blocks lookup until clarified and confirmed: ${dates}`,async()=>{
     const {open,response,blocked}=await fixture();
     const first=await open(complete.replace('18 мая 2027',dates));
@@ -225,6 +225,9 @@ for(const [suffix,query] of [
   [' — нет, не 18-го, а 19-го',expected],['; поправка: с багажом',withBags],
   ['.\nНет, на 20 мая. Точнее, на 19 мая',expected],[', да, но на 19 мая',expected],
   [', пожалуйста. Нет, на 19 мая',expected],[', а нет, на 20 мая, точнее, на 19 мая',expected],
+  [', а лучше на 19 мая',expected],['. Да, если на 19 мая',expected],[' — но только с багажом',withBags],
+  [', а лучше, пожалуйста, вылет: 19 мая',expected],[' но не на 18 мая, а на 19 мая',expected],
+  [' (а лучше на 19 мая)',expected],['. Дата: 19 мая',expected],
 ]){
   test(`an immediate correction requires confirmation: ${suffix}`,async()=>{
     const {open,blocked,response,search,queries}=await fixture();
@@ -236,15 +239,55 @@ for(const [suffix,query] of [
   });
 }
 
+test('a trailing alternative or rejected date keeps the fare and asks only for departure',async()=>{
+  const {open,reply,response,blocked,search,queries}=await fixture();
+  const requests=[', но не на 18 мая',', или на 19 мая','. Либо же 19-го?',' — или лучше на 19 мая',
+    ' или на 19 мая',', а если не на 18 мая?',', либо, пожалуйста, на 19 мая',
+    ', или на следующей неделе','. (Или на 19 мая)'].map(suffix=>complete+suffix);
+  requests.push(complete.replaceAll(',','')+' или на 19 мая');
+  for(const request of requests){
+    const turn=await open(request);
+    await blocked(turn);
+    expect(response(turn)).toBe('Казань → Сочи, Альфа-Тревел, 2027 г., взрослых: 2, эконом, без багажа. Дата вылета?');
+    const summary=await reply('На 19 мая');
+    expect(summary).toContain(itinerary);
+    expect((await search(await open(approval(summary)))).status).toBe('ok');
+  }
+  expect(queries).toEqual(requests.map(()=>expected));
+});
+
+test('a separate option only questions the named field, including conflicting explicit years',async()=>{
+  const {open,reply,response,blocked}=await fixture();
+  for(const [suffix,question,clarify] of [
+    [', или трое взрослых','Сколько взрослых?','Двое'],
+    ['. Или в Москву','Куда летим?','В Сочи'],
+    [', либо на 19 мая 2028','Дата вылета с годом?','На 18 мая 2027'],
+  ]){
+    const turn=await open(complete+suffix);
+    await blocked(turn);
+    expect(response(turn)).toEndWith(question);
+    expect(await reply(clarify)).toContain(itinerary.replace('05-19','05-18'));
+  }
+});
+
+test('a labelled first departure is still a complete one-shot request',async()=>{
+  const {open,search,queries}=await fixture();
+  const request=await open(complete.replace(' на 18 мая',', дата вылета: 18 мая'));
+  expect((await search(request)).status).toBe('ok');
+  expect(queries).toEqual([expected.replace('05-19','05-18')]);
+});
+
 test('an unparsed retraction blocks dispatch but unrelated instructions do not revise the flight',async()=>{
   const {open,blocked,response,search,queries}=await fixture();
-  for(const suffix of ['. Нет, на другую дату.',', нет, на другую дату.',', нет']){
+  for(const suffix of ['. Нет, на другую дату.',', нет, на другую дату.',', нет',
+    ', а лучше на следующей неделе',', но не в этот день','. Да, если можно позже']){
     const invalid=await open(complete+suffix);
     await blocked(invalid);
     expect(response(invalid)).not.toContain('Подтверждаю поиск');
   }
   for(const sentence of ['. Встреча в Коломбо на 20 мая 2028.','. Не записывай цену билетов.',
-    ', не записывай цену билетов.',', запиши встречу в Коломбо, нет, на 19 мая']){
+    ', не записывай цену билетов.',', запиши встречу в Коломбо, нет, на 19 мая',
+    ', запиши встречу с ребёнком в Коломбо',', но не веди расходы на поездку']){
     const adjacent=await open(complete+sentence);
     expect((await search(adjacent)).status).toBe('ok');
     expect(queries.at(-1)).toBe(expected.replace('05-19','05-18'));
@@ -377,6 +420,9 @@ for(const [edit,query] of [
   ['Нет, на 19 мая',expected],['Да, но на 19 мая',expected],['Да, но с багажом',withBags],
   ['Да но лучше на 19-е',expected],['Да, только с багажом',withBags],['Ок, но не 18, а 19 мая',expected],
   ['Да, но только на 19 мая',expected],['Да, лучше с багажом',withBags],['Да, однако на 19 мая',expected],
+  ['А лучше на 19 мая',expected],['Да, если на 19 мая',expected],['А лучше, пожалуйста, на 19 мая!',expected],
+  ['Пожалуйста, давай лучше на 19 мая',expected],['Ок — если только с багажом',withBags],
+  ['Да, но если вылет: 19 мая, пожалуйста!',expected],['(А лучше на 19 мая)',expected],
 ]){
   test(`a revision invalidates the provider guard and resubmitted code: ${edit}`,async()=>{
     const {bridge,open,reply,blocked,response,search,queries}=await fixture();
@@ -393,6 +439,7 @@ for(const [edit,query] of [
     expect(live).toBeFalse();
     expect(result.status).toBe('denied');
     await blocked(revised);
+    expect(bridge.allowed(revised,'budget.add')).toBeFalse();
     await blocked(await open(code));
     expect(response(revised)).toContain(query===expected?itinerary:itineraryWithBags);
     const current=approval(response(revised));

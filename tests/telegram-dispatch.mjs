@@ -25,6 +25,16 @@ registerHooks({
       return {...result,source:String(result.source)+'\nexport { completeEmbeddedRun, resolveEmbeddedRunTerminalTimeout };'};
     if(url.endsWith('/'+filename('transport-status-DiKPKDxR.mjs')))
       return {...result,source:String(result.source)+'\nexport { createTelegramCallbackRouter };'};
+    // Keep native tool and queue preparation. Replace only the transport
+    // boundaries so no message action opens a gateway connection.
+    if(december && url.endsWith('/route-reply-T6z4XRpg.mjs'))
+      return {...result,source:String(result.source).replace('=await messageRuntimeLoader.load();',
+        '=globalThis.fixtureQueuedTelegram??await messageRuntimeLoader.load();')};
+    if(december && url.endsWith('/message-action-runner-DstLiQFF.mjs'))
+      return {...result,source:String(result.source).replace('const{callGatewayLeastPrivilege:d}=await loadMessageGatewayRuntime();',
+        'const d=globalThis.fixtureTelegramGateway;')};
+    if(december && url.endsWith('/openclaw-tools-D0iswJkw.mjs'))
+      return {...result,source:String(result.source)+'\nexport { createMessageTool };'};
     if(december && url.endsWith('/sessions-spawn-tool-DYaaV6rE.mjs'))
       return {...result,source:String(result.source).replace('function createSessionsSendTool(e){',
         'function createSessionsSendTool(e){e={callGateway:globalThis.fixtureGateway,...e};')};
@@ -34,7 +44,7 @@ registerHooks({
     return result;
   },
   resolve(spec,context,next) {
-    return next(['./controls','./notes'].includes(spec) && context.parentURL?.endsWith('/pantheon-dialogue/index.ts') ? spec+'.ts' : spec,context);
+    return next(['./controls','./notes','./voice'].includes(spec) && context.parentURL?.endsWith('/pantheon-dialogue/index.ts') ? spec+'.ts' : spec,context);
   },
 });
 const {buildTelegramMessageContext,y:synthetic,telegramSessionStoreRuntime}=await load('bot-message-B569oFnK.mjs');
@@ -45,7 +55,7 @@ const {n:dispatch}=await load('dispatch-from-config-iu2vUte6.mjs');
 const {a:initialize}=await load('hook-runner-global-BPBF8O1X.mjs');
 const {C:activate}=await load('runtime-DbAbpcIy.mjs');
 const {t:empty}=await load('registry-empty-mS6HujHb.mjs');
-const {Dialogue}=await import('../plugins/pantheon-dialogue/index.ts');
+const {Dialogue,default:dialogue}=await import('../plugins/pantheon-dialogue/index.ts');
 const {r:setRuntime}=await load('runtime-DafGL1dY.mjs');
 const {t:createRuntime}=await load('runtime-D5-O49JR.mjs');
 const {prepareReplyAgentPayloads,resolveFollowupDeliveryDecision,resolveFollowupCompletion,handleReplyAgentRunError,handleAgentExecutionError}=await load('agent-runner-run-3xhrTB12.mjs');
@@ -365,6 +375,16 @@ test('steered requests follow the busy specialist through fallback to final sett
   assert.deepEqual(states.slice(2),[[1,''],[2,'']]);
 });
 
+function telegramContext(cfg,bot) {
+  return async(message,allMedia=[],opts={},replyMedia=[])=> buildTelegramMessageContext({
+    primaryCtx:synthetic({message,update:{update_id:message.message_id,message},me:{id:999,username:'fixture'},getFile(){}},normalizeForum(message,false)),
+    replyMedia,replyChain:replyMedia.map(m=>({messageId:String(message.reply_to_message.message_id),senderId:'123',sender:'Test',body:'quoted text',mediaPath:m.path,mediaKind:m.kind,mediaType:m.contentType})),
+    allMedia,storeAllowFrom:[],options:{spooledReplay:true,ingressBuffer:'inbound-debounce',...opts},cfg,bot,sessionRuntime,
+    account:{accountId:'default',config:cfg.channels.telegram},dmPolicy:'allowlist',allowFrom:['123'],groupAllowFrom:[],
+    historyLimit:0,dmHistoryLimit:0,ackReactionScope:'off',logger:console,resolveGroupActivation:async()=>false,
+    resolveGroupRequireMention:()=>false,resolveTelegramGroupConfig:()=>({}),sendChatActionHandler:{sendChatAction:async()=>{}}});
+}
+
 test('spooled owner controls, Telegram Reply through all three agents and calendar deduplication',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'gateway-'));
   t.after(()=>{delete process.env.PANTHEON_PROFILE_FILE;rmSync(dir,{recursive:true,force:true});});
@@ -404,13 +424,7 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const bot={api:{getChat:async()=>({}),answerCallbackQuery:async()=>true,editMessageReplyMarkup:async()=>true,
     async sendPhoto(chat,file,options){pictures.push({chat,file,options});return {chat:{id:chat},message_id:901,photo:[{}]};},
     async sendMessage(id,text,opts){assert.equal(id,123);if(opts?.reply_markup)prompts.push(opts.reply_markup.inline_keyboard);else responses.push(text);return {message_id:55};}}};
-  const context=async(message,allMedia=[],opts={},replyMedia=[])=> buildTelegramMessageContext({
-    primaryCtx:synthetic({message,update:{update_id:message.message_id,message},me:{id:999,username:'fixture'},getFile(){}},normalizeForum(message,false)),
-    replyMedia,replyChain:replyMedia.map(m=>({messageId:String(message.reply_to_message.message_id),senderId:'123',sender:'Test',body:'quoted text',mediaPath:m.path,mediaKind:m.kind,mediaType:m.contentType})),
-    allMedia,storeAllowFrom:[],options:{spooledReplay:true,ingressBuffer:'inbound-debounce',...opts},cfg,bot,sessionRuntime,
-    account:{accountId:'default',config:cfg.channels.telegram},dmPolicy:'allowlist',allowFrom:['123'],groupAllowFrom:[],
-    historyLimit:0,dmHistoryLimit:0,ackReactionScope:'off',logger:console,resolveGroupActivation:async()=>false,
-    resolveGroupRequireMention:()=>false,resolveTelegramGroupConfig:()=>({}),sendChatActionHandler:{sendChatAction:async()=>{}}});
+  const context=telegramContext(cfg,bot);
   const ingress=async(...args)=>(await context(...args)).ctxPayload;
   const states=[];
   bot.api.setMessageReaction=async(chat,id,parts)=>{states.push([chat,id,parts[0]?.emoji??'']);return true};
@@ -817,4 +831,180 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   rmSync(path);
   const missing=await ingress({...message,message_id:102,text:'Добавь в календарь',reply_to_message:upload});
   assert.deepEqual(missing[telegramPhotoInput].factIndexes,[]);
+});
+
+test('owner reply format uses native Telegram shortcuts and final delivery without profiles',{skip:!december},async t=>{
+  const {r:dispatchInbound}=await load('dispatch-D9zCt8VO.mjs');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');
+  const home=mkdtempSync(join(tmpdir(),'format-')),previous=process.env.HOME;
+  const key=Symbol.for('pantheon.telegram.reply-format');
+  process.env.HOME=home;
+  t.after(()=>{
+    process.env.HOME=previous;delete globalThis[key];clear();activate(empty());initialize(empty());
+    rmSync(home,{recursive:true,force:true});
+  });
+  mkdirSync(join(home,'bin/remind-impl'),{recursive:true});
+  writeFileSync(join(home,'bin/remind-impl/owner-chat'),'123\n',{mode:0o600});
+  const audioPath=join(home,'fixture.ogg');
+  writeFileSync(audioPath,'OggS fixture');
+  const speech=[],attempts=[],errors=[],generated=[];
+  let uncertain=false,failed=false;
+  const account='default';
+  const cfg={commands:{ownerAllowFrom:['telegram:123']},agents:{entries:{zeus:{default:true},main:{},seneca:{}}},
+    bindings:[{agentId:'zeus',match:{channel:'telegram',peer:{kind:'direct',id:'123'}}}],
+    session:{dmScope:'main'},channels:{telegram:{allowFrom:['123'],dmPolicy:'allowlist'}},
+    plugins:{entries:{'pantheon-dialogue':{enabled:true,config:{account}}}}};
+  setConfig(cfg);
+  const registry=empty();
+  const channel={id:'telegram',meta:{},config:{listAccountIds:()=>[account],resolveAccount:()=>({accountId:account})},
+    capabilities:{chatTypes:['direct']},messaging:{targetResolver:{looksLikeId:()=>true}},
+    outbound:{deliveryMode:'direct',sendText:assert.fail,sendMedia:assert.fail},
+    actions:{resolveExecutionMode:()=>'gateway',handleAction:assert.fail,
+      describeMessageTool:()=>({actions:['send'],capabilities:[],schema:null})}};
+  t.after(()=>delete globalThis.fixtureTelegramGateway);
+  globalThis.fixtureTelegramGateway=async({method,params})=>{
+    assert.equal(method,'message.action');
+    attempts.push(params);
+    if(uncertain)throw Error('submission unknown');
+    return {ok:true,chatId:'123',messageId:'38'};
+  };
+  registry.channels.push({plugin:channel});
+  dialogue.register({config:cfg,pluginConfig:{account},runtime:{tts:{async textToSpeech(input){
+    speech.push(input);
+    return failed?{success:false}:{success:true,audioPath,voiceCompatible:true,audioAsVoice:true,target:'voice-note'};
+  }}},on(hookName,handler){registry.typedHooks.push({pluginId:'pantheon-dialogue',hookName,handler});}});
+  activate(registry);initialize(registry);setRuntime(createRuntime());
+  const context=telegramContext(cfg,{api:{getChat:async()=>({}),setMessageReaction:async()=>true,sendMessage:assert.fail}});
+  const message={date:Math.floor(Date.now()/1000),chat:{type:'private',id:123},from:{id:123,is_bot:false,first_name:'Test'}};
+  const words='Чашка,  ключ, книга, лампа, мяч.';
+  const reply=async(message_id,text,answer={text:words},extra={})=>{
+    const {ctxPayload:ctx}=await context({...message,message_id,text,...extra});
+    assert.equal(ctx[Symbol.for('pantheon.telegram.origin')]?.message.message_id,message_id);
+    await dispatchInbound({ctx,cfg,replyResolver:async()=>{generated.push(message_id);return answer;},
+      dispatcherOptions:{async deliver(payload){
+        attempts.push(payload);
+        if(uncertain)throw Error('submission unknown');
+      },onError:error=>errors.push(error.message)}});
+    return attempts.at(-1);
+  };
+  assert.match((await reply(2001,'Дальше отвечай голосом')).text,/голосом/);
+  const voice=await reply(2002,'Назови пять предметов');
+  assert.equal(voice.mediaUrl,audioPath,JSON.stringify({voice,speech,generated,errors}));
+  assert.equal(voice.audioAsVoice,true);
+  assert.ok(!voice.text);
+  assert.equal((await reply(2003,'Теперь эти же слова текстом')).text,words);
+  assert.match((await reply(2004,'Вернись к текстовым ответам')).text,/текстом/);
+  const request='Озвучь только это сообщение целиком';
+  const target={...message,message_id:1999,text:'Дальше отвечай голосом'};
+  const once=await reply(2005,request,undefined,{reply_to_message:target});
+  assert.equal(once.mediaUrl,audioPath);
+  assert.deepEqual(speech.map(e=>e.text),[words,target.text]);
+  assert.equal((await reply(2006,'И ещё раз')).text,words);
+  assert.deepEqual(generated,[2002,2006]);
+  assert.deepEqual(errors,[]);
+  failed=true;
+  const fallback=await reply(2007,request+': '+words);
+  assert.ok(fallback.text.startsWith(words));
+  assert.match(fallback.text,/не удалось/i);
+  failed=false;uncertain=true;
+  const before=attempts.length;
+  await reply(2008,request+': '+words);
+  assert.equal(attempts.length,before+1);
+  assert.equal(attempts.at(-1).mediaUrl,audioPath);
+  assert.deepEqual(errors,['submission unknown']);
+  uncertain=false;
+
+  await reply(2009,'Дальше отвечай голосом');
+  const {deliverFollowupDecision}=await load('agent-runner-run-3xhrTB12.mjs');
+  const {t:prepare}=await load('deliver-prepare-DzGX9sJ5.mjs');
+  t.after(()=>delete globalThis.fixtureQueuedTelegram);
+  globalThis.fixtureQueuedTelegram={async sendDurableMessageBatchCore(input){
+    const {entries}=await prepare(input);
+    attempts.push(entries[0].payload);
+    return {status:'sent',results:[{messageId:'37'}]};
+  }};
+  const queued={messageId:'2010',originatingChannel:'telegram',originatingChatType:'direct',originatingChatId:'123',
+    originatingTo:'telegram:123',originatingAccountId:account,
+    run:{sessionKey:'agent:zeus:main',agentId:'zeus',provider:'fixture',model:'fixture',messageProvider:'telegram',senderId:'123',senderIsOwner:true}};
+  bindReplyInputChannel(queued.run,'telegram');
+  await deliverFollowupDecision({decision:{kind:'deliver',payloads:[{text:'Из очереди.'}]},
+    turn:{config:cfg,queued,session:{current(){}}},defaults:{typingMode:'never'}});
+  assert.equal(attempts.at(-1)?.mediaUrl,audioPath,JSON.stringify(attempts.at(-1)));
+  assert.equal(speech.at(-1).text,'Из очереди.');
+  const {createMessageTool}=await load('openclaw-tools-D0iswJkw.mjs');
+  const session='agent:seneca:main';
+  const source={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceTool:'sessions_send',sourceChannel:'telegram'};
+  const tool=createMessageTool({config:cfg,agentId:'seneca',agentSessionKey:session,
+    senderIsOwner:true,inputProvenance:source,workspaceDir:home});
+  const args={action:'send',channel:'telegram',target:'123',message:'От Сенеки.'};
+  const result=await tool.execute('fixture',args);
+  assert.equal(result.details.ok,true,JSON.stringify(result));
+  const sent=attempts.at(-1);
+  assert.deepEqual([sent.action,sent.channel,sent.accountId,sent.sessionKey,sent.params.to],
+    ['send','telegram',undefined,session,'123']);
+  assert.deepEqual([sent.params.media,sent.params.asVoice,sent.params.message],[audioPath,true,'']);
+  assert.deepEqual([speech.at(-1).text,speech.at(-1).accountId],[args.message,account]);
+  const {D:silent,C:continuation}=await load('tool-terminal-outcome-BpCb9r9w.mjs');
+  const final={role:'assistant',content:[{type:'text',text:'NO_REPLY'}],stopReason:'stop'};
+  const call={type:'toolCall',id:'fixture',name:'message',arguments:args};
+  const attempt={messagesSnapshot:[{role:'user',content:'fixture'},{role:'assistant',content:[call],stopReason:'toolUse'},
+    {...result,role:'toolResult',toolCallId:call.id,toolName:call.name,isError:false},final],currentAttemptAssistant:final,
+    toolMetas:[{toolCallId:call.id,toolName:call.name}],terminal:{kind:'ok'},
+    itemLifecycle:{startedCount:1,completedCount:1,activeCount:0},replayMetadata:{hadPotentialSideEffects:true}};
+  const params={attempt,payloadCount:0,executionContract:'strict-agentic',allowEmptyStopContinuation:true,
+    replyDeliveryState:'missing',terminalReplyExpectation:'required'};
+  assert.equal(silent(params),true);
+  assert.equal(continuation(params),null);
+  assert.equal((await reply(2011,'Теперь эти же слова текстом')).text,args.message);
+  uncertain=true;
+  const count=attempts.length;
+  await assert.rejects(tool.execute('uncertain',{...args,message:'Ещё один ответ.'}),/submission unknown/);
+  assert.equal(attempts.length,count+1);
+  assert.equal(attempts.at(-1).params.media,audioPath);
+});
+
+test('reply format skips withheld, threaded, non-owner and non-text payloads',{skip:!december},async t=>{
+  const {n:apply}=await load('deliver-hooks-C_IGrVxf.mjs');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');
+  const key=Symbol.for('pantheon.telegram.reply-format');
+  const calls=[];
+  globalThis[key]=async input=>{calls.push(input);};
+  t.after(()=>{clear();delete globalThis[key];});
+  const cfg={commands:{ownerAllowFrom:['telegram:123']},agents:{entries:{zeus:{},seneca:{}}},
+    channels:{telegram:{}},plugins:{entries:{'pantheon-dialogue':{config:{account:'default'}}}},
+    bindings:[{agentId:'hestia',match:{channel:'telegram',accountId:'default',peer:{kind:'group',id:'-1001'}}}]};
+  setConfig(cfg);
+  const send=(overrides={},fields={},runner)=> {
+    const context={sessionKey:'agent:zeus:main',channelId:'telegram',accountId:'default',
+      conversationId:'telegram:123',senderId:'123',...overrides};
+    const hook={kind:'final',channel:context.channelId,sessionKey:context.sessionKey,context,pantheonMessageId:'44'};
+    return apply({hook,payload:{text:'Ответ',...fields}},runner);
+  };
+  await send();
+  assert.deepEqual(calls.splice(0),[{account:'default',chat:'123',session:'agent:zeus:main',messageId:'44',text:'Ответ'}]);
+  for(const scope of [{sessionKey:'agent:hestia:telegram:group:-1001:topic:34',conversationId:'-1001:topic:34'},
+    {conversationId:'123:topic:34'},{conversationId:'123:direct-topic:7'},{conversationId:'321',senderId:'321'},
+    {accountId:'other'},{senderId:'321'},{channelId:'slack'},{sessionKey:'agent:zeus:cron:alert'}])await send(scope);
+  for(const fields of [{text:'NO_REPLY'},{isError:true},{isStatusNotice:true},{isReasoning:true},
+    {mediaUrl:'image.jpg'},{mediaUrls:['image.jpg']},{attachments:[{path:'file'}]}])await send({},fields);
+  assert.equal((await send({},{},{hasHooks:()=>true,runReplyPayloadSending:()=>({cancel:true})})).cancelled,true);
+  const {formatSpecialistReply}=await load('pantheon-telegram-boundary.mjs');
+  const sessionKey='agent:seneca:main';
+  const source={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceChannel:'telegram',sourceTool:'sessions_send'};
+  const specialist=(overrides={},account='default',to='123')=>formatSpecialistReply({text:'Ответ'},
+    {cfg,sessionKey,sourceReplySessionKey:sessionKey,pantheonSource:source,...overrides},'seneca',account,to);
+  for(const overrides of [{pantheonSource:undefined},{pantheonSource:{...source,sourceSessionKey:'agent:hestia:main'}},
+    {sessionKey:'agent:seneca:cron:alert'},{sourceReplySessionKey:'agent:main:main'}])await specialist(overrides);
+  await specialist({},'other');
+  await specialist({},'default','321');
+  await specialist({},'default','123:topic:34');
+  assert.deepEqual(calls,[]);
+  await specialist();
+  assert.deepEqual(calls.splice(0),[{account:'default',chat:'123',session:sessionKey,text:'Ответ'}]);
+  setConfig({...cfg,commands:{ownerAllowFrom:[]}});
+  await send();
+  await specialist();
+  clear();
+  assert.equal((await send()).cancelled,true);
+  assert.deepEqual(calls,[]);
 });

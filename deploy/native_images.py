@@ -136,6 +136,7 @@ PATCHES = {
     ),
     'runtime-snapshot-CHOx-IX-.mjs': ('bf65e873166f4329490e2f6752ee3bb6e0dca27d49ec845b37d2001c94bca87c',),
     'targets-CsXx-Ab0.mjs': ('4d9602af4faefd3d5f823fb1b344d0573c37fcb88274468fb86387407601f6bf',),
+    'account-selection-UmyVcX3v.mjs': ('572c0ca77b33fd4543c5ad455c4c244e066b7b995486cf5dbed8dc1f3658ecd4',),
     'deliver-prepare-DzGX9sJ5.mjs': ('a588dfb300df3783eb0a3b4a681fb1c906701e47ca015492dab7b9008ac25b0b',),
     'hooks-D0igLe1v.mjs': (
         'f44fdf9afd293bc2f29d267cb7a3f4ea1ac0ac2f7702cc55910b2dc1403232ba',
@@ -149,8 +150,19 @@ PATCHES = {
     ),
     'deliver-hooks-C_IGrVxf.mjs': (
         'e11c4b09126d82ea5ef6a808e43f50bacc8c4348754783fccc643230ccee7051',
-        _before('async function runReplyPayloadSendingHook(e,t=getGlobalHookRunner()){',
-                'import {allowTelegram,protectedTurn} from "./pantheon-telegram-boundary.mjs";'),
+        ('async function runReplyPayloadSendingHook(e,t=getGlobalHookRunner()){', '''
+          import {allowTelegram,protectedTurn,formatTelegramFinal} from "./pantheon-telegram-boundary.mjs";
+          async function runReplyPayloadSendingHook(e,t){
+            const payload=await runNativeReplyHook(e,t);
+            return payload && e.kind==='final' && e.channel==='telegram' && e.sessionKey==='agent:zeus:main'
+              ?formatTelegramFinal(payload,e.context,e.pantheonMessageId):payload;
+          }
+          async function runNativeReplyHook(e,t=getGlobalHookRunner()){'''),
+        ('payload:e,kind:a.kind,channel:s.Surface??s.Provider,', '''
+          payload:e,kind:a.kind,channel:s.Surface??s.Provider,
+          pantheonMessageId:s.ChatType==='direct' && c.threadId==null && s.SenderIsBot===false &&
+            String(s[Symbol.for('pantheon.telegram.origin')]?.message.message_id)===c.messageId ? c.messageId : undefined,'''),
+        ('payload:e.payload,kind:e.hook.kind,', 'payload:e.payload,kind:e.hook.kind,pantheonMessageId:e.hook.pantheonMessageId,'),
         _before('if(!t?.hasHooks(`reply_payload_sending`))return e.payload;',
                 'if(!await allowTelegram("reply",e))return null;'),
         ('const r=await t.runReplyPayloadSending({payload:e.payload,',
@@ -164,11 +176,38 @@ PATCHES = {
          'catch{return protectedTurn(e.sessionKey)?{...unchanged(),cancelled:true}:unchanged()}}'
          'async function applyReplyPayloadSendingHook'),
     ),
+    'route-reply-T6z4XRpg.mjs': (
+        '94138e10666846be6d67718d500297d411386e14028b1dc621933dca43d2148e',
+        ('replyPayloadSendingHook:{kind:e.replyKind,channel:d,',
+         'replyPayloadSendingHook:{kind:e.replyKind,channel:d,...N==null&&e.pantheonMessageId?'
+         '{pantheonMessageId:e.pantheonMessageId}:{},'),
+    ),
+    # Telegram can handle message.send directly, bypassing outbound batch hooks.
+    # Carry native hand-off provenance outside model-controlled action parameters.
+    'openclaw-tools-D0iswJkw.mjs': (
+        'fb5ca89ed52fda607f59e3247e7ac5029a410e8e915572f022cb8713874c8f81',
+        ('sourceReplySessionKey:e?.runSessionKey,sessionId:e?.sessionId,',
+         'sourceReplySessionKey:e?.runSessionKey,pantheonSource:e?.inputProvenance,sessionId:e?.sessionId,'),
+    ),
+    'message-action-runner-DstLiQFF.mjs': (
+        '7a99bd6cbe6930d4b1c5dc5c1c8113d7f43f64a9c831111de57925754eb81c7b',
+        _before('async function executeMessageSend(e){',
+                'import {formatSpecialistReply} from "./pantheon-telegram-boundary.mjs";'),
+        _before('if(w!==m.payload){m=updateSendPayloadPartsFromReplyPayload(m,w);', '''
+          if(!o && r==='telegram' && v==null && y?.threadId==null && !n.buffer && !m.forceDocument &&
+             c.actionOrigin==='message-tool' && !c.messageActionAuthorization?.scheduled) {
+            throwIfAborted(d);
+            w=await formatSpecialistReply(w,c,l,a,p);
+          }'''),
+    ),
     'outbound-adapter-AogTtxr2.mjs': ('8563f1c4ad2a0af8819bfaf3f369dedcc87ce11081394583620a5c0185d7e812',),
     'polling-session-BdBWkWLx.mjs': ('783c7a07ba5ad85201d6a44d1478cd8e510707a7a9dc6f88051293fd7530b73c',),
     'webhook-tgKPL2cp.mjs': ('d28549b2b9fff6ec53e625a96439068bd16b29626a5cea334469d16e03ce14d6',),
     'agent-runner-run-CNAUVUvb.mjs': (
         '5e34e82b84081364c0bfaaddb02c63b6b256f73fe5b54fa3bcdd105ac885fe7e',
+        ('const a=await routeReply({payload:A!==void 0?',
+         'const a=await routeReply({pantheonMessageId:A&&A===E&&n.queued.originatingThreadId==null&&'
+         'isPrivateTurn(n.queued,n.config)?A:undefined,payload:A!==void 0?'),
         ('if(!r||e.steeringIntent?.kind===`new-execution`',
          'if(t.pantheonPhotoTurn||!r||e.steeringIntent?.kind===`new-execution`'),
         _before('async function handleReplyAgentRunError(e,t){', '''
@@ -335,15 +374,18 @@ PATCHES = {
             $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f,
               !j && !$[telegramPhotoInput] && $.InboundEventKind!=='room_event' &&
               $.MessageSid===String(original.message_id) && originalTelegramMessage(original,k));
-          if(process.env.PANTHEON_PROFILE_FILE && original && G.agentId==='zeus' && !j &&
+          if(original && G.agentId==='zeus' && !j && original.chat.type==='private' &&
+             original.chat.id===original.from?.id && original.from.is_bot===false &&
+             original.message_thread_id==null && !original.is_topic_message && !original.direct_messages_topic &&
              !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages && originalTelegramMessage(original,k) &&
              original.message_id===k.message_id && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {
             $[Symbol.for('pantheon.telegram.origin')]={
               account:G.accountId,session:G.sessionKey,message:original,transcript:Q.preflightTranscript,
+              ...process.env.PANTHEON_PROFILE_FILE && {
               effective:state=>acceptsProfiles(state,f),sharedStatus:()=>sharedStatus(f),
               send:async(text,buttons)=>String((await d.api.sendMessage(original.chat.id,text,{
                 reply_markup:{inline_keyboard:buttons.map(button=>[button])}
-              })).message_id)
+              })).message_id)}
             };
           }'''),
         ('kind:e.kind,transcribed:t!==void 0&&V===t',

@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix='pantheon-install-', dir=os.environ.get(
     files += ['bin/pantheon_ops/portfolio.py', 'server/pantheon-portfolio.service']
     files += ['plugins/pantheon-portfolio/'+n for n in ['index.ts','queries.ts','package.json','openclaw.plugin.json']]
     files += ['bin/pantheon-calendar', 'bin/pantheon_ops/calendar_context.py']
-    dialogue_files = ['index.ts','notes.ts','controls.ts','package.json','openclaw.plugin.json']
+    dialogue_files = ['index.ts','notes.ts','controls.ts','voice.ts','package.json','openclaw.plugin.json']
     files += ['plugins/pantheon-dialogue/'+n for n in dialogue_files]
     for name in files:
         dest = source/name
@@ -47,7 +47,8 @@ with tempfile.TemporaryDirectory(prefix='pantheon-install-', dir=os.environ.get(
     install('server', root/'missing-bin', root/'missing-units', code=2)
     assert not (root/'missing-bin').exists() and not (root/'missing-units').exists()
     missing.write_bytes(saved)
-    for mode, name in [('laptop','laptop/seneca-standup.timer'), ('plugin','plugins/pantheon-message-guard/openclaw.plugin.json')]:
+    for mode, name in [('laptop','laptop/seneca-standup.timer'), ('plugin','plugins/pantheon-message-guard/openclaw.plugin.json'),
+                       ('dialogue-plugin','plugins/pantheon-dialogue/voice.ts')]:
         missing = source/name; saved = missing.read_bytes(); missing.unlink()
         dest, unitdest = root/(mode+'-missing'), root/(mode+'-missing-units')
         install(mode, dest, unitdest if mode == 'laptop' else None, code=2)
@@ -122,6 +123,7 @@ print(json.dumps(value))
     assert json.loads(result.stdout) == {'ask': 'target'}
     install('dialogue-plugin', root/'dialogue-plugin')
     assert sorted(p.name for p in (root/'dialogue-plugin').iterdir()) == sorted(dialogue_files)
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o644 for p in (root/'dialogue-plugin').iterdir())
     shared = ['__init__.py', 'hestia_access.py', 'hestia_calendar.py', 'hestia_memory.py', 'hestia_state.py']
     hestia = shared + ['hestia_bridge.py','hestia_budget.py','hestia_jobs.py','hestia_media.py','hestia_watches.py']
     package = ['package.json','openclaw.plugin.json'] + [name+'.ts' for name in

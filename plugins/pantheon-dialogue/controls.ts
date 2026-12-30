@@ -51,7 +51,7 @@ const equal = (a:string,b:string) => a.toLowerCase()===b.toLowerCase();
 const identifier = (s:string) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(s) && !Object.hasOwn(Object.prototype,s);
 const connectionName = /^[\p{L}\d ._+-]{1,48}$/u;
 
-function readPrivate(file:string) {
+export function readPrivate(file:string) {
   const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const stat=fstatSync(fd);
@@ -60,7 +60,7 @@ function readPrivate(file:string) {
   } finally { closeSync(fd); }
 }
 
-function publish(file:string,s:State) {
+export function publish(file:string,s:object) {
   const data=JSON.stringify(s);
   if(Buffer.byteLength(data)>65536) throw Error();
   const tmp=file+'.'+token();

@@ -1,5 +1,6 @@
 import {active} from './admission.ts';
 import {command,type Access,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
+import {formatTables} from './tables.ts';
 
 export type Part = {kind:'text';text:string} | {kind:'voice'|'photo';ref:string} | {kind:'reaction';emoji:string};
 type Source = Origin | JobRef;
@@ -14,10 +15,12 @@ export type DeliveryIO = {
   send:(target:Target,part:Part)=>Promise<'sent'|'failed'|'unknown'|{sent:number}>;
 };
 
+const textLimit = 4096;
+
 function validPart(part:Part) {
   if (!part || Object.getPrototypeOf(part) !== Object.prototype || Object.keys(part).length !== 2) return false;
   switch (part.kind) {
-    case 'text': return typeof part.text === 'string' && part.text.length <= 4096 && !!part.text.trim() &&
+    case 'text': return typeof part.text === 'string' && part.text.length <= textLimit && !!part.text.trim() &&
       !['NO_REPLY','REPLY_SKIP'].includes(part.text.trim());
     case 'photo': case 'voice': return typeof part.ref === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(part.ref);
     case 'reaction': return typeof part.emoji === 'string' && ['👍','❤','🔥','👏','😁','🤔','🎉','🤗'].includes(part.emoji);
@@ -51,6 +54,9 @@ export async function deliver(source:Source, parts:Part[], io:DeliveryIO,slot:'p
       (parts.some(p=>p.kind==='reaction') && (parts.length !== 1 || 'scope' in source))) return denied;
   const batch = structuredClone(parts);
   const fixed = structuredClone(source);
+  if ('actor' in fixed && slot === 'part') {
+    for (const part of batch) if (part.kind === 'text') part.text = formatTables(part.text,textLimit);
+  }
   try {
     const target = await destination(fixed,io);
     if (!target) return denied;

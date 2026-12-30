@@ -83,6 +83,7 @@ test('disconnected and explicit unknown subscriptions get guidance without selec
       'Купил подписку nova pro plus!','Я купил подписку Яндекс Плюс','Верни подписку',
       'Купил подписку на «Мой новый тариф»','Используй подписку 星云',
       'Купил подписку «Кино + Спорт»','Используй подписку на "Кино + Спорт"',
+      'Купил подписку «İstanbul»','Купил подписку на "İstanbul + Spor"','Верни подписку '+'İ'.repeat(48),
       'купил подписку яндекс плюс','Купил подписку на Nova','я купил подписку на яндекс плюс']) {
       const reply=await f.run(text);
       expect(reply,text).toMatch(/подключ|подписк|авторизац/i);
@@ -98,10 +99,12 @@ test('disconnected and explicit unknown subscriptions get guidance without selec
 test('explicit subscriptions accept the whole configured name even when a shorter name matches',async()=>{
   let calls=0; const f=fixture(()=>calls++);
   try {
+    f.rows[2].name='İstanbul + Spor';
     f.rows[3].name='GPT Team для работы';
     const before=f.read();
     expect(await f.run('Используй подписку GPT Team')).toContain('Уточни');
     expect(await f.run('Используй подписку на GPT Team для работы')).toContain('Уточни');
+    expect(await f.run('Купил подписку НА İSTANBUL + SPOR')).toContain('Уточни');
     const after=readFileSync(f.file,'utf8');
     expect(await f.run('Используй подписку GPT Team for work')).toBeUndefined();
     expect(await f.run('Используй подписку на GPT Team для работы завтра')).toBeUndefined();

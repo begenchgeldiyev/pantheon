@@ -107,7 +107,7 @@ function report(s:State,rows:Connection[],raw:string) {
 }
 
 function standaloneName(arg:string,inventory:()=>Connection[]) {
-  const target=arg.replace(/^на /,'');
+  const target=arg.replace(/^на /i,'');
   const quoted=target.match(/^«(.+)»$|^"(.+)"$/);
   const name=quoted?.[1]??quoted?.[2]??target;
   if(quoted)return connectionName.test(name) && /[\p{L}\d]/u.test(name);
@@ -118,29 +118,32 @@ function standaloneName(arg:string,inventory:()=>Connection[]) {
   if(!plausible && !connectionName.test(name))return false;
 
   // A configured name can start with «на» or with a shorter known name.
-  const known=[...documentedConnections,...validate(inventory()).flatMap(r=>[r.name,r.id])];
-  if(known.some(label=>equal(label,arg) || equal(label,name)))return true;
-  if(!plausible || known.some(label=>arg.startsWith(label.toLowerCase()+' ') || name.startsWith(label.toLowerCase()+' ')))return false;
+  const known=[...documentedConnections,...validate(inventory()).flatMap(r=>[r.name,r.id])].map(label=>label.toLowerCase());
+  const candidates=[arg.toLowerCase(),name.toLowerCase()];
+  if(known.some(label=>candidates.includes(label)))return true;
+  if(!plausible || known.some(label=>candidates.some(value=>value.startsWith(label+' '))))return false;
   return words.length===2 || /^[\p{Script=Latin}\p{M}\d ._+-]+$/u.test(name);
 }
 
 function parse(text:string) {
-  const cmd=text.trim().toLowerCase().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
+  const input=text.trim().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
+  const cmd=input.toLowerCase();
   if (/^(лимиты|лимиьы|лимиы|kbvbns|\/limits|покажи лимиты)$/.test(cmd)) return {op:'limits',arg:''};
   if (/^(подписки|\/subscriptions|покажи подписки)$/.test(cmd)) return {op:'subscriptions',arg:''};
   if (/^(модели|\/models|покажи модели)$/.test(cmd)) return {op:'models',arg:''};
   if (/^(?:покажи )?лимиты гестии$/.test(cmd))return {op:'sharedLimits',arg:''};
   if (/^(пауза гестии|приостанови гестию|возобнови гестию|отключи календарь гестии|включи календарь гестии)$/.test(cmd))return {op:'permission',arg:cmd};
-  const bare=cmd.match(/^(верни|(?:я )?купил|используй) (.+)$/);
+  const bare=input.match(/^(верни|(?:я )?купил|используй) (.+)$/i);
   if(bare) {
-    const [,verb,arg]=bare;
-    const subscription=arg.match(/^подписку(?: (.+))?$/);
+    // Lowercasing can change a label's characters and length (İ → i + combining dot).
+    const subscription=bare[2].match(/^подписку(?: (.+))?$/i);
     if(subscription) {
       if(/[\r\n\u2028\u2029]/.test(text.trim()))return;
       return {op:'clarify',arg:subscription[1]??'',bare:true};
     }
+    const verb=bare[1].toLowerCase();
     const op=verb==='верни'?'track':verb==='используй'?'switch':'buy';
-    return {op,arg,cmd,bare:true};
+    return {op,arg:bare[2].toLowerCase(),cmd,bare:true};
   }
   for (const [op,re] of [
     ['shared',/^(?:переведи гестию на|пусть гестия работает через) (.+)$/],

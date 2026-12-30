@@ -69,6 +69,11 @@ def _rate(args,quote):
     return None,1,None
 
 
+def _uses_quote(details):
+    # Provider labels can also be "manual" or "RUB".
+    return details['kopecks'] is not None and details['currency']!='RUB' and 'rate' not in details['input']
+
+
 def _allocate(lines,numerator,denominator,total,*,weight='minor',target='kopecks'):
     # Largest remainder, with receipt order breaking ties.
     shares=[divmod(line[weight]*numerator,denominator) for line in lines]
@@ -180,6 +185,9 @@ def _apply(db,cmd,quote,key,pair):
             original.pop('rate',None)
         elif old.get('quote'):
             quote=old['quote']
+        elif 'gift' in args and 'rate' not in args and _uses_quote(old):
+            # Older rows can lack the original ratio. The display rate may be rounded.
+            return dict(status='clarify',data=dict(missing='rate'))
         args={**original,**args}
         if args.get('gift') is None:
             args.pop('gift',None)
@@ -190,7 +198,7 @@ def _apply(db,cmd,quote,key,pair):
     except (ValueError,TypeError,KeyError):
         return dict(status='clarify',data={})
     details['input']={k:v for k,v in args.items() if k not in ('ref','distinct')}
-    if details['rateSource'] not in (None,'RUB','manual'):
+    if _uses_quote(details):
         details['quote']={k:quote[k] for k in ('currency','date','nominal','amount','source')}
     values=details['date'],details['currency'],details['minor']
     if add:

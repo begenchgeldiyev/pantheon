@@ -7,6 +7,7 @@ import unittest
 import hestia_access as access
 import hestia_budget as budget
 import hestia_memory as memory
+import hestia_state as state
 from hestia_state import open_store
 
 
@@ -127,6 +128,55 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(self.totals()['pending'],{})
         self.assertEqual(self.totals()['payers'],{'456':152})
         self.assertEqual(self.totals()['contributions'],{'123':51,'456':101})
+
+    def test_provider_source_labels_survive_gift_changes_and_cancellation(self):
+        for msg,source in [(12,'manual'),(15,'RUB')]:
+            with self.subTest(source=source):
+                item=dict(self.item,currency='USD',amount='10',date=f'2026-12-{msg}')
+                quote=dict(currency='USD',date=item['date'],nominal=1,amount='90',source=source)
+                ref=self.call(msg,quote=dict(quote,extra='ignored'),**item)['data']['ref']
+                for revision,gift,expected in [(1,{'from':'123','amount':'5'},{'123':45000,'456':45000}),
+                                               (2,None,{'456':90000})]:
+                    result=self.call(msg+revision,'correct',revision,ref=ref,gift=gift)
+                    self.assertEqual(result['status'],'ok')
+                    self.assertFalse(result['data']['pending'])
+                    self.assertEqual(json.loads(self.purchase(ref)[1])['quote'],quote)
+                    report=self.totals(start=item['date'],end=item['date'])
+                    self.assertEqual(report['kopecks'],90000)
+                    self.assertEqual(report['payers'],{'456':90000})
+                    self.assertEqual(report['contributions'],expected)
+
+    def test_gift_edit_keeps_manual_base_and_pending_purchases_without_quotes(self):
+        for msg,currency,rate,expected in [(12,'USD','80',80000),(14,'RUB',None,1000),(16,'EUR',None,None)]:
+            with self.subTest(currency=currency):
+                item=dict(self.item,currency=currency,amount='10')
+                quote=dict(currency=currency,date=item['date'],nominal=1,amount='90',source='fixture')
+                if expected is None:
+                    quote['amount']='0'
+                if rate:
+                    item['rate']=rate
+                ref=self.call(msg,quote=quote,**item)['data']['ref']
+                self.assertNotIn('quote',json.loads(self.purchase(ref)[1]))
+                result=self.call(msg+1,'correct',1,ref=ref,gift={'from':'123','amount':'5'})
+                self.assertEqual(result['status'],'ok')
+                self.assertEqual(result['data']['pending'],expected is None)
+                self.assertEqual(json.loads(self.purchase(ref)[1])['kopecks'],expected)
+
+    def test_gift_edit_of_legacy_conversion_without_quote_requests_rate(self):
+        quote=dict(currency='USD',date=self.item['date'],nominal=1,amount='90',source='manual')
+        ref=self.call(12,quote=quote,**dict(self.item,currency='USD',amount='10'))['data']['ref']
+        details=json.loads(self.purchase(ref)[1])
+        details.pop('quote',None)
+        with state.write(self.db):
+            state.change(self.db,'purchases','UPDATE purchases SET details=? WHERE ref=?',(json.dumps(details),ref))
+        before=self.purchase(ref)
+        gift={'from':'123','amount':'5'}
+        self.assertEqual(self.call(13,'correct',1,ref=ref,gift=gift),dict(status='clarify',data=dict(missing='rate')))
+        self.assertEqual(self.call(14,'correct',1,ref=ref,gift=gift,payer='456'),
+                         dict(status='clarify',data=dict(missing='rate')))
+        self.assertEqual(self.purchase(ref),before)
+        self.assertEqual(self.call(15,'correct',1,ref=ref,gift=gift,rate='90')['status'],'ok')
+        self.assertEqual(self.totals()['contributions'],{'123':45000,'456':45000})
 
     def test_gift_rounding_across_categories_and_zero_kopeck_lines(self):
         quote=dict(currency='LKR',date=self.item['date'],nominal=48,amount='1',source='fixture')

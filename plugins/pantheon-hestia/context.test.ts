@@ -47,6 +47,26 @@ test('agreed portions, substitutes and optional extras keep only applicable quan
     status:'ok',data:{required:[{name:'рис',quantity:'2 стакана'}],optional:[{name:'зелень'}]}});
 });
 
+test('reversing a substitution restores the original stock and quantity', () => {
+  const ingredients = [{name:'молоко',quantity:'500 мл'}];
+  const reversal = [{name:'молоко',replaceWith:'кефир'},{name:'молоко',replaceWith:'молоко'}];
+  expect(shoppingList({ingredients,updates:[{name:'молоко',covered:true},...reversal]})).toEqual({
+    status:'ok',data:{required:[],optional:[]}});
+  expect(shoppingList({ingredients,updates:reversal})).toEqual({
+    status:'ok',data:{required:ingredients,optional:[]}});
+});
+
+test('each optional substitute keeps its latest quantity and stock across repeated switches', () => {
+  const ingredients = [{name:'молоко',quantity:'500 мл',optional:true}];
+  const kefir = {name:'Молоко',replaceWith:'кефир'};
+  const milk = {name:'молоко',replaceWith:'молоко'};
+  const updates = [kefir,{name:'молоко',quantity:'250 мл',covered:true},milk,
+    {name:'молоко',replaceWith:'КЕФИР'},kefir];
+  expect(shoppingList({ingredients,updates})).toEqual({status:'ok',data:{required:[],optional:[]}});
+  expect(shoppingList({ingredients,updates:[...updates,{name:'молоко',covered:false},milk,kefir]})).toEqual({
+    status:'ok',data:{required:[],optional:[{name:'кефир',quantity:'250 мл'}]}});
+});
+
 test('unresolved disagreements yield one question and no guessed list', () => {
   const ingredients = [{name:'сыр'},{name:'масло'}];
   const updates = ingredients.map(({name}) => ({name,conflict:true}));

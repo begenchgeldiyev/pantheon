@@ -22,7 +22,8 @@ export function topicContext(origin:Origin, facts:Fact[]):TopicContext {
   return context;
 }
 
-type Ingredient = {name:string; quantity?:string; optional?:boolean; covered?:boolean};
+type Ingredient = {name:string; quantity?:string; covered?:boolean};
+type RecipeItem = {optional:boolean; current:Ingredient; alternatives:Map<string,Ingredient>};
 
 function fields(value:unknown, allowed:string[]):value is Record<string,unknown> {
   return !!value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype &&
@@ -40,14 +41,15 @@ export function shoppingList(args:unknown):Result {
   if (!fields(args,['ingredients','updates'])) return denied;
   const {ingredients,updates=[]} = args;
   if (!Array.isArray(ingredients) || !ingredients.length || !Array.isArray(updates)) return denied;
-  const items = new Map<string,Ingredient>();
+  const items = new Map<string,RecipeItem>();
   for (const row of ingredients) {
     if (!fields(row,['name','quantity','optional']) || !label(row.name)) return denied;
     const {quantity,optional=false} = row;
     if ((quantity !== undefined && !label(quantity)) || typeof optional !== 'boolean') return denied;
     const name = row.name.trim(), key = name.toLowerCase();
     if (items.has(key)) return denied;
-    items.set(key,{name,quantity:quantity?.trim(),optional});
+    const current = {name,quantity:quantity?.trim()};
+    items.set(key,{optional,current,alternatives:new Map([[key,current]])});
   }
   let question:string|undefined;
   for (const update of updates) {
@@ -57,31 +59,28 @@ export function shoppingList(args:unknown):Result {
     if (!item) return denied;
     if ('conflict' in update) {
       if (update.conflict !== true || Object.keys(update).length !== 2) return denied;
-      question ??= `Что решили по позиции «${item.name}»?`;
+      question ??= `Что решили по позиции «${item.current.name}»?`;
       continue;
     }
     if ('replaceWith' in update) {
       if (!label(update.replaceWith)) return denied;
-      const name = update.replaceWith.trim();
-      if (name.toLowerCase() !== item.name.toLowerCase()) {
-        item.name = name;
-        delete item.quantity;
-        delete item.covered;
-      }
+      const name = update.replaceWith.trim(), key = name.toLowerCase();
+      item.current = item.alternatives.get(key) ?? {name};
+      item.alternatives.set(key,item.current);
     }
     if ('quantity' in update) {
       if (!label(update.quantity)) return denied;
-      item.quantity = update.quantity.trim();
+      item.current.quantity = update.quantity.trim();
     }
     if ('covered' in update) {
       if (typeof update.covered !== 'boolean') return denied;
-      item.covered = update.covered;
+      item.current.covered = update.covered;
     }
   }
   if (question) return {status:'clarify',data:{question}};
   const required:Ingredient[] = [], optional:Ingredient[] = [];
   const names = new Set<string>();
-  for (const {name,quantity,covered,optional:extra} of items.values()) {
+  for (const {current:{name,quantity,covered},optional:extra} of items.values()) {
     if (names.has(name.toLowerCase())) return denied;
     names.add(name.toLowerCase());
     if (!covered) (extra ? optional : required).push(quantity ? {name,quantity} : {name});

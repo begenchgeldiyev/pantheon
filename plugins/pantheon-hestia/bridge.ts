@@ -294,9 +294,12 @@ export class Bridge {
       write:originalAt=>this.execute(turn,op,args,undefined,originalAt),
     });
   }
-  searchTerms(turn:TrustedTurn){
+  participantText(turn:TrustedTurn){
     const msg=this.turns.get(turn);
-    return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
+    return msg?participantText(msg):'';
+  }
+  searchTerms(turn:TrustedTurn){
+    return questionTerms(this.settings.terms,this.names,this.participantText(turn));
   }
   allowed(turn:TrustedTurn,op:string,args?:Data){
     if(this.flights.allows(turn,op))return true;

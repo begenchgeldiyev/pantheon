@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs
 import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugin-sdk/plugin-entry';
-import { Notes, type Fork } from './notes';
+import { escapeNotePart, Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
 import { answerLimits, parseLimits } from './limits.ts';
 import { hasTimerMarker, reserveTimer, scheduleTimer, timerSeconds } from './timer.ts';
@@ -21,6 +21,7 @@ type Context = { senderId?: string; sessionKey?: string; messageId?: string; acc
   conversationId?: string; channelId?: string };
 type Message = Context & { content: string; channel?: string; isGroup?: boolean; body?: string; [origin]?:Origin };
 type PortfolioEntry = { enabled?: boolean; config?: Record<string, unknown> };
+type SendNotePart = (account: string, owner: string, text: string, current: () => boolean) => Promise<void>;
 
 function standaloneTimerSource(message: Origin['message']) {
   return message.message_id > 0 && !message.is_topic_message && !message.direct_messages_topic &&
@@ -61,7 +62,8 @@ export class Dialogue {
   private currentOwner = '';
 
   constructor(private account: string, private owner: () => string, private read: () => Promise<string>,
-              fork?: Fork, private now = Date.now, portfolio?: PortfolioEntry, private speech?: Speech) {
+              fork?: Fork, private now = Date.now, portfolio?: PortfolioEntry, private speech?: Speech,
+              private sendNotePart?: SendNotePart) {
     if (fork) this.notes = new Notes(fork, now, filtersNotes(account, portfolio));
   }
 
@@ -167,7 +169,8 @@ export class Dialogue {
     this.remember(key);
     const text = quota
       ? await answerLimits(quota, this.read)
-      : await this.notes?.capture(command, event.content, event.body);
+      : await this.notes?.capture(command, event.content, event.body,
+        () => this.identity() === owner, this.sendNotePart?.bind(undefined, this.account, owner));
     if (!text) return { handled: true };
     return owner === this.identity() ? { handled: true, text } : { handled: true };
   }
@@ -184,7 +187,24 @@ export default {
       reply => api.runtime.tts.textToSpeech({
         text: reply.text, cfg: api.config, channel: 'telegram', disableFallback: true,
         accountId: reply.account, agentId: reply.session.split(':')[1],
-      }));
+      }), async (accountId, to, text, current) => {
+        const adapter = await api.runtime.channel.outbound.loadAdapter('telegram');
+        const assertCurrent = () => {
+          if (!current()) throw Error('Note collection revoked');
+        };
+        assertCurrent();
+        // The default adapter interprets Markdown. Escape HTML to keep the list literal.
+        const result = await adapter?.sendText?.({
+          cfg: api.config, accountId, to, assertDirectAdapterHandoff: assertCurrent,
+          formatting: { parseMode: 'HTML' },
+          text: escapeNotePart(text),
+        });
+        if (result?.channel !== 'telegram' || result.outcome !== undefined ||
+            ('ok' in result && result.ok === false) || ('suppressed' in result && result.suppressed) ||
+            typeof result.messageId !== 'string' || !/^[1-9]\d*$/.test(result.messageId) ||
+            (result.target && (result.target.kind !== 'chat' || result.target.id !== to)))
+          throw Error('Unconfirmed Telegram submission');
+      });
     Object.assign(globalThis, { [replyFormat]: plugin.format.bind(plugin) });
     if(process.env.PANTHEON_PROFILE_FILE) Object.assign(globalThis,{[callback]:plugin.click.bind(plugin)});
     api.on('before_dispatch', (event, ctx) => plugin.dispatch(event, ctx), { priority: 9000 });

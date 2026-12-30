@@ -392,10 +392,14 @@ use a separately reviewed unfiltered deployment for notes. Limits remain availab
 - `Собирай заметки` starts a draft. Send text or individual uncaptioned voice
   notes with Telegram preflight transcription configured. Use separate text
   messages for `Готово` and `Отмена`. During capture even `Лимиты` is note text.
-  A single tool-free session fork summarizes
-  up to 100 fragments / 16,000 serialized characters. If summary generation
-  fails, retry `Готово`. The plugin stores drafts only in memory; cancellation,
-  restart and 30 idle minutes discard them. Normal channel retention still applies.
+  A single tool-free session fork summarizes up to 100 fragments / 16,000
+  serialized characters. If generation or format validation fails, retry `Готово`.
+  The plugin checks the entire list first. Up to 3,800 UTF-16 code units fit in
+  one reply. Longer lists use the Telegram outbound adapter in order, keeping
+  numbered items together and splitting oversized items at word or grapheme
+  boundaries. A failed or uncertain submission stops the list without replay.
+  Drafts live only in memory. Cancellation, owner changes, restart and 30 idle
+  minutes discard them and stop further parts. Normal channel retention still applies.
 
 ### Subscription limits
 

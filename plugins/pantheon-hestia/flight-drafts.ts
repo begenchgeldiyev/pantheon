@@ -10,23 +10,51 @@ const silent={clarify:''};
 const lifetime=600000;
 const topicKey=({origin:o}:TrustedTurn)=>JSON.stringify([o.account,o.forum,o.topic,o.epoch]);
 const key=(turn:TrustedTurn)=>topicKey(turn)+':'+turn.origin.actor;
-const explicitTrip=/(?:^|[.!?;,]| и )\s*(?:веди|учитывай|записывай|начни вести|перестань вести|не веди) расходы (?:на |по |для |в )?поездк/iu;
+const explicitTrip=/(?:^|[.!?;,]| и )\s*(?:веди|учитывай|записывай|начни вести|перестань вести|не веди) расходы (?:на |по |для |в )?поездк\p{L}*/iu;
 const confirmation=/^подтверждаю поиск ([a-f0-9]{8})$/u;
 const attempted=/(?:подтверждаю|подтверди|подтверждение)\s+поиск/iu;
 const flightIntent=/(?:билет|рейс|перелет)/u;
 const seller=/(?:альфа[\p{Pd} ]?тр[аеэ]вел|alfa travel)/u;
 const cancelReply=/^(?:отмена|отмени|хватит|стоп|не надо|не нужно|уже не надо|передумал[аи]?|забудь)(?: поиск| искать)?[.!]?$/u;
-const assent=/^(?:да|ага|конечно|подтверждаю|соглас(?:ен|на)|давай(?:те)?|ищи|ок|окей|ok|поехали|верно|правильно|договорились)$/u;
-const replyWord=/^(?:я|все|и|пожалуйста|искать|поищем|поиск|билеты|код|этот|вариант)$/u;
+const assent=/^(?:да|ага|конечно|давай(?:те)?|ок|окей|ok|поехали|верно|правильно|договорились|подходит)(?!\p{L})/u;
+const approval=/(?<![\p{L}\d])(?:подтверждаю|подтверждаем|одобряю|соглас(?:ен|на|ны)|код [a-z0-9]+|[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})(?![\p{L}\d])/u;
+const flightSubject=/(?<!\p{L})(?:авиабилет|билет(?!ы? (?:на концерт|в кино|в театр))|рейс|перелет|вылет|маршрут|аэропорт|багаж|поиск|вариант|параметр|услови)/u;
+const lookup=/^(?:ищи|проверь|найди|поищи|посмотри|сравни)(?: (.*))?$/u;
+const independent=/^(?:покажи|расскажи|напомни|запиши|добавь|веди|сколько|когда|где|что|купил[аи]?|потратил[аи]?) /u;
+const edit=/^(?:поменяй|измени|исправь|поправь|замени|перенеси|поменяем|изменим) /u;
 
-// Only the exact command above can authorize a lookup. Recognize whole
-// replies here so "Да, подтверждаю" is guarded but "Да, проверь музей" is not.
-function confirmationReply(text:string){
-  const words=text.match(/[\p{L}\d]+/gu)??[];
-  const labelled=words.some(word=>/^(?:подтверждаю|код)$/u.test(word));
-  const code=labelled?/^[a-z0-9]+$/u:/^(?:[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})$/u;
-  return words.some(word=>assent.test(word)||code.test(word))&&
-    words.every(word=>assent.test(word)||replyWord.test(word)||code.test(word));
+// Only the exact command can grant authority. An assent may have arbitrary
+// wording after it, but "Да, проверь музеи Томска" starts another request.
+function draftReply(text:string){
+  const words=(text.match(/[\p{L}\d]+/gu)??[]).join(' ').replace(/^(?:гестия |пожалуйста |я |все )+/u,'');
+  const request=words.replace(assent,'').replace(/^нет(?!\p{L})/u,'').trim().replace(/^(?:пожалуйста |я )+/u,'');
+  const flight=flightSubject.test(request);
+  const search=request.match(lookup),confirm=approval.test(words);
+  if(!confirm){
+    if(search){
+      const subject=search[1];
+      if(subject&&!/^(?:их|это|его|пожалуйста)$/u.test(subject)&&(!flight||/^расход/u.test(subject)))return;
+      return 'assent';
+    }
+    if(independent.test(request))return;
+  }
+  if(/^(?:нет|отклоняю|передумал[аи]?|не подходит|не согласен|не согласна|не подтверждаю)(?!\p{L})/u.test(words)||
+    flight&&/(?:^не | не (?:подходит|устраивает|тот|та|верн))/u.test(words))return 'reject';
+  if(edit.test(request)){
+    const subject=request.replace(edit,'');
+    if(flight||/^(?:дату(?! встреч)|день|город|направление|класс|на|в|из)(?!\p{L})/u.test(subject))return 'reject';
+    return;
+  }
+  if(confirm||assent.test(words))return 'assent';
+}
+
+// A separately named trip can coexist with a flight request. Exclude its
+// label before parsing, even if the label itself looks like a flight command.
+function withoutTripLabel(text:string){
+  const trip=explicitTrip.exec(text);
+  if(!trip)return text;
+  const end=trip.index+trip[0].length;
+  return text.slice(0,end)+text.slice(end).replace(/^\s+(?:«[^«»]*»|“[^“”]*”|"[^"]*")(?=\s*(?:[.!?;,]|и |$))/u,'');
 }
 
 export class FlightDrafts {
@@ -40,22 +68,23 @@ export class FlightDrafts {
     for(const [id,draft] of this.drafts)if(draft.expires<=now)this.drafts.delete(id);
     const id=key(turn),saved=this.drafts.get(id),sequence=Number(turn.origin.message);
     const raw=msg.text??msg.caption??'',text=normalize(raw);
+    const request=withoutTripLabel(participant);
+    const initial=flightFields(request,names);
     const formatted=Array.isArray(msg.entities)&&msg.entities.some(e=>e?.type==='code'||e?.type==='pre');
+    const quoted=/[«»“”"<>]/u.test(initial?request:raw);
     const clean=!!msg.text&&participant===raw&&!msg.quote&&!msg.reply_to_message&&!msg.caption&&!formatted&&
-      !msg.photo&&!msg.document&&!msg.video&&!msg.media_group_id&&!/[«»“”"<>]/u.test(raw);
+      !msg.photo&&!msg.document&&!msg.video&&!msg.media_group_id&&!quoted;
     const original=clean&&!msg.voice;
     const fresh=msg.date*1000>now-lifetime&&msg.date*1000<=now+60000;
     const later=!saved||sequence>saved.after&&msg.date>=Math.floor(saved.issued/1000);
     const record=(flight:Flight=silent,draft?:Draft,trip=false)=>this.decisions.set(turn,{flight,draft,trip});
 
-    if(attempted.test(raw)){
+    const active=saved??[...this.drafts.values()].find(d=>d.topic===topicKey(turn));
+    const reply=active&&draftReply(text);
+    if(attempted.test(raw)&&reply!=='reject'){
       const code=text.match(confirmation)?.[1];
       if(original&&fresh&&later&&saved&&code&&code===saved.code)record(flightResult(saved.fields),saved);
       else record();
-      return;
-    }
-    if(confirmationReply(text)&&[...this.drafts.values()].some(d=>d.topic===topicKey(turn))){
-      record();
       return;
     }
     const alfa=flightIntent.test(text)&&seller.test(text);
@@ -66,19 +95,25 @@ export class FlightDrafts {
       }else record();
       return;
     }
-    const initial=flightFields(participant,names);
     // A verified voice may authorize its own complete one-shot request.
     // Only original text can create, revise or confirm a multi-turn draft.
     const spokenRequest=verifiedVoice&&clean&&initial&&!flightQuestion(initial);
-    if(!original&&!spokenRequest){
+    if((!original&&!spokenRequest)||(active&&!saved&&!initial)){
+      // A foreign continuation can only veto tool use on that turn.
       // A masked city can justify a question, never a lookup or an edit.
-      if(initial)record({clarify:flightQuestion(initial)?flightSummary(initial)+'. '+flightQuestion(initial):''});
-      else if(alfa||saved&&reviseFlight(saved.fields,raw.replace(/[«»“”"<>]/gu,''),names))record();
+      if(initial)record({clarify:!quoted&&flightQuestion(initial)?flightSummary(initial)+'. '+flightQuestion(initial):''});
+      else if(alfa||reply||active&&reviseFlight(active.fields,raw.replace(/[«»“”"<>]/gu,''),names))record();
       return;
     }
     const fields=initial??(saved&&reviseFlight(saved.fields,raw,names));
     if(!fields){
-      if(alfa&&/(?:не |нельзя |отмени )/u.test(text))record();
+      if(saved&&reply==='reject'&&fresh&&later){
+        // Change identity to revoke even an already admitted confirmation.
+        // Keep the known fields and original deadline, without issuing a code.
+        const draft={topic:saved.topic,fields:saved.fields,expires:saved.expires,after:sequence,issued:now};
+        this.drafts.set(id,draft);
+        record({clarify:'Что изменить в параметрах перелёта?'},draft);
+      }else if(reply||alfa&&/(?:не |нельзя |отмени )/u.test(text))record();
       return;
     }
     if(!fresh||!later){record();return}

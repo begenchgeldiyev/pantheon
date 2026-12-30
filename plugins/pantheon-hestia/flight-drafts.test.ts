@@ -5,7 +5,7 @@ import type {Research} from './research.ts';
 
 const names={'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],
   'сочи':['city_aer','Сочи'],'москву':['city_mow','Москва'],'москва':['city_mow','Москва'],
-  'казань':['city_kzn','Казань'],'томска':['city_tof','Томск']} as const;
+  'казань':['city_kzn','Казань'],'томска':['city_tof','Томск'],'коломбо':['city_cmb','Коломбо']} as const;
 const settings:Settings={account:'test',forum:'-100111',pair:['11','22'],bot:'33',topics:{},terms:{tea:'чай'},watchRules:[]};
 const start='Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых, эконом, без багажа';
 const complete=start.replace('из Казани','из Казани в Сочи');
@@ -113,7 +113,12 @@ test('ambiguous fields stay unresolved and unrelated known fields survive each r
 
 for(const [request,choice,known,question,fix] of [
   [start,'Сочи или Москва','Вылет — Казань','Куда летим?','В Сочи'],
+  [start,'Сочи или в Коломбо','Вылет — Казань','Куда летим?','В Сочи'],
+  [start,'Неизвестноград или в Коломбо','Вылет — Казань','Куда летим?','В Сочи'],
+  [start,'Казань или в Коломбо','Вылет — Казань','Куда летим?','В Сочи'],
+  [start,'Сочи либо до Неизвестнограда','Вылет — Казань','Куда летим?','В Сочи'],
   [start.replace('из Казани','в Сочи'),'Казань либо Москва','Прибытие — Сочи','Откуда летим?','Из Казани'],
+  [start.replace('из Казани','в Сочи'),'Казань или из Томска','Прибытие — Сочи','Откуда летим?','Из Казани'],
 ]){
   test(`bare alternatives only affect the missing city: ${choice}`,async()=>{
     const {open,reply,blocked,response}=await fixture();
@@ -128,6 +133,7 @@ for(const [request,choice,known,question,fix] of [
 }
 
 for(const dates of ['18 мая 2027 либо 19 мая 2027','18 либо 19 мая 2027',
+  '18 мая 2027 (или 19-го)','18 мая 2027 либо позже','5 или 19 мая 2027',
   '18 мая 2027 или же 19 мая 2027','18 мая 2027 или 19-го','18 мая 2027 или 19',
   '18 мая 2027 или лучше 19 мая','18-го либо же 19 мая 2027','18 мая 2027 либо на 19-е',
   '18 мая 2027 года или 19-го','18 мая 2027 или может 19-го','18 мая 2027, или же 19 мая']){
@@ -143,7 +149,30 @@ for(const dates of ['18 мая 2027 либо 19 мая 2027','18 либо 19 м�
   });
 }
 
-for(const correction of ['Нет, не 18, а 19 мая','Не на 18 мая, а на 19 мая, пожалуйста','Не 18-го а 19.05.2027']){
+for(const [detail,question,fix] of [
+  ['18 мая 2027 или 2028 года, двое взрослых, эконом, без багажа','Год вылета?','2027'],
+  ['18 мая 2027, или 2028 года, двое взрослых, эконом, без багажа','Год вылета?','2027'],
+  ['18 мая 2027 двое взрослых или трое эконом без багажа','Сколько взрослых?','Двое'],
+  ['18 мая 2027, двое взрослых или трое эконом без багажа','Сколько взрослых?','Двое'],
+  ['18 мая 2027, двое взрослых либо четверо, эконом, без багажа','Сколько взрослых?','Двое'],
+  ['18 мая 2027 двое взрослых эконом с багажом или без','С багажом или без багажа?','Без багажа'],
+  ['18 мая 2027, двое взрослых, эконом или комфорт, без багажа','Подходит ли экономкласс?','Эконом'],
+  ['18 мая 2027, двое взрослых, эконом, без багажа, либо с чемоданом','С багажом или без багажа?','Без багажа'],
+  ['18 мая 2027, двое взрослых, эконом, без багажа. Или с чемоданом','С багажом или без багажа?','Без багажа'],
+]){
+  test(`an unresolved choice requires clarification before research: ${detail}`,async()=>{
+    const {open,response,reply,blocked}=await fixture();
+    const first=await open(complete.replace(/18 мая.*/u,detail));
+    expect(response(first).split('. ').at(-1)).toBe(question);
+    await blocked(first);
+    const summary=await reply(fix);
+    expect(summary).toContain(itinerary.replace('05-19','05-18'));
+    approval(summary);
+  });
+}
+
+for(const correction of ['Нет, не 18, а 19 мая','Не на 18 мая, а на 19 мая, пожалуйста','Не 18-го а 19.05.2027',
+  'Нет, 19-го','Нет, не 18-го, а 19-го']){
   test(`a date replacement supersedes both pending and repeated approval: ${correction}`,async()=>{
     const {open,reply,blocked,response,search,queries}=await fixture();
     await reply(start);
@@ -160,6 +189,41 @@ for(const correction of ['Нет, не 18, а 19 мая','Не на 18 мая, �
     expect(queries).toEqual([expected]);
   });
 }
+
+for(const [correction,replaced] of [
+  ['Нет, не в Сочи, а в Коломбо',true],['Не в Сочи, а Коломбо',true],['Нет, не Сочи, а Коломбо',true],
+  ['Нет, не в Сочи',false],['Не в Сочи, а в Неизвестноград',false],
+] as const){
+  test(`a rejected destination cannot authorize the old route: ${correction}`,async()=>{
+    const {open,reply,blocked,response,search,queries}=await fixture();
+    await reply(start);
+    const old=approval(await reply('В Сочи'));
+    const pending=await open(old);
+    const edit=await open(correction);
+    await blocked(edit);
+    await blocked(pending);
+    await blocked(await open(old));
+    if(!replaced)expect(response(edit)).toBe('Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+    const summary=replaced?response(edit):await reply('В Коломбо');
+    expect(summary).toContain(itinerary.replace('Сочи','Коломбо').replace('05-19','05-18'));
+    expect((await search(await open(approval(summary)))).status).toBe('ok');
+    expect(queries).toEqual([expected.replace('Сочи','Коломбо').replace('05-19','05-18')]);
+  });
+}
+
+test('an incomplete correction cannot reissue the previous itinerary as a new proposal',async()=>{
+  const {open,reply,blocked,response}=await fixture();
+  for(const text of ['Нет, Коломбо','Нет, на']){
+    await reply(start);
+    const old=approval(await reply('В Сочи'));
+    const pending=await open(old);
+    const edit=await open(text);
+    expect(response(edit)).not.toContain('Подтверждаю поиск');
+    await blocked(edit);
+    await blocked(pending);
+    await blocked(await open(old));
+  }
+});
 
 test('wrong author, topic, epoch, stale timestamps, quotes and malformed confirmations cannot authorize generic research',async()=>{
   const {admit,open,reply,blocked,search,access,queries}=await fixture();
@@ -239,6 +303,7 @@ test('one-shot lookup keeps an explicit independent trip and unrelated operation
   const unrelated=await open('Проверь расходы в Сочи на 3 взрослых');
   expect(bridge.flight(unrelated)).toBeUndefined();
   expect((await bridge.invoke(unrelated,'budget.list',{})).status).toBe('ok');
+  expect(bridge.flight(await open('Проверь расходы в Сочи или в Коломбо'))).toBeUndefined();
   expect(await reply('В Сочи')).toContain('взрослых: 2');
   const request=await open('Веди расходы на поездку. '+complete+'. Код ABC123');
   expect((await bridge.invoke(request,'budget.trip',{trip:'private-canary'})).status).toBe('ok');

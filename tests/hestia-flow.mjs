@@ -1238,6 +1238,15 @@ test('Alfa: a budget-only turn still checks the exact public flight once and kee
   const next=await begin(update(911,'Итого?',22));
   assert.equal((await next.call('context',{})).data.trip,'Тайное название');
   assert.equal((await next.call('budget.totals',{trip:'Тайное название'})).data.kopecks,0);
+  await next.end('NO_REPLY');
+  for(const [i,trip] of ['Юг','Из Томска на 19 мая 2028, с багажом'].entries()){
+    const mixed=await begin(update(912+i,'Веди расходы на поездку «'+trip+'». '+tickets),async q=>{queries.push(q);return null});
+    assert.equal((await mixed.call('budget.trip',{trip})).status,'ok');
+    await mixed.end('NO_REPLY');
+    assert.deepEqual(queries,Array(i+2).fill(queries[0]));
+    assert.match(sent.at(-1).part.text,/расходы/iu);
+    assert.ok(!sent.at(-1).part.text.includes(trip));
+  }
 });
 
 test('Alfa: explicit tool search uses trusted route and source, not a model fare or second lookup',async t=>{
@@ -1259,6 +1268,12 @@ test('Alfa: missing or quoted route needs clarification; quoted intent and negat
     const u=update(920+i,quoted?tickets:'Не '+tickets);
     if(quoted)u.message.entities=[{type:'blockquote',offset:tickets.indexOf(quoted),length:quoted.length}];
     const turn=await begin(u,async q=>{queries.push(q);return null});
+    await turn.end('NO_REPLY');
+  }
+  const prefix='Веди расходы на поездку «Юг». ';
+  for(const [i,text] of [prefix+'«'+tickets+'»',prefix+tickets.replace('Коломбо','«Коломбо»'),'Веди расходы на поездку «'+tickets+'».'].entries()){
+    const turn=await begin(update(924+i,text),async q=>{queries.push(q);return null});
+    assert.ok(['denied','clarify'].includes((await turn.call('search',museum)).status));
     await turn.end('NO_REPLY');
   }
   assert.deepEqual(queries,[]);assert.equal(sent.length,1);
@@ -1350,6 +1365,9 @@ test('Alfa: foreign assent and incomplete confirmations cannot search or write r
   const current=confirmation(await reply('В Сочи'));
   const code=current.split(' ').at(-1);
   for(const [actor,text] of [[22,'Да, подтверждаю'],[22,'Ок, давай искать!'],[22,code],
+    [22,'Да, подтверждаю маршрут'],[22,'Да, с этими условиями всё отлично'],[22,'Маршрут подтверждаю!'],
+    [22,'Да, проверь эти билеты'],[22,'Подходит, вот код '+code],[11,'Согласен со всеми условиями'],
+    [22,'В Коломбо'],[22,'Нет, маршрут мне совсем не подходит'],
     [11,'Подтверждаю '+code],[22,'Подтверждаю, код: '+code.slice(1)]]){
     const turn=await open(text,{actor});
     const expense={date:'2026-12-24',currency:'RUB',amount:'5000',purpose:'билеты',category:'транспорт',completed:true,payer:String(actor)};
@@ -1401,8 +1419,16 @@ test('Alfa: the same initiator can collect and confirm two routes in separate to
 test('Alfa: correction and cancellation supersede admitted confirmations before dispatch',async t=>{
   const {open,reply,blocked,sent,queries}=await alfaFlow(t);
   await reply(kazan);
-  const pending=await open(confirmation(await reply('В Сочи')));
-  const revised=confirmation(await reply('Нет, на 19 мая'));
+  const old=confirmation(await reply('В Сочи'));
+  const rejected=await open(old);
+  await blocked('Нет, маршрут мне совсем не подходит');
+  assert.equal(sent.at(-1).part.text,'Что изменить в параметрах перелёта?');
+  await rejected.end('NO_REPLY');
+  await blocked(old);
+  const summary=await reply('Давай на 19 мая');
+  assert.match(summary,/Казань → Сочи.*2027-05-19.*взрослых: 2.*эконом.*без багажа/u);
+  const pending=await open(confirmation(summary));
+  const revised=confirmation(await reply('Нет, на 20 мая'));
   await pending.end('NO_REPLY');
   const next=await open(revised);
   await (await open('Отмени поиск')).end('NO_REPLY');

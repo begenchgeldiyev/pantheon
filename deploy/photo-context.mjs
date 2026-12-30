@@ -12,6 +12,20 @@ function fingerprint(path) {
   } finally { closeSync(fd); }
 }
 
+function fingerprints(facts) {
+  try { return facts.map(f=>fingerprint(f.path)); }
+  catch { return undefined; }
+}
+
+const forwarded = message => message.forward_origin || message.forward_date || message.forward_from ||
+  message.forward_from_chat || message.forward_sender_name || message.is_automatic_forward;
+
+function plainTextReply(reply) {
+  return reply.message_id != null && typeof reply.text === 'string' && reply.text.trim() &&
+    !reply.photo && !reply.document && !reply.media_group_id && reply.caption == null &&
+    !reply.external_reply && !forwarded(reply);
+}
+
 // Store only the original inbound references, never a second copy of the media.
 // The caller admits just one owner DM and one session before accessing the index.
 export function photoContext({dir, account, owner, message, messageId, current, media}) {
@@ -19,7 +33,8 @@ export function photoContext({dir, account, owner, message, messageId, current, 
   const reply = message.reply_to_message;
   const text = message.text ?? '';
   const reference = text.trim().replace(/[.?!]+$/, '').trim();
-  const followup = /^(?:а )?(?:(?:что |что там |посмотри )?(?:внизу|наверху|сверху|слева|справа|на (?:первом|втором|третьем)|второе|на (?:этом |той )?(?:фото|снимке|скрине|картинке))|что там написано|добавь (?:это )?в календарь)$/iu.test(reference);
+  const visual = /^(?:а )?(?:(?:что |что там |посмотри )?(?:внизу|наверху|сверху|слева|справа|на (?:первом|втором|третьем)|второе|на (?:этом |той )?(?:фото|снимке|скрине|картинке))|что там написано)$/iu.test(reference);
+  const followup = visual || /^(?:а )?добавь (?:это )?в календарь$/iu.test(reference);
   const missing = {photos:{captions:[''],messageIds:[],factIndexes:[]},media:[]};
   let state = {groups:[]};
   try {
@@ -27,30 +42,43 @@ export function photoContext({dir, account, owner, message, messageId, current, 
     catch (e) { if (e.code !== 'ENOENT') throw e; }
     const target = reply && state.groups.find(g => g.photos.messageIds.includes(String(reply.message_id)));
     const replyImage = reply?.photo?.length || reply?.document?.mime_type?.startsWith('image/');
-    const save = active => {
+    const save = (active, unavailable = false) => {
       const tmp = `${path}.${randomUUID()}`;
-      writeFileSync(tmp, JSON.stringify({active,groups:state.groups.slice(-64)}), {mode:0o600,flag:'wx'});
+      writeFileSync(tmp, JSON.stringify({active,unavailable,groups:state.groups.slice(-64)}), {mode:0o600,flag:'wx'});
       renameSync(tmp,path);
     };
+    // A failed upload supersedes older selections, even for a short calendar request.
+    const unavailable = () => {
+      save(null,true);
+      return missing;
+    };
     if (current) {
-      if (!current.factIndexes.length || target || replyImage || message.external_reply) {
-        save(null);
-        return missing;
-      }
-      const facts = current.factIndexes.map(i=>media[i]);
-      const photos = {...current, factIndexes:facts.map((_,i)=>i)};
       state.groups = state.groups.filter(g=>g.id !== messageId);
-      state.groups.push({id:messageId,photos,media:facts,hashes:facts.map(f=>fingerprint(f.path))});
+      if (!current.factIndexes.length || current.factIndexes.length !== current.messageIds.length ||
+          target || replyImage || message.external_reply) return unavailable();
+      const facts = current.factIndexes.map(i=>media[i]);
+      const hashes = fingerprints(facts);
+      if (!hashes) return unavailable();
+      const photos = {...current, factIndexes:facts.map((_,i)=>i)};
+      state.groups.push({id:messageId,photos,media:facts,hashes});
       save(messageId);
       return {photos:current,media};
     }
-    const group = reply ? target : followup && state.groups.find(g=>g.id === state.active);
-    if (!group || media.length || !text || message.forward_origin || message.external_reply ||
-        (reply && String(reply.chat?.id) !== owner)) {
-      if (state.active) save(null);
-      return target || replyImage || (followup && !media.length) ? missing : undefined;
+    const trusted = !forwarded(message) && !message.external_reply && (!message.quote || reply) &&
+      (!reply || (String(reply.chat?.id) === owner && (!reply.chat.type || reply.chat.type === 'private')));
+    const group = reply ? !reply.text && target : followup && state.groups.find(g=>g.id === state.active);
+    if (!group || media.length || !text || !trusted) {
+      if (target || replyImage) return unavailable();
+      // Keep a failed selection across retries. A Reply to text overrides it.
+      const textFollowup = followup && !media.length;
+      if (textFollowup && !reply && trusted && (state.active || state.unavailable)) return missing;
+      if (state.active || state.unavailable) save(null);
+      return textFollowup && (visual || !trusted || (reply && !plainTextReply(reply))) ? missing : undefined;
     }
-    if (!group.media.every((f,i)=>fingerprint(f.path) === group.hashes[i])) return missing;
+    const hashes = fingerprints(group.media);
+    if (!hashes?.length || hashes.length !== group.photos.messageIds.length ||
+        hashes.length !== group.photos.factIndexes.length || hashes.length !== group.hashes.length ||
+        !hashes.every((hash,i)=>hash === group.hashes[i])) return unavailable();
     save(group.id);
     return {photos:{...group.photos,instruction:text,instructionId:messageId},media:group.media};
   } catch { return current || reply || followup ? missing : undefined; }

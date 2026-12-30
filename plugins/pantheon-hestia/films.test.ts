@@ -16,9 +16,9 @@ const url='https://example.org/listings';
 function screening(title:string,time:string,date='01.01.2027'){
   return date+' «'+title+'» в кинотеатре «Мир» в '+time;
 }
-function listing(snippet:string,answer=snippet):Research{
+function listing(snippet:string,answer=snippet,title='Киноафиша'):Research{
   return async(_,guard)=>guard.citedAnswer({answer,citations:[0]},guard.sourcesFor([
-    {title:'Киноафиша',url,snippet},{title:'Лишнее',url:'https://example.org/other',snippet:'Не цитировать'},
+    {title,url,snippet},{title:'Лишнее',url:'https://example.org/other',snippet:'Не цитировать'},
   ]));
 }
 
@@ -26,7 +26,7 @@ function listing(snippet:string,answer=snippet):Research{
 // helper RPC, native host, research transport and Telegram sink are local fakes.
 let gateway:Awaited<ReturnType<typeof start>>;
 afterEach(()=>gateway?.stop());
-async function fixture(){
+async function fixture(timestamp='2026-12-30T18:00Z'){
   const grant={...scope,pair:settings.pair,bot:'33',epoch:1,verified:true,ownerPaused:false,membershipPaused:false};
   const writes:string[]=[],queries:string[]=[],sent:{target:object;part:{kind:string;text:string}}[]=[];
   const bridge=new Bridge(async({action,source,command}:any)=>{
@@ -54,7 +54,7 @@ async function fixture(){
 
   async function begin(text:string,research:Research=async()=>null,topic=34,actor=11){
     const message=++id;
-    const update={update_id:id+100,message:{message_id:id,date:Date.parse('2026-12-30T18:00Z')/1000,
+    const update={update_id:id+100,message:{message_id:id,date:Date.parse(timestamp)/1000,
       chat:{id:-100111,type:'supergroup',is_forum:true},from:{id:actor,is_bot:false},text,
       ...(topic===1?{}:{message_thread_id:topic,is_topic_message:true})}};
     const lookup:Research=Object.assign(async(...args:Parameters<Research>)=>{queries.push(args[0]);return research(...args)},
@@ -181,18 +181,79 @@ test('whole rows survive whitespace flattening in cited pages',async()=>{
   }
 });
 
-test('punctuated refusals keep suggestions local and forbid memory writes',async()=>{
-  const {begin,writes}=await fixture();
-  for(const separator of ['. ','! ','… ',' — ','; ']){
-    const rejected=titles((await (await begin(open)).end())!);
-    const turn=await begin('Эти не нравятся'+separator+'Давай зарубежное.');
-    expect(await turn.call('memory.add',{subject:'both',kind:'preference',value:'не любят комедии'})).toBe('denied');
-    expect(await turn.call()).toBe('failed');
-    const reply=(await turn.end())!;
-    expect(reply).toContain('Зарубежные');
-    expect(titles(reply).some(title=>rejected.includes(title))).toBeFalse();
-  }
+const citedRow=screening('Амели','21:01');
+test.each([
+  ['cancelled title',citedRow,citedRow,'Сеансы отменены'],
+  ['cancelled heading','Сеансы отменены\n'+citedRow,citedRow,'Киноафиша'],
+  ['cancelled answer',citedRow,'Отмена сеансов\n'+citedRow,'Киноафиша'],
+  ['cut snippet',citedRow.padEnd(800)+' отменён',citedRow,'Киноафиша'],
+  ['cut title',citedRow,citedRow,'Афиша'.padEnd(200)+' отменена'],
+])('strict listing rejects %s',async(_,snippet,answer,title)=>{
+  const {begin}=await fixture();
+  const turn=await begin(strict,listing(snippet,answer,title));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('Не могу подтвердить сеансы после 20:00.');
+});
+
+test.each(['01.01.2020','31.02.2027','29.02.2027','2027-13-01',''])('standalone restriction rejects stale, invalid or missing date "%s"',async date=>{
+  const {begin}=await fixture();
+  const turn=await begin(strict,listing(screening('Амели','21:01',date).trim()));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('Не могу подтвердить сеансы после 20:00.');
+});
+
+test('screenings must still be in the future in Tomsk at message time',async()=>{
+  const {begin}=await fixture('2026-12-31T14:01:30Z'); // 21:01:30 in Tomsk
+  const next=screening('Амели','21:02','2026-12-31');
+  const rows=[screening('Дюна','20:59','31.12.2026'),screening('Луна','21:01','31.12.2026'),next];
+  const turn=await begin(strict,listing(rows.join('\n')));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('По афише\n'+next+'\n'+url);
+});
+
+test('the local date can already be tomorrow in Tomsk',async()=>{
+  const {begin}=await fixture(); // December 31, 01:00 in Tomsk
+  const turn=await begin(strict,listing(screening('Дюна','23:59','30.12.2026')+'\n'+citedRow));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('По афише\n'+citedRow+'\n'+url);
+});
+
+test.each([strict+', пожалуйста','Гестия, пожалуйста — только в кино после 20:00!',
+  'Только кинотеатр — после 20, если можно.',
+  'Давай только в кинотеатр, пожалуйста, после 20:00.'])('polite restrictions keep cinema-only handling for %s',async text=>{
+  const {begin,queries,writes}=await fixture();
+  const turn=await begin(text);
+  expect(await turn.call('search',{kind:'general',subjects:['comedy']})).toBe('denied');
+  expect(await turn.call()).toBe('failed');
+  expect(await turn.end('Идеи для дома')).toBe('Не удалось проверить афишу. Не могу подтвердить сеансы после 20:00.');
+  expect(queries).toEqual(['кино Томск']);
   expect(writes).toEqual([]);
+});
+
+test.each([...['. ','! ','… ',' — ','; '].map(separator=>'Эти не нравятся'+separator+'Давай зарубежное.'),
+  'Эти не нравятся - давай зарубежное',
+  'Эти не нравятся, давай зарубежное кино','Эти не нравятся, давай только зарубежные фильмы',
+  'Эти фильмы не понравились. Давайте, пожалуйста, что-нибудь иностранное!',
+  'Эти не нравятся — давай зарубежный фильм'])('foreign refinements stay private for %s',async text=>{
+  const {begin,queries,writes}=await fixture();
+  const rejected=titles((await (await begin(open)).end())!);
+  const turn=await begin(text);
+  expect(await turn.call('memory.add',{subject:'both',kind:'preference',value:'не любят комедии'})).toBe('denied');
+  expect(await turn.call('search',{kind:'general',subjects:['comedy']})).toBe('denied');
+  expect(await turn.call()).toBe('failed');
+  const reply=(await turn.end())!;
+  expect(reply).toContain('Зарубежные');
+  expect(titles(reply).some(title=>rejected.includes(title))).toBeFalse();
+  expect(queries).toEqual(['кино Томск']);
+  expect(writes).toEqual([]);
+});
+
+test('polite wording in unrelated requests does not extend a film dialogue',async()=>{
+  const {begin}=await fixture();
+  for(const text of ['Пожалуйста, давай зарубежное вино','Встречаемся только в кинотеатре, после 20:00, пожалуйста']){
+    await (await begin(open)).end();
+    expect(await (await begin(text)).end('Уточни детали')).toBe('Уточни детали');
+  }
 });
 
 test('a failed schedule refinement preserves the picks for a later refusal',async()=>{

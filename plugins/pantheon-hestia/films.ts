@@ -17,12 +17,23 @@ const films=[
   {title:'Шарада',reason:'если хочется парижской интриги с юмором'},
 ];
 
-export type Selection={foreign:boolean;cinema:boolean;evening:boolean;after?:string;day?:string;excluded:Set<string>;shown:string[]};
+export type Selection={foreign:boolean;cinema:boolean;evening:boolean;after?:string;day?:string;requestedAt:string;excluded:Set<string>;shown:string[]};
 type Topic=Selection & {epoch:number;message:number;expires:number};
-const localDate=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tomsk'});
+// Compare local YYYY-MM-DD HH:mm values at the precision of a listing.
+const localClock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tomsk',year:'numeric',month:'2-digit',
+  day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 const open=/^(?:(?:подбери|посоветуй|предложи) (?:нам |мне )?(?:что посмотреть|фильмы?|кино)|что посмотреть|какой фильм посмотреть)(?: (?:сегодня|завтра))?(?: (?:вечером|на вечер))?$/u;
-const more=/^(?:эти (?:тоже )?не нравятся|(?:давай |только )?(?:еще(?: варианты)?|другие(?: варианты)?|что-нибудь другое|(?:еще |что-нибудь )?зарубежное|зарубежные фильмы))$/u;
-const only=/(?:^| )только в (?:кинотеатре|кино)(?: после ((?:[01]\d|2[0-3]):[0-5]\d))?$/u;
+const refusal=/^эти (?:фильмы )?(?:тоже )?не (?:нравятся|понравились)(?: |$)/u;
+const more=/^(?:(?:еще|другие)(?: варианты| фильмы)?|что нибудь другое)$/u;
+const foreign=/^(?:(?:еще|что нибудь|что то) )?(?:зарубежн|иностранн)(?:ое(?: кино)?|ые(?: фильмы)?|ый фильм)$/u;
+const only=/(?:^| )(?:давай(?:те)? )?только (?:в кинотеатре?|в кино|кинотеатр)(?: после ([01]?\d|2[0-3])(?::([0-5]\d))?)?$/u;
+
+const normalize=(s:string)=>s.toLowerCase().replaceAll('ё','е').replace(/\s+/gu,' ').trim();
+function dialogueText(input:string){
+  return normalize(input.normalize('NFKC').replace(/[,.;!?…\p{Pd}]|:(?!\d)/gu,' '))
+    .replace(/(?:^| )(?:пожалуйста|плиз|если можно|будь добра|будьте добры)(?= |$)/gu,'')
+    .trim().replace(/^гестия /u,'');
+}
 
 // One gateway owns exactly one account and forum. Keep only the active
 // selection per topic, and never persist an inferred preference.
@@ -34,34 +45,36 @@ export class FilmDialogues {
     if(last && last.epoch===origin.epoch && last.message>=message)return;
     const prior=last && last.epoch===origin.epoch && last.expires>now?last:undefined;
     this.topics.delete(sessionKey);
-    const text=input.toLowerCase().replaceAll('ё','е').replace(/[,.;!?…—–\s]+/gu,' ').trim()
-      .replace(/^гестия /u,'');
+    const text=dialogueText(input);
     const cinema=text.match(only);
     const request=text.slice(0,cinema?.index);
     const first=open.test(request);
-    const refine=request.replace(/^эти (?:тоже )?не нравятся /u,'');
-    if(!first&&!(cinema&&!request)&&!(prior&&more.test(refine)))return;
+    const refine=request.replace(refusal,'').replace(/^давай(?:те)? /u,'').replace(/^только /u,'');
+    const abroad=foreign.test(refine);
+    const followUp=abroad||more.test(refine)||(!refine&&refusal.test(request));
+    if(!first&&!(cinema&&!request)&&!(prior&&followUp))return;
     const previous=first?undefined:prior;
+    const requestedAt=localClock.format(date*1000);
     const day=first&&/завтра|сегодня/u.test(text)?
-      localDate.format((date+(text.includes('завтра')?86400:0))*1000):previous?.day;
+      localClock.format((date+(text.includes('завтра')?86400:0))*1000).slice(0,10):previous?.day;
     const excluded=new Set(previous?.excluded);
     // Schedule changes keep the shown picks available for a later refusal,
     // even if the narrowed search returns no screenings.
     const shown=previous&&!request?[...previous.shown]:[];
     if(previous&&request)for(const title of previous.shown)excluded.add(title);
-    const selection:Topic={epoch:origin.epoch,message,expires:now+30*60*1000,day,
-      cinema:!!cinema||!!previous?.cinema,after:cinema?.[1]??previous?.after,
+    const after=cinema?.[1]?cinema[1].padStart(2,'0')+':'+(cinema[2]??'00'):previous?.after;
+    const selection:Topic={epoch:origin.epoch,message,expires:now+30*60*1000,day,requestedAt,after,
+      cinema:!!cinema||!!previous?.cinema,
       evening:request.includes('вечер')||!!previous?.evening,
-      foreign:refine.includes('зарубеж')||!!previous?.foreign,excluded,shown};
+      foreign:abroad||!!previous?.foreign,excluded,shown};
     this.topics.set(sessionKey,selection);
     return selection;
   }
 }
 
-const normalize=(s:string)=>s.toLowerCase().replaceAll('ё','е').replace(/\s+/gu,' ').trim();
 const numericDate=(day:string)=>day.split('-').reverse().join('.');
 
-const screening=/^(?:(\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}) )?«([^«»]+)» в кинотеатре(?: «[^«»]+»)? в ((?:[01]?\d|2[0-3]):[0-5]\d)\.?$/u;
+const screening=/^(\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}) «([^«»]+)» в кинотеатре(?: «[^«»]+»)? в ((?:[01]?\d|2[0-3]):[0-5]\d)\.?$/u;
 
 // Extraction can flatten page rows. Restore boundaries only if the entire
 // line consists of screenings, so a cancellation cannot be cut away.
@@ -72,8 +85,15 @@ function rows(text:string){
   });
 }
 
-function listing({day,after,evening,foreign,excluded}:Selection,evidence?:Evidence){
-  if(!evidence)return;
+// A heading can qualify every row below it, even across line breaks.
+const cancelled=(text:string)=>/отмен|перенес|перенос|не состо(?:ит|ят)ся|не будет|не провод|cancelled|canceled|postponed/u.test(normalize(text));
+
+function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evidence?:Evidence){
+  if(!evidence||cancelled(evidence.answer)||
+      evidence.sources.some(s=>cancelled(s.title+' '+s.snippet)))return;
+  // research.cited slices these fields without a truncation flag. At the
+  // caps we cannot rule out a missing qualifier after a complete-looking row.
+  const complete=evidence.sources.filter(s=>s.title.length<200&&s.snippet.length<800);
   // Require the same complete cinema listing in the answer and a cited page.
   for(const line of rows(evidence.answer)){
     const text=normalize(line);
@@ -84,8 +104,11 @@ function listing({day,after,evening,foreign,excluded}:Selection,evidence?:Eviden
     if(!title||excluded.has(title))continue;
     if(foreign&&!films.some(f=>!f.domestic&&normalize(f.title)===title))continue;
     if(after&&time<=after||evening&&time<'18:00')continue;
-    if(day&&date!==day&&date!==numericDate(day))continue;
-    const source=evidence.sources.find(s=>rows(s.snippet).some(row=>normalize(row)===text));
+    const iso=date.includes('.')?date.split('.').reverse().join('-'):date;
+    // Round-trip to reject impossible dates that Date rolls into the next month.
+    if(new Date(iso).toJSON()?.slice(0,10)!==iso)continue;
+    if((day&&iso!==day)||iso+' '+time<=requestedAt)continue;
+    const source=complete.find(s=>rows(s.snippet).some(row=>normalize(row)===text));
     if(source)return {line:line.trim(),title,source};
   }
 }

@@ -169,8 +169,11 @@ they are catalogue entries.
 
 Keep home ideas separate from verified screenings. Report showtimes,
 venues, ratings or streaming availability only when the opened pages cited
-for this turn support them. If the lookup fails, keep the ideas and say the
-listings could not be verified. For «Только в кинотеатре, после 20:00», include
+for this turn support them. A screening needs an explicit date and a start
+time in the future as of the participant's message in Asia/Tomsk. Skip
+listings with cancellation notices or potentially truncated evidence.
+If the lookup fails, keep the ideas and say the listings could not be
+verified. For «Только в кинотеатре, после 20:00», include
 only verified screenings starting strictly after 20:00 on the requested date.
 If none can be confirmed, say so without offering home alternatives or claiming
 there are no screenings. In disconnected fixtures, check the final reply and

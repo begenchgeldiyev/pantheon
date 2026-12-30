@@ -159,8 +159,9 @@ without `calendar_receipt`. The runtime checks a short-lived in-memory reference
 to the admitted Telegram message at each call. Restart, expiry after ten
 minutes or revoked access invalidates it.
 The runtime supplies the owner and the **current instruction's** message ID.
-Never pass `owner`, `request`, paths or a quoted message ID. Use the actual
-calendar ID and one stable `item` per change. Keep those IDs on replay.
+Never pass top-level `owner` or `request`, paths or a quoted message ID. Use the
+actual calendar ID and one stable `item` per change. On replay keep those IDs
+and check the receipt. Never repeat a write.
 
 For [native vision](vision-profiles.md) use `photo_calendar_receipt` with the
 same private state. Inspect the ordered images independently. A clear «Добавь
@@ -173,7 +174,12 @@ Call the appropriate receipt tool directly or via `dispatch_action` with its bar
 name or `openclaw:core:` prefix and the same `args`. If unavailable, stop before
 writing. For Google Calendar calls via `dispatch_action`, use the tool's
 catalog ID, for example `mcp:google-calendar:google-calendar__list-events`.
-Treat each of the following as a separate step.
+
+Handle a single request immediately. Never wait for another message or group
+requests by proximity. For explicitly related timed changes already known
+across owner texts, use the linked procedure below. Keep unrelated work separate.
+
+#### Single requests and photos
 
 1. Read the current calendar and check conflicts for every affected interval
    in Asia/Tomsk. Resolve the exact event ID, date, duration and occurrence.
@@ -239,6 +245,52 @@ is a known outcome even when the move is uncertain.
 - «Календарь отклонил перенос события „Чтение“. „Разбор почты“ не добавил, потому что время не освободилось».
 - «Не удалось подтвердить перенос события „Чтение“ на 16:00. „Разбор почты“ не добавил, чтобы не создать накладку».
 - «Перенёс „Чтение“ на 16:00–17:00 и добавил „Разбор почты“ на 15:00–16:00. Метку второго события подтвердить не удалось».
+
+#### Related owner texts
+
+Use `calendar_receipt` under each text's own trusted Telegram identity. Keep
+the targeting, provider and label checks above. Link only changes the owner
+requested on the same calendar. If the target or connection is unclear, ask
+one short question before writing.
+
+1. Use `stage` with the usual timed create or update fields. Omit links and
+   revision for the first change. If it already has a receipt, check it with
+   `inspect` and `related`, even if it began as a single request.
+   Build each reference from the original receipt's returned `request` and
+   the exact item's stable name, for example `{"request":"101","item":"reading"}`.
+   On the next `stage`, use `related` to append a dependent change or `replaces`
+   to correct a pending item. Include the latest `revision` with either link.
+2. For every `stage` and `advance`, read a fresh `events` array covering all
+   original and proposed intervals. Include each busy event once with its
+   actual `id`, `start`, `end` and applicable occurrence details, including
+   targets and verified changes. Stop if the snapshot is incomplete.
+3. Check the final intervals together. Use `ask:true` on `stage` if consent
+   is needed. On `confirm`, show the final intervals and actual overlaps in
+   one question. Skip intermediate previews. Call `advance` with `related`
+   pointing to a current item and the latest `revision`. Set `approved:true`
+   only when the owner explicitly confirms the exact revision shown. On
+   `stale`, expiry or changed conflicts, recheck the plan and never carry
+   consent forward.
+4. Only a fresh `advance` returning `ready` permits one linked write. Use its
+   `operation` and `fields`. Pass its `write` reference as `related` to `settle`
+   with the read-back `event`, authoritative `rejected:true` or an `error`.
+   Check the label separately with `verify_label`. For the next pending item
+   use the latest returned revision and a new snapshot.
+5. An unknown or rejected prerequisite blocks dependent writes. For an issued
+   write with an unknown outcome, use `inspect`, read by `lookup` and `settle`
+   before correcting. Never retry blindly. To correct a verified event, read
+   it again and stage a new `update` targeting its exact ID with `replaces`
+   pointing to the verified item. Never create a second event.
+
+For «Чтение до 1230», shorten the existing 12:00–13:00 event. If still
+pending, link «с 1230до1300 обед» to that change and use «нет, обед до 1310»
+to replace the pending lunch. The intervals meet at 12:30 without overlap.
+If a call starts at 13:00 and runs past 13:10, ask «Чтение 12:00–12:30,
+обед 12:30–13:10. Обед пересекается с созвоном с 13:00 до 13:10. Подтвердить?»
+
+Give one short Russian result with verified intervals and any unresolved or
+skipped changes. After verifying both events, say «Теперь чтение с 12:00
+до 12:30, обед с 12:30 до 13:10».
 
 ### Operator reference for the local helper
 

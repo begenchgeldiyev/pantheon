@@ -803,7 +803,7 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       assert.equal(dispatched.length,before+1,JSON.stringify(requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')));
       return dispatched[before];
     }
-    async function embeddedPrepare(request,id,args) {
+    async function embeddedReceipt(request,id,args) {
       const {inputProvenance,sessionKey,idempotencyKey:runId}=request;
       const {agentId,sessionId}=sessions.get(sessionKey);
       const {prompt,existingImages}=await receiver(request);
@@ -824,10 +824,10 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       assert.deepEqual(JSON.parse(output),result);
       return result;
     }
-    for(const enabled of [true,false])await t.test(`private text calendar with Hestia ${enabled?'enabled':'disabled'}`,async t=>{
+    for(const enabled of [true,false])await t.test(`private text calendar and linked edits with Hestia ${enabled?'enabled':'disabled'}`,async t=>{
       configureShared(enabled);
       setConfig(cfg);
-      await exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,sender,handoff,embeddedPrepare,enabled});
+      await exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,sender,handoff,embeddedReceipt,enabled});
     });
   }
   rmSync(path);

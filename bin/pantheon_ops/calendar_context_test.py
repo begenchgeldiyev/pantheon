@@ -19,6 +19,12 @@ class CalendarTest(unittest.TestCase):
         self.reading = dict(id='one', summary='Чтение', start='2026-12-19T15:00:00+07:00',
                             end='2026-12-19T16:00:00+07:00')
 
+        self.book = dict(id='one', summary='Чтение', **self.window('12:00', '13:00'))
+        self.call = dict(id='two', summary='Звонок', **self.window('13:00', '14:00'))
+        self.first = dict(request='msg1', item='a')
+        self.lunch = dict(request='msg2', item='b')
+        self.latest = dict(request='msg3', item='c')
+
     def run_item(self, action, at=100, **values):
         from calendar_context import request
         db = sqlite3.connect(self.db)
@@ -40,6 +46,267 @@ class CalendarTest(unittest.TestCase):
         move = self.prepare(item=item, event=self.reading, minutes=minutes)
         event = dict(move['fields'], id='one')
         self.assertEqual(self.run_item('resolve', item=item, event=event)['status'], 'verified')
+
+    @staticmethod
+    def window(start, end):
+        return {key: f'2026-12-19T{hour}:00+07:00' for key, hour in [('start', start), ('end', end)]}
+
+    def stage_pair(self, *others):
+        self.events = [self.book, *others]
+        reading = self.run_item('stage', operation='update', event=self.book, events=self.events,
+                                **self.window('12:00', '12:30'))
+        self.assertNotIn('fields', reading)
+        lunch = self.run_item('stage', **self.lunch, related=self.first, revision=reading['revision'],
+                              operation='create', summary='Обед', events=self.events, **self.window('12:30', '13:00'))
+        self.assertNotIn('fields', lunch)
+        self.assertEqual(lunch['conflicts'], [])
+        return lunch
+
+    def correct_lunch(self, revision, **kwargs):
+        return self.run_item('stage', **self.latest, replaces=self.lunch, revision=revision,
+                             operation='create', summary='Обед', events=self.events,
+                             **self.window('12:30', '13:10'), **kwargs)
+
+    def test_separate_turns_compare_only_final_intervals(self):
+        for others in ([], [self.call]):
+            with self.subTest(call=bool(others)):
+                self.db = self.root / f'group-{len(others)}.sqlite'
+                lunch = self.stage_pair(*others)
+                result = self.correct_lunch(lunch['revision'])
+                self.assertEqual(result['conflicts'], [self.window('13:00', '13:10')] if others else [])
+                self.assertNotIn('fields', result)
+                self.assertIn('12:00–12:30', result['summary'])
+                self.assertIn('12:30–13:10', result['summary'])
+                self.assertEqual(result['summary'].count('?'), len(others))
+
+    def advance(self, result, **kwargs):
+        args = dict(request='msg4', item='decision', related=self.first, revision=result['revision'],
+                    events=self.events)
+        return self.run_item('advance', **{**args, **kwargs})
+
+    def settle(self, ready, **kwargs):
+        return self.run_item('settle', request='msg5', item='check', related=ready['write'], **kwargs)
+
+    def test_approval_applies_only_to_shown_final_pair_and_once(self):
+        lunch = self.stage_pair(self.call)
+        final = self.correct_lunch(lunch['revision'])
+        self.assertEqual(final['status'], 'confirm')
+        self.assertEqual(self.advance(final)['status'], 'confirm')
+        for rev in (lunch['revision'], True, '3', 3.0, None):
+            self.assertNotIn('fields', self.advance(final, revision=rev, approved=True))
+        for action in ('prepare', 'followup', 'confirm', 'cancel', 'resolve'):
+            self.assertNotIn('fields', self.run_item(action, **self.latest, revision=final['revision']))
+        self.assertEqual(self.run_item('stage', **self.lunch)['status'], 'superseded')
+        self.assertEqual(self.correct_lunch(lunch['revision']), final)
+        self.assertNotIn('fields', self.advance(final, related=self.lunch, approved=True))
+        self.assertNotIn('fields', self.run_item('prepare', **self.lunch))
+        first = self.advance(final, approved=True)
+        self.assertEqual((first['status'], first['write'], first['operation']), ('ready', self.first, 'update'))
+        self.assertNotIn('fields', self.advance(final, approved=True))
+        self.events[0] = dict(self.book, **first['fields'])
+        result = self.settle(first, event=self.events[0])
+        self.assertIn('Проверено — Чтение 12:00–12:30', result['summary'])
+        self.assertIn('В плане — Обед 12:30–13:10', result['summary'])
+        self.assertNotIn('fields', self.advance(final, approved=True))
+        second = self.advance(result)
+        self.assertEqual((second['status'], second['write'], second['operation']), ('ready', self.latest, 'create'))
+        self.assertEqual(second['fields']['end'], self.window('12:30', '13:10')['end'])
+        created = dict(second['fields'], id='three')
+        self.assertEqual(self.settle(second, event=dict(created, extendedProperties={}))['status'], 'unknown')
+        done = self.settle(second, event=created)
+        self.assertEqual(done['status'], 'verified')
+        self.assertEqual(done['summary'].count('Проверено'), 2)
+        self.assertNotIn('fields', self.advance(done))
+        self.assertEqual(self.correct_lunch(lunch['revision']), done)
+
+    def test_unrelated_turns_and_scopes_do_not_join(self):
+        pair = self.stage_pair()
+        for change in (dict(owner='other'), dict(calendar='other'), dict(related=dict(self.first, owner='123')),
+                       dict(related=dict(self.first, calendar='primary')), dict(related=dict(self.first, item='x'))):
+            self.assertNotIn('fields', self.advance(pair, **change))
+            self.assertNotIn('summary', self.run_item('inspect', **{'related': self.first, **change}))
+        standalone = self.prepare(item='independent')
+        self.assertEqual(standalone['status'], 'ready')
+        self.assertEqual(self.run_item('inspect', related=self.lunch), pair)
+
+    def test_stale_snapshots_and_changed_conflicts_need_new_decision(self):
+        pair = self.stage_pair()
+        moved = dict(self.book, **self.window('12:00', '12:50'))
+        for events in ([], [moved], [dict(self.book, status='cancelled')], [dict(self.book, id='other')]):
+            self.assertNotIn('fields', self.advance(pair, events=events, approved=True))
+        call = dict(self.call, **self.window('12:45', '13:30'))
+        result = self.advance(pair, events=[self.book, call], approved=True)
+        self.assertEqual(result['status'], 'confirm')
+        self.assertEqual(result['conflicts'], [self.window('12:45', '13:00')])
+        changed = self.advance(result, events=[self.book, dict(call, id='other')], approved=True)
+        self.assertEqual(changed['status'], 'confirm')
+        self.assertGreater(changed['revision'], result['revision'])
+        self.assertNotIn('fields', self.advance(result, approved=True))
+
+    def test_internal_overlap_and_replacing_another_item_invalidate_approval(self):
+        pair = self.stage_pair()
+        extended = self.run_item('stage', **self.latest, replaces=self.first, revision=pair['revision'],
+                                 operation='update', event=self.book, events=self.events,
+                                 **self.window('12:00', '12:45'))
+        self.assertEqual(extended['conflicts'], [self.window('12:30', '12:45')])
+        self.assertNotIn('fields', self.advance(pair, related=self.lunch, approved=True))
+        self.assertNotIn('fields', self.run_item('confirm', **self.lunch, revision=extended['revision']))
+        self.assertEqual(self.advance(extended, related=self.lunch, approved=True)['write'], self.latest)
+
+    def test_pending_expiry_and_concurrent_advance_after_reopen(self):
+        pair = self.stage_pair()
+        self.assertEqual(self.advance(pair, at=1000)['status'], 'expired')
+        self.assertEqual(self.correct_lunch(pair['revision'], at=1000)['status'], 'expired')
+        start = Barrier(2, timeout=5)
+
+        def worker(i):
+            start.wait()
+            return self.advance(pair, request=f'decision{i}')
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(worker, range(2)))
+        self.assertEqual(sum('fields' in r for r in results), 1)
+        current = self.run_item('inspect', related=self.lunch)
+        self.assertEqual(current['status'], 'unknown')
+        self.assertEqual(current['lookup'], {'eventId': 'one'})
+        self.assertNotIn('fields', self.advance(current))
+        self.assertEqual(self.settle(current, error='timeout'), current)
+        self.assertEqual(self.settle(current, event=self.book), current)
+        self.assertNotIn('fields', self.run_item('confirm', **self.lunch))
+        failed = self.settle(current, rejected=True)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertNotIn('fields', self.advance(failed, related=self.lunch, approved=True))
+        self.assertNotIn('fields', self.run_item('confirm', **self.lunch))
+        self.assertNotIn('Проверено', failed['summary'])
+
+    def test_link_to_immediate_single_and_partial_failure(self):
+        first = self.prepare(event=self.book, change='shorten', minutes=30)
+        self.events = [self.book]
+        group = self.run_item('stage', **self.lunch, related=self.first, revision=0,
+                              operation='create', summary='Обед', events=self.events, **self.window('12:30', '13:00'))
+        self.assertEqual(group['status'], 'unknown')
+        self.assertNotIn('fields', self.advance(group))
+        self.events[0] = dict(self.book, **first['fields'])
+        settled = self.settle(group, event=self.events[0])
+        self.assertNotIn('fields', self.advance(settled, events=[self.book]))
+        write = self.advance(settled)
+        self.assertEqual(write['write'], self.lunch)
+        result = self.settle(write, rejected=True)
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Проверено', result['summary'])
+        self.assertIn('Отклонено', result['summary'])
+        self.assertNotIn('fields', self.advance(result))
+
+    def test_issued_create_must_be_read_back_before_targeted_correction(self):
+        self.events = []
+        write = self.run_item('prepare', **self.lunch, operation='create', summary='Обед',
+                              **self.window('12:30', '13:00'))
+        wait = self.correct_lunch(0)
+        self.assertEqual(wait['status'], 'unknown')
+        self.assertEqual(wait['lookup'], write['fields']['extendedProperties']['private'])
+        current = dict(write['fields'], id='existing')
+        verified = self.settle(wait, event=current)
+        self.assertEqual(verified['status'], 'verified')
+        self.events = [current]
+        self.assertEqual(self.correct_lunch(0)['status'], 'stale')
+
+        def update(event, **ref):
+            return self.run_item('stage', **ref, operation='update', replaces=self.lunch, revision=0,
+                                 event=event, events=[event], **self.window('12:30', '13:10'))
+
+        self.assertEqual(update(dict(current, id='wrong'), **self.latest)['status'], 'stale')
+        corrected = update(current, **self.latest)
+        self.assertNotIn('fields', corrected)
+        self.assertNotEqual(update(current, request='msg6', item='again')['status'], 'staged')
+        ready = self.advance(corrected, related=self.latest)
+        self.assertEqual(ready['operation'], 'update')
+        self.assertEqual(ready['fields']['eventId'], 'existing')
+        self.assertEqual(ready['write'], self.latest)
+
+    def test_verified_source_cannot_spawn_two_outstanding_corrections(self):
+        self.prepare(event=self.book, change='shorten', minutes=30)
+        current = dict(self.book, **self.window('12:00', '12:30'))
+        self.run_item('resolve', event=current)
+        self.events = [current]
+
+        def correct(ref, revision, **turn):
+            return self.run_item('stage', **turn, operation='update', event=current, events=self.events,
+                                 replaces=ref, revision=revision, **self.window('12:00', '12:20'))
+
+        staged = correct(self.first, 0, **self.lunch)
+        write = self.advance(staged, related=self.lunch)
+        self.assertEqual(write['status'], 'ready')
+        self.assertNotIn('revision', correct(self.first, 0, **self.latest))
+        self.assertNotIn('fields', self.advance(staged, related=self.latest))
+        self.assertEqual(self.run_item('status', **self.first)['status'], 'verified')
+        old = self.run_item('inspect', related=self.first)
+        self.assertEqual(old['status'], 'verified')
+        self.assertIn('12:00–12:30', old['summary'])
+
+        current = dict(current, **write['fields'])
+        self.events = [current]
+        done = self.settle(write, event=current)
+        self.assertEqual(correct(self.lunch, done['revision'], **self.latest)['status'], 'staged')
+        self.assertEqual(self.run_item('inspect', related=self.lunch)['status'], 'verified')
+        self.assertNotIn('fields', self.advance(done, related=self.lunch))
+
+    def test_legacy_proposal_replacement_and_linked_dependency_cannot_bypass_group(self):
+        self.prepare(event=self.book, change='shorten', minutes=30, ask=True)
+        self.events = [self.book]
+        result = self.run_item('stage', **self.lunch, replaces=self.first, revision=0, ask=True,
+                               operation='update', event=self.book, events=self.events, **self.window('12:00', '12:20'))
+        self.assertEqual(result['status'], 'confirm')
+        self.assertEqual(self.run_item('confirm')['status'], 'superseded')
+        self.assertNotIn('fields', self.advance(result, related=self.lunch))
+        self.assertNotIn('fields', self.run_item('confirm', **self.lunch, revision=result['revision']))
+
+        self.verify_move(item='move')
+        self.assertEqual(self.prepare_mail(dependsOn='move', ask=True)['status'], 'confirm')
+        moved = dict(self.reading, **self.window('16:00', '17:00'))
+        group = self.run_item('stage', **self.latest, replaces=dict(request='msg1', item='move'),
+                              revision=0, operation='update', event=moved, events=[moved], **self.window('15:00', '16:00'))
+        self.assertEqual(group['status'], 'staged')
+        self.assertNotIn('fields', self.run_item('confirm', item='mail'))
+        self.assertNotIn('fields', self.prepare_mail(item='other', dependsOn='move'))
+
+    def test_lost_create_holds_correction_until_marker_readback(self):
+        pair = self.stage_pair()
+        first = self.advance(pair)
+        self.events = [dict(self.book, **first['fields'])]
+        result = self.settle(first, event=self.events[0])
+        second = self.advance(result)
+        self.settle(second, error='timeout')
+        waiting = self.correct_lunch(pair['revision'])
+        self.assertEqual(waiting['status'], 'unknown')
+        self.assertEqual(waiting['lookup'], second['fields']['extendedProperties']['private'])
+        self.assertNotIn('fields', self.advance(waiting, approved=True))
+        self.assertEqual(self.settle(second, event=dict(second['fields'], id='active'))['status'], 'verified')
+
+    def test_preexisting_unknown_receipt_survives_additive_schema_change(self):
+        plan = dict(operation='update', original=self.window('12:00', '13:00'), series=None,
+                    fields=dict(eventId='one', **self.window('12:00', '12:30')))
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("""CREATE TABLE operations (
+                owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
+                PRIMARY KEY(owner, calendar, request, item))""")
+            db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
+                       ('123', 'primary', 'msg1', 'a', 'unknown', json.dumps(plan), 99))
+        self.assertEqual(self.run_item('status'), dict(status='unknown', lookup=dict(eventId='one')))
+        group = self.run_item('stage', **self.lunch, related=self.first, revision=0, operation='create',
+                              summary='Обед', events=[self.book], **self.window('12:30', '13:00'))
+        self.events = [dict(self.book, **plan['fields'])]
+        self.assertNotIn('fields', self.advance(group))
+        self.assertEqual(self.run_item('resolve', event=self.events[0]), {'status': 'verified'})
+        self.assertNotIn('fields', self.advance(group))
+        current = self.run_item('inspect', related=self.lunch)
+        self.assertEqual(self.advance(current)['write'], self.lunch)
+
+    def test_changed_event_version_blocks_approval(self):
+        self.book['etag'] = 'before'
+        pair = self.stage_pair()
+        result = self.advance(pair, events=[dict(self.book, etag='after')], approved=True)
+        self.assertEqual(result['status'], 'stale')
+        self.assertNotIn('fields', result)
 
     def test_dependent_create_waits_for_verified_move_and_blocks_replay(self):
         self.prepare(event=self.reading, minutes=60)

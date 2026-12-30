@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 
 const calendar='primary';
-const at=hour=>`2026-12-31T${hour}:00:00+07:00`;
+const at=(hour,minute='00')=>`2026-12-31T${hour}:${minute}:00+07:00`;
 const reading={action:'prepare',calendar,item:'reading',operation:'create',summary:'Чтение',start:at(15),end:at(16)};
 const mail={...reading,item:'mail',summary:'Разбор почты',dependsOn:'move'};
 const first='Добавь «Чтение» 31 декабря с 15:00 до 16:00.';
@@ -48,7 +48,7 @@ else:
   };
 }
 
-export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,sender,handoff,embeddedPrepare,enabled}) {
+export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,sender,handoff,embeddedReceipt,enabled}) {
   const {calendarReceiptTool}=await load('pantheon-native-images.mjs');
   const {invalidateCalendarInstruction}=await load('pantheon-image-reply.mjs');
   const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz.mjs');
@@ -82,7 +82,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
 
   // Wrap the simulated calendar exactly like a private tool. Writes use only
   // prepared fields. Read-back comes from a separate snapshot of provider state.
-  const events=new Map(),writes=[];
+  const events=new Map(),writes=[],attempts=[];
   function google(name,operation) {
     const tool=wrap({name:'google-calendar__'+name,description:'fixture',parameters:{type:'object'},
       async execute(_,args){
@@ -94,16 +94,19 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   }
   const list=google('list-events',()=>[...events.values()]);
   const get=google('get-event',({eventId})=>events.get(eventId));
+  let created=0,failure;
   const create=google('create-event',({calendarId,...fields})=>{
-    const id='event-'+(events.size+1);
+    const id='event-'+(++created);
+    attempts.push(['create',id]);
     assert.ok(fields.extendedProperties.private.pantheonRequest);
+    if(failure)return failure;
     events.set(id,{id,...fields});
     writes.push(['create',id]);
     return {id};
   });
-  let failure;
   const update=google('update-event',({eventId,start,end})=>{
     assert.ok(events.has(eventId));
+    attempts.push(['update',eventId]);
     if(failure)return failure;
     events.set(eventId,{...events.get(eventId),start,end});
     writes.push(['update',eventId]);
@@ -122,7 +125,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   assert.ok(one.message.endsWith(first));
   const initial=bind(one,base);
   assert.deepEqual(await list(),[]);
-  const plan=await embeddedPrepare(one,'calendar_receipt',reading);
+  const plan=await embeddedReceipt(one,'calendar_receipt',reading);
   assert.deepEqual([plan.status,plan.request],['ready',String(base)]);
   const {id}=await create({...plan.fields,colorId:'2'});
   const original=await verify(initial,'reading',id,'reading');
@@ -157,7 +160,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   assert.notEqual(two.inputProvenance.imageReplyId,one.inputProvenance.imageReplyId);
   const next=bind(two,base+1);
   assert.deepEqual(await list(),[target]);
-  const shift=await embeddedPrepare(two,'openclaw:core:calendar_receipt',move);
+  const shift=await embeddedReceipt(two,'openclaw:core:calendar_receipt',move);
   assert.deepEqual([shift.status,shift.request],['ready',String(base+1)]);
   assert.deepEqual(shift.fields,{eventId:id,start:at(16),end:at(17)});
   assert.equal((await next(mail)).status,'skipped');
@@ -201,7 +204,9 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   labels.fault('');
   for(const args of [{...valid,label:'reading'},labelArgs('mail','work',{...inbox,colorId:'2'}),{...valid,event:{id:added.id}}])
     assert.equal((await next(args)).status,'unknown');
-  for(const extra of [{owner:'456'},{request:'777'},{command:'id'},{dependsOn:'move'}])
+  const ref={request:String(base),item:'reading'};
+  for(const extra of [{owner:'456'},{request:'777'},{command:'id'},{dependsOn:'move'},
+    {related:ref},{replaces:ref},{revision:1},{approved:true},{events:[]}])
     await assert.rejects(next({...move,...extra}),/invalid calendar arguments/i);
 
   const turn={...ctx,inputProvenance:two.inputProvenance};
@@ -245,4 +250,147 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   const clock=t.mock.method(Date,'now',()=>expired);
   try { assert.equal(calendarReceiptTool('main',turn),undefined); }
   finally { clock.mock.restore(); }
+
+  // Each branch starts from the same timetable with distinct Telegram and event
+  // IDs. Keep the same durable helper store across turns and replay admissions.
+  async function linkedEdits(offset,{call=false,late=false,fault,lostCreate=false,route=send}={}) {
+    const start=base+offset;
+    const book={id:'book-'+start,summary:'Чтение',start:at(12),end:at(13)};
+    const meeting={id:'call-'+start,summary:'Звонок',start:at(13),end:at(14)};
+    events.clear();
+    events.set(book.id,book);
+    if(call)events.set(meeting.id,meeting);
+    const count=attempts.length;
+    const calls=()=>attempts.slice(count);
+    const correction='нет, обед до 1310';
+    const half=at(12,30),ten=at(13,10);
+    async function admit(index,text,route=send) {
+      const id=start+index;
+      const request=await route(await source(id,text),text);
+      assert.ok(request.message.endsWith(text));
+      return {request,receipt:bind(request,id)};
+    }
+    function noWrite(result) {
+      assert.notEqual(result.status,'ready');
+      assert.equal(result.fields,undefined);
+    }
+    const shorten=await admit(0,'Чтение до 1230',route);
+    const cut=await shorten.receipt({action:'stage',calendar,item:'shorten',operation:'update',
+      event:await get({eventId:book.id}),start:at(12),end:half,events:await list()});
+    noWrite(cut);
+    const cutRef={request:cut.request,item:'shorten'};
+    const lunch=await admit(1,'с 1230до1300 обед',route);
+    const add={action:'stage',calendar,item:'lunch',operation:'create',summary:'Обед',
+      start:half,end:at(13),related:cutRef,revision:cut.revision,events:await list()};
+    if(route===handoff){
+      for(const extra of [{owner:'456'},{calendar:'other'},{scope:'occurrence'}])
+        await assert.rejects(lunch.receipt({...add,related:{...cutRef,...extra}}),/invalid calendar arguments/i);
+    }
+    const pair=await lunch.receipt(add);
+    noWrite(pair);
+    assert.deepEqual(pair.conflicts,[]);
+    const lunchRef={request:pair.request,item:add.item};
+    let current=lunch,related=lunchRef,plan=pair;
+    const revise={action:'stage',calendar,item:'extend',operation:'create',summary:'Обед',
+      start:half,end:ten,replaces:lunchRef,revision:pair.revision,events:await list()};
+    if(!late){
+      current=await admit(2,correction,route);
+      plan=route===handoff?await embeddedReceipt(current.request,'calendar_receipt',revise):await current.receipt(revise);
+      noWrite(plan);
+      assert.equal(plan.request,String(start+2));
+      assert.ok(plan.revision>pair.revision);
+      assert.deepEqual(plan.conflicts,call?[{start:at(13),end:ten}]:[]);
+      assert.equal(plan.summary.split('?').length-1,Number(call));
+      related={request:plan.request,item:revise.item};
+    }
+    const advance=async(revision,extra={})=>current.receipt({action:'advance',calendar,item:related.item,
+      related,revision,events:await list(),...extra});
+    if(call){
+      noWrite(await advance(plan.revision));
+      current=await admit(3,'Да, оставь пересечение со звонком');
+      noWrite(await advance(pair.revision,{approved:true}));
+    }
+    assert.deepEqual(calls(),[]);
+    const firstWrite=await advance(plan.revision,call?{approved:true}:{});
+    assert.deepEqual([firstWrite.status,firstWrite.write,firstWrite.operation],['ready',cutRef,'update']);
+    assert.deepEqual(firstWrite.fields,{eventId:book.id,start:at(12),end:half});
+    failure=fault;
+    const response=await update(firstWrite.fields);
+    failure=undefined;
+    const settle=(write,evidence)=>current.receipt({action:'settle',calendar,item:related.item,related:write,...evidence});
+    noWrite(await settle(firstWrite.write,fault?response:{event:await get({eventId:response.id})}));
+    const inspect=()=>current.receipt({action:'inspect',calendar,item:related.item,related});
+    const state=await inspect();
+    noWrite(state);
+    const secondWrite=await advance(state.revision);
+    if(fault){
+      noWrite(secondWrite);
+      assert.equal(state.status,fault.rejected?'failed':'unknown');
+      assert.equal(secondWrite.status,state.status);
+      assert.deepEqual(calls(),[['update',book.id]]);
+      assert.deepEqual(await list(),[book]);
+      return;
+    }
+    assert.deepEqual([secondWrite.status,secondWrite.write,secondWrite.operation],['ready',related,'create']);
+    if(lostCreate)failure={error:'timeout'};
+    const added=await create(secondWrite.fields);
+    failure=undefined;
+    if(lostCreate){
+      noWrite(await settle(secondWrite.write,added));
+      current=await admit(2,correction);
+      const unresolved=await current.receipt({...revise,events:await list()});
+      noWrite(unresolved);
+      assert.equal(unresolved.status,'unknown');
+      assert.deepEqual(unresolved.write,related);
+      assert.match(unresolved.summary,/12:00–12:30/);
+      noWrite(await advance(unresolved.revision));
+      assert.deepEqual(calls().map(([op])=>op),['update','create']);
+      return;
+    }
+    const meal=await get({eventId:added.id});
+    assert.deepEqual([meal.summary,meal.start,meal.end],['Обед',half,late?at(13):ten]);
+    noWrite(await settle(secondWrite.write,{event:meal}));
+    const done=await inspect();
+    noWrite(done);
+    assert.equal(done.status,'verified');
+    assert.match(done.summary,/12:00–12:30/);
+    assert.ok(done.summary.includes(late?'12:30–13:00':'12:30–13:10'));
+    assert.deepEqual(calls(),[['update',book.id],['create',meal.id]]);
+    if(call)assert.deepEqual(await get({eventId:meeting.id}),meeting);
+
+    current=await admit(2,correction);
+    if(late){
+      // A verified lunch cannot be replaced with another create. Read it back
+      // and use its actual provider ID for the new instruction.
+      const refused=await current.receipt({...revise,revision:done.revision,events:await list()});
+      noWrite(refused);
+      assert.equal(refused.status,'stale');
+      const change={action:'stage',calendar,item:'extend',operation:'update',replaces:lunchRef,
+        revision:done.revision,events:await list(),event:await get({eventId:meal.id}),start:half,end:ten};
+      const revised=await current.receipt(change);
+      noWrite(revised);
+      related={request:revised.request,item:change.item};
+      const targeted=await advance(revised.revision);
+      assert.equal(targeted.status,'ready');
+      assert.deepEqual(targeted.write,related);
+      assert.deepEqual(targeted.fields,{eventId:meal.id,start:half,end:ten});
+      await update(targeted.fields);
+      const settled=await settle(targeted.write,{event:await get({eventId:meal.id})});
+      assert.equal(settled.status,'verified');
+      assert.match(settled.summary,/12:30–13:10/);
+      assert.deepEqual(calls(),[['update',book.id],['create',meal.id],['update',meal.id]]);
+    }else{
+      const replay=await current.receipt({...revise,events:await list()});
+      noWrite(replay);
+      assert.equal(replay.status,'verified');
+      noWrite(await advance(done.revision));
+      assert.deepEqual(calls(),[['update',book.id],['create',meal.id]]);
+    }
+  }
+  await linkedEdits(10,{route:handoff});
+  await linkedEdits(20,{call:true});
+  await linkedEdits(30,{fault:{error:'timeout'}});
+  await linkedEdits(40,{fault:{rejected:true}});
+  await linkedEdits(50,{late:true});
+  await linkedEdits(60,{lostCreate:true});
 }

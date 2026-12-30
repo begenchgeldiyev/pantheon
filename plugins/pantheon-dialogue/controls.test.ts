@@ -1,4 +1,4 @@
-import {test, expect} from 'bun:test';
+import {test, expect, mock} from 'bun:test';
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -228,10 +228,28 @@ test('owner control denied from forum, permission change needs durable readback'
   } finally {delete (globalThis as any)[key];f.cleanup();}
 });
 
+test('slash commands never read inventory or quotas, prompt, or change profiles',async()=>{
+  const f=fixture();
+  try {
+    const before=f.read();
+    const unexpected=mock(():never=>{throw Error('unexpected lookup or action');});
+    const controls=new Controls(f.file,unexpected,unexpected);
+    for(const alias of ['/limits','/subscriptions','/models']) {
+      for(const text of [alias,alias+'@ZeusBot',alias+'@ZeusBot Используй GPT Personal']) {
+        expect(await controls.command(text,'1',f.owner,unexpected,unexpected)).toBeUndefined();
+      }
+    }
+    expect(unexpected).not.toHaveBeenCalled();
+    expect(f.read()).toEqual(before);
+  } finally {f.cleanup();}
+});
+
 test('discovery and hiding do not switch models or leak untracked quotas',async()=>{
   let calls=0; const f=fixture(()=>calls++);
   try {
-    expect(await f.run('Лимиты')).toContain('Kimi Pro');
+    for(const text of ['Лимиты','Лимиьы','лимиы','Kbvbns','Покажи лимиты']) {
+      expect(await f.run(text)).toContain('Kimi Pro');
+    }
     expect(await f.run('Подписки')).toContain('OpenCode Go');
     await f.run('Скрой Kimi из лимитов'); f.restart();
     const report=await f.run('Лимиты');

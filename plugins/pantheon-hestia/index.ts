@@ -35,6 +35,7 @@ type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;
 const denied:Result={status:'denied',data:{}};
 const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest','shopping.list'];
 export const guidance=`Действуй только в текущей теме. Время — секунды Unix. Местное время переводи через clock {local:YYYY-MM-DDTHH:mm:ss,zone:Asia/Tomsk или зона места}.
+В подсказках приводи примеры просьб на обычном языке. Не предлагай команды со слешем и не называй их обычными сообщениями.
 Вызывай hestia с op и args. При изменении укажи ref и revision из результата. context {} — общие факты.
 calendar.list, budget.list и watch.list {offset?:число} — общие записи, next — следующая страница. Для подтверждения повтори точные op и args из proposal.
 memory.add {subject: ID участника или both,kind: preference/date/place/film/plan/expense/joke,value}, correct {ref,revision,value}, forget {ref,revision}.

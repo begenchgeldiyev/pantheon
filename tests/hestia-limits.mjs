@@ -20,11 +20,11 @@ test('forum limits use the live shared subscription and the admitted topic only'
   for(const name of ['telegram-boundary','agent-profiles','zeus-research','telegram-reactions','image-reply'])
     copyFileSync(new URL('../deploy/'+name+'.mjs',import.meta.url),join(home,'pantheon-'+name+'.mjs'));
   const sdk=pathToFileURL(join(home,'sdk.mjs'));
-  writeFileSync(sdk,'export const cfg={},a=()=>cfg,o=0,s=0,n=0,c=0,j=0,m=0,x=0,h=0,u=0,i=0;');
+  writeFileSync(sdk,'export const cfg={},a=()=>cfg,t=()=>{},o=0,s=()=>{},n=0,c=0,j=0,m=0,x=0,h=0,u=0,i=0,r=0;');
   const hooks=registerHooks({resolve(id,ctx,next){
     if(id.endsWith('/pantheon-telegram-boundary.mjs')||/^\.\/pantheon-(image-reply|telegram-reactions)\.mjs$/.test(id))
       return {url:pathToFileURL(join(home,id.split('/').at(-1))).href,shortCircuit:true};
-    if(/^\.\/(runtime-snapshot|targets|account-selection|reply-payload|agent-events|agent-run-terminal-outcome)-/.test(id))
+    if(/^\.\/(chat-commands|refresh-state|runtime-snapshot|targets|account-selection|reply-payload|agent-events|agent-run-terminal-outcome|command-source)-/.test(id))
       return {url:sdk.href,shortCircuit:true};
     return next(id,ctx);
   }});
@@ -57,9 +57,10 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
   install();
   const reads=()=>readFileSync(join(home,'reads'),'utf8').trim().split('\n').length;
   const access={account,forum,pair,bot,verified:true,epoch:1,ownerPaused:false,membershipPaused:false};
-  const sent=[],runs=[],claims=[];
+  const sent=[],runs=[],claims=[],actions=[];
   let submitted=false,duringFinalCheck;
   const bridge=new Bridge(async({action,source,command})=>{
+    actions.push(action);
     switch(action){
       case 'setup': case 'observe': case 'grant': return {...access};
       case 'begin': case 'topic': case 'discover': return;
@@ -79,7 +80,7 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
   };
   const gateway=await start({run:async input=>{
     runs.push(JSON.parse(input.message));return {runId:input.idempotencyKey,sessionKey:input.sessionKey};
-  }},{settings,ready:async()=>true,check:async()=>({count:3,members:[...pair,bot]}),status:async()=>{},
+  }},{settings,ready:async()=>true,check:async()=>({count:3,members:[...pair,bot]}),status:async()=>{actions.push('status')},
     send:async(target,part)=>{sent.push({target,part});return 'sent'}},bridge,cfg);
   t.after(()=>gateway.stop());
   let id=100;
@@ -109,6 +110,17 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
     assert.doesNotMatch(part.text,/Private|Other|GPT Team|51%|\/status/);
   }
   assert.equal(readFileSync(file,'utf8'),JSON.stringify(state));
+  const direct=2*questions.length;
+  // Both the forum handler and the command filter return false. A command
+  // must stop before even the first bridge call for an admitted participant.
+  actions.length=0;
+  for(const actor of [11,22])for(const text of ['/status','/status@имя_бота','/limits','/limits@fixture_bot']){
+    await ask(actor,text);
+    assert.deepEqual(actions,[],text);
+    assert.equal(runs.length,0,text);
+    assert.equal(reads(),direct,text);
+    assert.equal(sent.length,0,text);
+  }
   await ask(99,'Лимиты');
   for(const actor of [11,22])await ask(actor,'Лимиты',{reply_to_message:header,forward_origin:{}});
   access.membershipPaused=true;
@@ -116,8 +128,9 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
   access.membershipPaused=false;
   assert.equal(sent.length,0);
   assert.equal(runs.length,0);
-  for(const text of ['Лимиты бюджета','Переведи Гестию на GPT Personal','/status'])await ask(22,text);
-  assert.deepEqual(runs.map(r=>r.text),['Лимиты бюджета','Переведи Гестию на GPT Personal','/status']);
+  const ordinary=['Лимиты бюджета','Переведи Гестию на GPT Personal','Что значит /status?'];
+  for(const text of ordinary)await ask(22,text);
+  assert.deepEqual(runs.map(r=>r.text),ordinary);
   const excluded=[
     {reply_to_message:{message_id:34,text:'Расходы'}},
     {reply_to_message:{...header,text:'Расходы'}},
@@ -137,8 +150,7 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
     assert.equal(run.text,'Лимиты');
     assert.equal(sent.length,0);
   }
-  const direct=2*questions.length;
-  assert.equal(runs.length,3);
+  assert.equal(runs.length,ordinary.length);
   assert.equal(reads(),direct);
 
   rmSync(file);
@@ -168,5 +180,5 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
     assert.ok(reached);
     assert.equal(sent.length,0);
   }
-  assert.equal(runs.length,3);
+  assert.equal(runs.length,ordinary.length);
 });

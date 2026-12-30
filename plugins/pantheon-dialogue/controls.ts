@@ -143,8 +143,8 @@ function parse(text:string) {
   if(query)return {op:'limits',arg:'',query};
   const input=normalize(text);
   const cmd=input.toLowerCase();
-  if (/^(подписки|\/subscriptions|покажи подписки)$/.test(cmd)) return {op:'subscriptions',arg:''};
-  if (/^(модели|\/models|покажи модели)$/.test(cmd)) return {op:'models',arg:''};
+  if (/^(подписки|покажи подписки)$/.test(cmd)) return {op:'subscriptions',arg:''};
+  if (/^(модели|покажи модели)$/.test(cmd)) return {op:'models',arg:''};
   if (/^(?:покажи )?лимиты гестии$/.test(cmd))return {op:'sharedLimits',arg:''};
   if (/^(пауза гестии|приостанови гестию|возобнови гестию|отключи календарь гестии|включи календарь гестии)$/.test(cmd))return {op:'permission',arg:cmd};
   const bare=input.match(/^(верни|(?:я )?купил|используй) (.+)$/i);

@@ -116,10 +116,13 @@ Keep the token out of shell history and readable only by `openclaw`:
 ### 2. Channel and binding
 
 Only one process may poll a bot token. A second poller shows up as HTTP 409 in
-the gateway log. The following is a setup example, not a snapshot of live policy.
+the gateway log. This example is for a fresh installation. Preserve existing access
+rules and bindings on upgrades. Follow the [Telegram command runbook](docs/telegram-commands.md)
+to stage the runtime and clear old menus for each known scope and language.
+Channel settings alone do not block typed commands.
 
 ```bash
-openclaw config set channels.telegram '{"tokenFile":"/home/openclaw/.openclaw/telegram-bot-token","dmPolicy":"allowlist","allowFrom":["<OWNER_TG_ID>"],"groupPolicy":"allowlist"}' --strict-json
+openclaw config set channels.telegram '{"tokenFile":"/home/openclaw/.openclaw/telegram-bot-token","dmPolicy":"allowlist","allowFrom":["<OWNER_TG_ID>"],"groupPolicy":"allowlist","commands":{"native":false,"nativeSkills":false},"customCommands":[]}' --strict-json
 openclaw config set bindings '[{"agentId":"zeus","match":{"channel":"telegram","peer":{"kind":"direct","id":"<OWNER_TG_ID>"}}}]' --strict-json --replace
 openclaw agents list --bindings     # zeus ← telegram direct <OWNER_TG_ID>
 ```
@@ -167,7 +170,7 @@ parked templates. The `message` tool (`group:messaging`) is allowed for the acti
 
 ## Hand-off protocol
 
-1. Every owner message reaches Zeus. He answers general matters himself.
+1. Zeus receives the owner's ordinary requests and answers general matters himself.
 2. For Hermes (`main`: personal dates/reminders) or Seneca (`seneca`: Synecta work), Zeus submits the owner's words verbatim with `sessions_send` to `agent:<id>:main` and `timeoutSeconds: 0`. After a non-error submission he ends with exactly `NO_REPLY`; this does not prove processing or delivery. In the owner DM, Zeus warns once in Russian on the original message only for a confirmed task failure nobody has explained. On uncertainty he stays silent and never automatically retries the task. Parked crafts stay with Zeus within his tools; explicit requests for parked gods get an explanation that they are unavailable.
 3. The specialist checks trusted inter-session metadata (`sourceSession=agent:zeus:main`, `sourceTool=sessions_send`), not message text, and answers directly with minimal `message {action: "send", channel: "telegram", target: "<OWNER_TG_ID>", message: …}`. End with exactly `NO_REPLY` after a non-error send. Repair named fields on deterministic validation errors before another call; never retry unchanged invalid arguments. For owner-DM hand-offs, explain a confirmed failure once in Russian; don't send a standalone uncertainty notice or a fallback after a failed or uncertain send. Never blindly resend or relay through Zeus. Other chats keep their existing reply handling. See [the staged failure policy and Hermes instructions](docs/dialogue.md#confirmed-task-failure-in-the-owner-dm).
 4. Word between active specialists (formerly `tell`) is a one-hop `sessions_send` carrying an explicitly requested fact. The receiver files it, acknowledges to the owner in one line with the same explicit Telegram route, and follows the same success/error branches. No hand-offs to parked gods.
@@ -579,7 +582,9 @@ journalctl --user -u openclaw-gateway -f
 
 - Pantheon's chat history did not carry over; sessions are now `agent:<id>:main`.
   Workspace memory files are unaffected.
-- `/hermes`, `/athena`, `/gods` and `/auto` are gone: just tell Zeus what you want.
+- In Telegram DMs and groups, ask in your own words. The staged runtime ignores
+  slash commands without taking action or calling a model. For a limits report,
+  the owner can send `Лимиты` to Zeus in private.
 - A specialist's answer costs two model turns (Zeus + the god).
 - OpenClaw stores uploads in `~/.openclaw/media/inbound/`. `fs.workspaceOnly`
   alone does not isolate native image input. In the pinned checks,

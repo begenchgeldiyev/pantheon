@@ -83,13 +83,14 @@ test('unavailable audio and overflow are explicit and leave earlier notes intact
   expect((await send('готово'))?.text).toBe('1. Пункт');
 });
 
-test('limits inside a draft is a fragment, not a command', async () => {
+test('drafts preserve ordinary limits text, inline mentions, paths and URLs', async () => {
   let prompt = '';
   const { send } = fixture(async request => { prompt = request.message; return { text: '1. Лимиты' }; });
   await send(start);
-  expect(await send('Лимиты')).toEqual({ handled: true });
+  const parts = ['Лимиты', 'Что значит /limits@ZeusBot?', '/tmp/models.json', 'https://example.org/limits'];
+  for (const part of parts) expect(await send(part)).toEqual({ handled: true });
   await send('Готово');
-  expect(prompt).toContain('["Лимиты"]');
+  expect(prompt).toEndWith(JSON.stringify(parts));
 });
 
 test.each([
@@ -156,7 +157,7 @@ test('portfolio ingress on the same account prevents promising a draft it can in
   const send = (content: string, messageId: string) => plugin.dispatch({ content, isGroup: false, messageId }, ctx);
   expect((await send(start, '1'))?.text).toContain('недоступен');
   expect(await send('ordinary', '2')).toBeUndefined();
-  expect((await send('/limits', '3'))?.handled).toBe(true);
+  expect((await send('Лимиты', '3'))?.handled).toBe(true);
 });
 
 test('concurrent finish, unsafe output and summary failure do not lose the draft', async () => {

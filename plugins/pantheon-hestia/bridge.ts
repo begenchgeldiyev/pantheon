@@ -11,6 +11,7 @@ import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
 import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
+import {flightRequest} from './flights.ts';
 import type {Providers,Rule} from './providers.ts';
 
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
@@ -248,9 +249,14 @@ export class Bridge {
     const msg=this.turns.get(turn);
     return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
   }
+  flight(turn:TrustedTurn){
+    const msg=this.turns.get(turn);
+    return msg?flightRequest(participantText(msg),this.names):undefined;
+  }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
-    const query=publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
+    const flight=this.flight(turn);
+    const query=flight?flight.query:publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
     if(!query)return {status:'clarify',data:{}};
     const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted;
     let evidence=null;

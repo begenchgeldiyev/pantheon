@@ -22,6 +22,7 @@ class PublicNames(unittest.TestCase):
         self.assertEqual(result.get('сингапур'), ['country_sg', 'Сингапур'])
         self.assertEqual(result['emirates'], ['airline_ek', 'Emirates'])
         self.assertEqual(result['альфа тревел'][1], 'Альфа-Тревел')
+        self.assertEqual(result.get('альфа травел'), ['alfa_travel', 'Альфа-Тревел'])
         self.assertEqual(result['airbnb'][1], 'Airbnb')
         self.assertNotIn('спрингфилд', result)
         self.assertNotRegex(json.dumps(result), r'evil|ABC123|https|a@b|A\\nB')

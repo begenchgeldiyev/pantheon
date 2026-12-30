@@ -11,6 +11,7 @@ import {startScheduler,tick} from './scheduler.ts';
 import type {Data,Result,TrustedTurn} from './contracts.ts';
 import {containsLink,type Evidence,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer} from './offers.ts';
+import {flightReply} from './flights.ts';
 
 const admission=Symbol.for('pantheon.telegram.admission');
 const outbound=Symbol.for('pantheon.telegram.outbound');
@@ -25,7 +26,7 @@ type Entry={turn:TrustedTurn;msg:Message;research?:Research};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
   lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];generated?:boolean;
-  timedOut?:boolean;answered?:boolean;ending?:boolean};
+  timedOut?:boolean;answered?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
@@ -260,7 +261,11 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       },
     });
     if(op==='reminder.create' && (msg.document||msg.video||msg.photo))return denied;
-    return bridge.invoke(turn,op,args);
+    const outcome=await bridge.invoke(turn,op,args);
+    if(op==='budget.trip')run.tripResult=outcome.status==='ok'?
+      outcome.data.trip===null?'Новые расходы больше не привязываю к поездке.':'Новые расходы в этой теме буду относить к поездке.':
+      'Не удалось изменить привязку расходов к поездке.';
+    return outcome;
   }
   function tool(ctx:Context){
     const run=find(ctx);if(!run)return;
@@ -282,10 +287,17 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     try {
       if(!run.ready||run.lookup||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return;
       if(!event.success&&!run.failed&&!run.photos)return;
-      let text=run.failed??answer(event.messages);
+      const flight=run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
+      if(flight?.query&&!run.evidence&&!run.failed){
+        const result=await act(ctx,run,{op:'search',args:{kind:'flights'}});
+        if(result.status!=='ok'&&result.status!=='failed')return;
+        if(result.status==='failed')outcome=run.timedOut?'cancelled':'failed';
+      }
+      let text=flight?flightReply(flight,run.evidence?.answer):run.failed??answer(event.messages);
       if(run.photos&&!run.photos.length)text=run.generated?'Не удалось создать изображение.':'Не нашла подходящего фото.';
-      if(run.evidence && (containsLink(text)||text.length>3000))
+      if(!flight&&run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
+      if(run.tripResult&&(flight||run.failed))text=run.tripResult+'\n\n'+text;
       if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
       if(!text&&!run.photos?.length){
         if(outcome==='done'&&!run.answered)outcome='silent';

@@ -39,20 +39,17 @@ export function loadPublicNames():PublicNames {
   if(!stat)return {};
   if(!stat.isFile()||stat.size>4000000)throw Error('Unverified public names');
   const data=readFileSync(file);
-  if(createHash('sha256').update(data).digest('hex')!=='1a32afac1e529a6afc0e058595f290f0566d5888fc796b88a9e6eb441328e492')
+  if(createHash('sha256').update(data).digest('hex')!=='1dbb35ce1efa3617484b80e732a3fc8a63b3afbde55f96593f06523732b47dc0')
     throw Error('Unverified public names');
   return JSON.parse(data.toString('utf8'));
 }
 
 // Match the longest complete spelling. Punctuation breaks phrases, and URL,
 // handle and identifier components cannot become terms on their own.
-export function questionTerms(base:Record<string,string>,names:PublicNames,text:string){
-  const terms={...base};
-  const seen=new Set(Object.values(terms).map(v=>v.toLowerCase()));
+export function* matchedNames(names:PublicNames,text:string){
   const words=text.normalize('NFC').toLowerCase().replaceAll('ё','е')
     .replace(/\S+/gu,token=>/[@_/\\]|:\S|\.[\p{L}\d]/u.test(token)?',':token)
     .replace(/[\p{Pd}'’]+/gu,' ').split(/[^\p{L}\p{M}\p{N} \t]+/u);
-  let count=0;
   for(const segment of words){
     const parts=segment.trim().split(/\s+/);
     for(let i=0;i<parts.length;i++){
@@ -60,12 +57,21 @@ export function questionTerms(base:Record<string,string>,names:PublicNames,text:
         const alias=parts.slice(i,end).join(' ');
         if(!Object.hasOwn(names,alias))continue;
         const [key,term]=names[alias];
-        if(!Object.hasOwn(terms,key)&&!seen.has(term.toLowerCase())){
-          terms[key]=term;seen.add(term.toLowerCase());
-          if(++count===16)return terms;
-        }
+        yield {key,term,previous:parts[i-1]};
         i=end-1;break;
       }
+    }
+  }
+}
+
+export function questionTerms(base:Record<string,string>,names:PublicNames,text:string){
+  const terms={...base};
+  const seen=new Set(Object.values(terms).map(v=>v.toLowerCase()));
+  let count=0;
+  for(const {key,term} of matchedNames(names,text)){
+    if(!Object.hasOwn(terms,key)&&!seen.has(term.toLowerCase())){
+      terms[key]=term;seen.add(term.toLowerCase());
+      if(++count===16)break;
     }
   }
   return terms;

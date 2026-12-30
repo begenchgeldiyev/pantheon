@@ -51,7 +51,7 @@ def compile_names(data):
             add(kind + '_' + row['code'].lower(), row.get('name') or english, [english, *cases])
     for i, row in enumerate(data['brands']):
         add(f'brand_{i}', row['title'])
-    add('alfa_travel', 'Альфа-Тревел', ['Alfa Travel', 'Альфа Трэвел', 'АльфаТревел'])
+    add('alfa_travel', 'Альфа-Тревел', ['Alfa Travel', 'Альфа Трэвел', 'АльфаТревел', 'Альфа Травел', 'АльфаТравел'])
     add('aviasales', 'Авиасейлс', ['Aviasales'])
     add('yandex_travel', 'Яндекс Путешествия', ['Yandex Travel'])
     return {key: value for key, value in names.items() if value}

@@ -35,6 +35,7 @@ type State = { version:1; revision:number; profiles:Record<Agent,Profile>; block
 type Adapter = (op:'verify'|'remove', subject:Partial<Profile>)=>Promise<boolean>;
 const token = () => randomBytes(16).toString('hex');
 const initial = ['GPT Team','GPT Personal','Kimi Pro'];
+const documentedConnections = [...initial,'Kimi','OpenCode Go'];
 const unknown = 'Уточни подключение, модель и уровень усилий. Проверь «Подписки» и «Модели».';
 const failed = 'Переключить не удалось. Сохранены предыдущие настройки.';
 const unavailable = 'Управление временно недоступно. Проверь «Модели» и «Подписки» перед повтором.';
@@ -111,15 +112,22 @@ function parse(text:string) {
   if (/^(модели|\/models|покажи модели)$/.test(cmd)) return {op:'models',arg:''};
   if (/^(?:покажи )?лимиты гестии$/.test(cmd))return {op:'sharedLimits',arg:''};
   if (/^(пауза гестии|приостанови гестию|возобнови гестию|отключи календарь гестии|включи календарь гестии)$/.test(cmd))return {op:'permission',arg:cmd};
+  const bare=cmd.match(/^(верни|(?:я )?купил|используй) (.+)$/);
+  if(bare) {
+    const [,verb,arg]=bare;
+    if(arg==='подписку' || arg.startsWith('подписку '))return {op:'clarify',arg};
+    const op=verb==='верни'?'track':verb==='используй'?'switch':'buy';
+    return {op,arg,cmd,bare:true};
+  }
   for (const [op,re] of [
     ['shared',/^(?:переведи гестию на|пусть гестия работает через) (.+)$/],
     ['reserves',/^резерв гестии: (.+)$/],
     ['catalog',/^(?:какие модели доступны в|модели в) (.+)$/],
-    ['buy',/^(?:я )?купил (.+)$/], ['ignore',/^игнорируй (.+)$/],
+    ['ignore',/^игнорируй (.+)$/],
     ['hide',/^(?:скрой|убери) (.+?) из лимитов$/],
-    ['track',/^(?:верни|отслеживай|добавь в лимиты) (.+)$/],
+    ['track',/^(?:отслеживай|добавь в лимиты) (.+)$/],
     ['stop',/^(?:я больше не пользуюсь|отключи подписку|удали подключение) (.+)$/],
-    ['switch',/^(?:используй|переведи всех на|поставь всем|зевс,? поставь себе|пусть (?:сенека|гермес|зевс) работает через|переведи (?:сенеку|гермеса|зевса) на) (.+)$/],
+    ['switch',/^(?:переведи всех на|поставь всем|зевс,? поставь себе|пусть (?:сенека|гермес|зевс) работает через|переведи (?:сенеку|гермеса|зевса) на) (.+)$/],
   ] as const) {
     const match=cmd.match(re);
     if(match) return {op,arg:match[1],cmd};
@@ -128,6 +136,21 @@ function parse(text:string) {
 
 function named(rows:Connection[],arg:string) {
   return rows.filter(r=>equal(r.name,arg) || equal(r.id,arg) || (arg==='kimi' && r.name==='Kimi Pro'));
+}
+
+function selection(arg:string) {
+  const effort=arg.match(/(?:^| )(high|medium|low)$/);
+  const choice=(effort?arg.slice(0,effort.index):arg).replace(/^astra 6\.3$/,'gpt-6.3-astra');
+  return {choice,effort:effort?.[1]};
+}
+
+function recognized(op:string,arg:string,inventory:()=>Connection[]) {
+  const choice=op==='switch'?selection(arg).choice:arg;
+  if(!choice || documentedConnections.some(name=>equal(name,choice)))return true;
+  try {
+    const rows=validate(inventory());
+    return named(rows,choice).length>0 || (op==='switch' && rows.some(r=>r.models.some(m=>equal(m.model,choice))));
+  } catch {return false;}
 }
 
 export class Controls {
@@ -156,6 +179,8 @@ export class Controls {
   async command(text:string,id:string,owner:()=>boolean,send:Prompt,limits:()=>Promise<string>,effective?:RegistryCheck,sharedStatus?:()=>string|null) {
     const intent=parse(text);
     if (!intent) return;
+    // Ordinary speech must pass through even while a profile change holds the lock.
+    if(intent.bare && !recognized(intent.op,intent.arg,()=>owner()?this.inventory():[]))return;
     return this.locked(owner,async(s,rows)=>{
       const {op,arg}=intent;
       if(s.blocked && !['subscriptions','limits','catalog'].includes(op))return unavailable;
@@ -163,6 +188,7 @@ export class Controls {
       if(s.seen.includes(key)) return '';
       s.seen=[...s.seen.slice(-127),key];
       publish(this.file,s);
+      if(op==='clarify')return 'Уточни название или ID подключения из списка «Подписки». Не отправляй ключ в чат.';
       const label=(p:Profile)=>rows.find(r=>r.id===p.connectionId && r.generation===p.generation)?.name??'подключение недоступно';
       const describe=(p:Profile)=>`${label(p)} · ${p.model} · ${p.effort}`;
       if(op==='models') {
@@ -238,8 +264,7 @@ export class Controls {
     const targets:Agent[]=op!=='switch'?[]:/^(переведи сенеку|пусть сенека)/.test(cmd)?['seneca']:
       /^(переведи гермеса|пусть гермес)/.test(cmd)?['main']:/^(зевс|переведи зевса|пусть зевс)/.test(cmd)?['zeus']:all;
     function choose(arg:string,old:Profile):Profile|undefined {
-      const effort=arg.match(/(?:^| )(high|medium|low)$/)?.[1];
-      const choice=arg.replace(/(?:^| )(high|medium|low)$/,'').replace(/^astra 6\.3$/,'gpt-6.3-astra');
+      const {choice,effort}=selection(arg);
       const matches=named(rows,choice);
       if(matches.length>1)return;
       const row=matches[0]??rows.find(r=>r.id===old.connectionId && r.generation===old.generation);

@@ -25,6 +25,63 @@ function fixture(t:()=>void = ()=>{}) {
   return {run,read,rows,prompts,owner,make,file,restart(){controls=make();},cleanup(){rmSync(dir,{recursive:true});}};
 }
 
+for(const state of ['ready','locked','blocked']) {
+  test(`ordinary requests and partial control targets pass through when ${state}`,async()=>{
+    let calls=0; const f=fixture(()=>calls++);
+    try {
+      if(state==='locked')writeFileSync(f.file+'.lock','');
+      if(state==='blocked')writeFileSync(f.file,JSON.stringify({...f.read(),blocked:true}));
+      const before=readFileSync(f.file,'utf8');
+      for(const text of [
+        'Верни встречу на 15:00','Купил билеты, добавь в календарь','Используй то же время',
+        'Я купил кофе','Верни Kimi в список гостей','Купил OpenCode Go и билеты',
+        'Используй GPT Personal для письма','Используй Astra 6.3 medium для отчёта',
+      ])expect(await f.run(text),text).toBeUndefined();
+      expect(readFileSync(f.file,'utf8')).toBe(before);
+      expect(f.prompts).toEqual([]);
+      expect(calls).toBe(0);
+    } finally {f.cleanup();}
+  });
+}
+
+test('complete names, IDs and model choices retain tracking and verified switching',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    expect(await f.run('Купил OpenCode Go')).toContain('OpenCode Go');
+    expect(await f.run('Я купил id3')).toContain('OpenCode Go');
+    expect(f.read().tracking.id3).toBeUndefined();
+    await f.run('Верни id3');
+    expect(f.read().tracking.id3).toBe('tracked');
+    expect(calls).toBe(0);
+    await f.run('Используй id1');
+    expect(f.read().profiles.main.connectionId).toBe('id1');
+    f.rows[1].models.push({...f.rows[1].models[0],model:'demo-model',route:'pantheon-demo'});
+    await f.run('Используй demo-model');
+    expect(f.read().profiles.main.model).toBe('demo-model');
+    await f.run('Используй Astra 6.3 medium');
+    expect(f.read().profiles.main).toMatchObject({connectionId:'id1',model:'gpt-6.3-astra',effort:'medium'});
+    expect(calls).toBe(6);
+  } finally {f.cleanup();}
+});
+
+test('disconnected and explicit unknown subscriptions get guidance without selecting a model',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    f.rows.splice(2);
+    const before=f.read();
+    for(const text of ['Купил OpenCode Go','Верни Kimi','Я купил подписку Nova',
+      'Верни подписку Nova','Используй подписку gpt-6.3-astra']) {
+      const reply=await f.run(text);
+      expect(reply,text).toMatch(/подключ|подписк|авторизац/i);
+      expect(reply).not.toMatch(/(?:пришли|введи|укажи) (?:ключ|токен|пароль)/i);
+    }
+    expect(f.read().profiles).toEqual(before.profiles);
+    expect(f.read().revision).toBe(before.revision);
+    expect(f.prompts).toEqual([]);
+    expect(calls).toBe(0);
+  } finally {f.cleanup();}
+});
+
 test('explicit Hestia override survives common change, reserve in use',async()=>{
   const f=fixture();
   try {
@@ -119,6 +176,7 @@ test('agent and household switches verify exact connection and roll back failed 
     expect(f.prompts).toHaveLength(0);
     f.rows[2].name='GPT Team';
     expect(await f.run('Используй GPT Team')).toContain('Уточни');
+    expect(f.read().profiles.main.connectionId).toBe('id1');
   } finally {f.cleanup();}
 });
 

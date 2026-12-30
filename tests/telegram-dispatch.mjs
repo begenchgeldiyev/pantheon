@@ -833,6 +833,8 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   assert.deepEqual(missing[telegramPhotoInput].factIndexes,[]);
 });
 
+// Reserve Telegram message IDs 45000–45999 for reply format. Native deduplication
+// spans fixtures that share the same private chat, including the calendar tests.
 async function replyFormatFixture(t,failSpeech) {
   const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');
   const {i:mediaTmp}=await load('tmp-openclaw-dir-DzGWtJB-.mjs');
@@ -880,7 +882,7 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
     assert.equal(method,'message.action');
     attempts.push(params);
     if(uncertain)throw Error('submission unknown');
-    return {ok:true,chatId:'123',messageId:'38'};
+    return {ok:true,chatId:'123',messageId:'45338'};
   };
   const context=telegramContext(cfg,{api:{getChat:async()=>({}),setMessageReaction:async()=>true,sendMessage:assert.fail}});
   const words='Чашка,  ключ, книга, лампа, мяч.';
@@ -894,23 +896,23 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
       },onError:error=>errors.push(error.message)}});
     return attempts.at(-1);
   };
-  assert.match((await reply(2001,'Дальше отвечай голосом')).text,/голосом/);
-  const voice=await reply(2002,'Назови пять предметов');
+  assert.match((await reply(45001,'Дальше отвечай голосом')).text,/голосом/);
+  const voice=await reply(45002,'Назови пять предметов');
   assert.equal(voice.mediaUrl,audioPath,JSON.stringify({voice,speech,generated,errors}));
   assert.equal(voice.audioAsVoice,true);
   assert.ok(!voice.text);
-  assert.equal((await reply(2003,'Теперь эти же слова текстом')).text,words);
-  assert.match((await reply(2004,'Вернись к текстовым ответам')).text,/текстом/);
+  assert.equal((await reply(45003,'Теперь эти же слова текстом')).text,words);
+  assert.match((await reply(45004,'Вернись к текстовым ответам')).text,/текстом/);
   const request='Озвучь только это сообщение целиком';
-  const target={...message,message_id:1999,text:'Дальше отвечай голосом'};
-  const once=await reply(2005,request,undefined,{reply_to_message:target});
+  const target={...message,message_id:45000,text:'Дальше отвечай голосом'};
+  const once=await reply(45005,request,undefined,{reply_to_message:target});
   assert.equal(once.mediaUrl,audioPath);
   assert.deepEqual(speech.map(e=>e.text),[words,target.text]);
-  assert.equal((await reply(2006,'И ещё раз')).text,words);
-  assert.deepEqual(generated,[2002,2006]);
+  assert.equal((await reply(45006,'И ещё раз')).text,words);
+  assert.deepEqual(generated,[45002,45006]);
   assert.deepEqual(errors,[]);
   failed=true;
-  const fallback=await reply(2007,request+': '+words);
+  const fallback=await reply(45007,request+': '+words);
   assert.ok(fallback.text.startsWith(words));
   assert.match(fallback.text,/не удалось/i);
   // The queue opts ordinary text into blind retry. An identical unmarked
@@ -920,22 +922,22 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
   assert.equal(ordinaryFinalText([{...fallback}]),true);
   failed=false;uncertain=true;
   const before=attempts.length;
-  await reply(2008,request+': '+words);
+  await reply(45008,request+': '+words);
   assert.equal(attempts.length,before+1);
   assert.equal(attempts.at(-1).mediaUrl,audioPath);
   assert.deepEqual(errors,['submission unknown']);
   uncertain=false;
 
-  await reply(2009,'Дальше отвечай голосом');
+  await reply(45009,'Дальше отвечай голосом');
   const {deliverFollowupDecision}=await load('agent-runner-run-3xhrTB12.mjs');
   const {t:prepare}=await load('deliver-prepare-DzGX9sJ5.mjs');
   t.after(()=>delete globalThis.fixtureQueuedTelegram);
   globalThis.fixtureQueuedTelegram={async sendDurableMessageBatchCore(input){
     const {entries}=await prepare(input);
     attempts.push(entries[0].payload);
-    return {status:'sent',results:[{messageId:'37'}]};
+    return {status:'sent',results:[{messageId:'45337'}]};
   }};
-  const queued={messageId:'2010',originatingChannel:'telegram',originatingChatType:'direct',originatingChatId:'123',
+  const queued={messageId:'45010',originatingChannel:'telegram',originatingChatType:'direct',originatingChatId:'123',
     originatingTo:'telegram:123',originatingAccountId:account,
     run:{sessionKey:'agent:zeus:main',agentId:'zeus',provider:'fixture',model:'fixture',messageProvider:'telegram',senderId:'123',senderIsOwner:true}};
   bindReplyInputChannel(queued.run,'telegram');
@@ -945,7 +947,7 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
   assert.equal(speech.at(-1).text,'Из очереди.');
   failed=true;
   await deliverFollowupDecision({decision:{kind:'deliver',payloads:[{text:'Из очереди текстом.'}]},
-    turn:{config:cfg,queued:{...queued,messageId:'2099'},session:{current(){}}},defaults:{typingMode:'never'}});
+    turn:{config:cfg,queued:{...queued,messageId:'45099'},session:{current(){}}},defaults:{typingMode:'never'}});
   failed=false;
   const prepared=attempts.at(-1);
   assert.match(prepared.text,/^Из очереди текстом\.\s+Не удалось озвучить/);
@@ -975,8 +977,8 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
     replyDeliveryState:'missing',terminalReplyExpectation:'required'};
   assert.equal(silent(params),true);
   assert.equal(continuation(params),null);
-  assert.equal((await reply(2011,'Теперь эти же слова текстом')).text,args.message);
-  let id=2012;
+  assert.equal((await reply(45011,'Теперь эти же слова текстом')).text,args.message);
+  let id=45012;
   for(const text of ['HEARTBEAT_OK','NO_REPLY','Первая строка\nHEARTBEAT_OK','Обычный текст']){
     for(const viaReply of [true,false]){
       for(const fail of [false,true]){
@@ -994,7 +996,7 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
     }
   }
   failed=false;
-  assert.deepEqual(generated,[2002,2006]);
+  assert.deepEqual(generated,[45002,45006]);
   assert.equal((await reply(id++,'Теперь эти же слова текстом')).text,args.message);
   assert.equal((await reply(id++,'И ещё раз')).mediaUrl,audioPath);
   uncertain=true;
@@ -1006,7 +1008,7 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
 
 test('reply format submits once through native Telegram even when acknowledgement is lost',{skip:!december},async t=>{
   const {dispatchTelegramMessage}=await load('bot-message-B569oFnK.mjs');
-  let failed=false,id=2100;
+  let failed=false,id=45100;
   const {cfg,message,speech}=await replyFormatFixture(t,()=>failed);
   const request='Озвучь только это сообщение целиком';
   const explicit=request+': Проверка';
@@ -1016,7 +1018,7 @@ test('reply format submits once through native Telegram even when acknowledgemen
     const submit=async(method,to,body)=>{
       attempts.push({method,to,body});
       if(failure==='submit'&&attempts.length===1)disconnect();
-      return {message_id:id+1000,chat:{id:to},voice:{}};
+      return {message_id:id+100,chat:{id:to},voice:{}};
     };
     const bot={api:{getChat:async()=>({}),setMessageReaction:async()=>true,
       sendVoice:(to,file)=>submit('voice',to,file),sendMessage:(to,text)=>submit('text',to,text),
@@ -1041,7 +1043,7 @@ test('reply format submits once through native Telegram even when acknowledgemen
     assert.deepEqual(await run(explicit),['voice']);
   });
   await t.test('uncertain Telegram Reply',async()=>{
-    assert.deepEqual(await run(request,{reply_to_message:{...message,message_id:2000,text:'Цитата'}}),['voice']);
+    assert.deepEqual(await run(request,{reply_to_message:{...message,message_id:45100,text:'Цитата'}}),['voice']);
   });
   await t.test('uncertain text after synthesis failure',async()=>{
     failed=true;
@@ -1088,11 +1090,11 @@ test('reply format skips withheld, threaded, non-owner and non-text payloads',{s
   const send=(overrides={},fields={},runner)=> {
     const context={sessionKey:'agent:zeus:main',channelId:'telegram',accountId:'default',
       conversationId:'telegram:123',senderId:'123',...overrides};
-    const hook={kind:'final',channel:context.channelId,sessionKey:context.sessionKey,context,pantheonMessageId:'44'};
+    const hook={kind:'final',channel:context.channelId,sessionKey:context.sessionKey,context,pantheonMessageId:'45444'};
     return apply({hook,payload:{text:'Ответ',...fields}},runner);
   };
   await send();
-  assert.deepEqual(calls.splice(0),[{account:'default',chat:'123',session:'agent:zeus:main',messageId:'44',text:'Ответ'}]);
+  assert.deepEqual(calls.splice(0),[{account:'default',chat:'123',session:'agent:zeus:main',messageId:'45444',text:'Ответ'}]);
   for(const scope of [{sessionKey:'agent:hestia:telegram:group:-1001:topic:34',conversationId:'-1001:topic:34'},
     {conversationId:'123:topic:34'},{conversationId:'123:direct-topic:7'},{conversationId:'321',senderId:'321'},
     {accountId:'other'},{senderId:'321'},{channelId:'slack'},{sessionKey:'agent:zeus:cron:alert'}])await send(scope);

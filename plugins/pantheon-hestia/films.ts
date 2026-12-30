@@ -74,7 +74,7 @@ export class FilmDialogues {
 
 const numericDate=(day:string)=>day.split('-').reverse().join('.');
 
-const screening=/^(\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}) «([^«»]+)» в кинотеатре(?: «[^«»]+»)? в ((?:[01]?\d|2[0-3]):[0-5]\d)\.?$/u;
+const screening=/^(\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}) «([^«»]+)» в кинотеатре(?: «([^«»]+)»)? в ((?:[01]?\d|2[0-3]):[0-5]\d)\.?$/u;
 
 // A title or a separate line can qualify the entire schedule. Only neutral
 // labels can be discarded without changing what the rows say.
@@ -99,19 +99,23 @@ export function filmEvidence(evidence:Evidence,opened:Set<Source>):FilmEvidence{
   return {...evidence,[openedPages]:opened};
 }
 
-// Compare both date and hour spellings accepted by the screening parser.
-const comparable=(text:string)=>normalize(text).replace(/(\d\d)\.(\d\d)\.(\d{4})(?= «)/gu,'$3-$2-$1')
-  .replace(/ в (\d):/gu,' в 0$1:');
+// A qualified page can only veto. Read the dated, quoted fields and start
+// even with intervening punctuation or prose, without crossing another date.
+const possibleScreening=/(\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4})[^«»\d]*«([^«»]+)»[^«»\d]*(?:«([^«»]+)»[^«»\d]*)?((?:[01]?\d|2[0-3]):[0-5]\d)/gu;
+function identity([,date,name,venue,start]:RegExpMatchArray){
+  const iso=date.includes('.')?date.split('.').reverse().join('-'):date;
+  return {iso,title:name.trim(),venue:venue?.trim(),time:start.padStart(5,'0')};
+}
 
 function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evidence?:FilmEvidence){
   if(!evidence)return;
-  const pages:{source:Source;lines:string[]}[]=[],uncertain:string[]=[];
+  const pages:{source:Source;lines:string[]}[]=[],uncertain:ReturnType<typeof identity>[]=[];
   // research.cited slices these fields without a truncation flag. At the
   // caps we cannot rule out a missing qualifier after a complete-looking row.
   for(const source of evidence[openedPages]??evidence.sources){
     const lines=source.title.length<200&&source.snippet.length<800&&heading.test(normalize(source.title))?
       rows(source.snippet):[];
-    if(!lines.length)uncertain.push(comparable(source.snippet));
+    if(!lines.length)uncertain.push(...Array.from(normalize(source.snippet).matchAll(possibleScreening),identity));
     else if(evidence.sources.includes(source))pages.push({source,lines:lines.map(normalize)});
   }
   // Require the same complete cinema listing in the answer and a cited page.
@@ -119,19 +123,17 @@ function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evid
     const text=normalize(line);
     const match=text.match(screening);
     if(!match)continue;
-    const [,date,name,start]=match;
-    const title=name.trim(),time=start.padStart(5,'0');
+    const {iso,title,venue,time}=identity(match);
     if(!title||excluded.has(title))continue;
     if(foreign&&!films.some(f=>!f.domestic&&normalize(f.title)===title))continue;
     if(after&&time<=after||evening&&time<'18:00')continue;
-    const iso=date.includes('.')?date.split('.').reverse().join('-'):date;
     // Round-trip to reject impossible dates that Date rolls into the next month.
     if(new Date(iso).toJSON()?.slice(0,10)!==iso)continue;
     if((day&&iso!==day)||iso+' '+time<=requestedAt)continue;
     // Another opened copy may qualify this exact row even when Zeus omitted
     // it from the citations. Such a copy can veto a match, never establish one.
-    const row=comparable(text).replace(/\.$/u,'');
-    if(uncertain.some(snippet=>snippet.includes(row)))continue;
+    if(uncertain.some(other=>other.iso===iso&&other.title===title&&other.time===time&&
+      (!venue||!other.venue||other.venue===venue)))continue;
     const page=pages.find(p=>p.lines.includes(text));
     if(page)return {line:line.trim(),title,source:page.source};
   }

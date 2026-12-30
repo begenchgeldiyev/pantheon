@@ -230,16 +230,41 @@ test('whole rows survive whitespace flattening in cited pages',async()=>{
 });
 
 const citedRow=screening('Амели','21:02');
-test.each([url+'#hall','https://cinema.example.org/poster'])('an uncited cancellation at %s blocks the same screening in either order',async link=>{
+test.each([
+  [url+'#hall',citedRow],
+  ['https://cinema.example.org/poster',citedRow],
+  [url+'#hall',screening(' Амели ','21:02')],
+  [url+'#hall',citedRow.replace('«Мир»','« Мир »')],
+  [url+'#hall','2027-01-01 «АМЕЛИ» в кинотеатре в 21:02.'],
+  [url+'#hall','01.01.2027, «Амели» — в кинотеатре «Мир», в 21:02!'],
+])('an uncited cancellation at %s blocks %s in either order',async(link,row)=>{
   const {begin}=await fixture();
   const listed={title:'Афиша',url,snippet:citedRow};
-  const cancelled={...listed,url:link,snippet:citedRow+' Сеанс отменён'};
+  const cancelled={...listed,url:link,snippet:row+' Сеанс отменён'};
   for(const pages of [[listed,cancelled],[cancelled,listed]]){
     const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[pages.indexOf(listed)]},
       guard.sourcesFor(pages,'opened')));
     expect(await turn.call()).toBe('ok');
     expect(await turn.end()).toBe('Не могу подтвердить сеансы после 20:00.');
   }
+});
+
+test('a missing venue and an unpadded hour cannot disambiguate a cancelled screening',async()=>{
+  const {begin}=await fixture();
+  const answer='01.01.2027 «Амели» в кинотеатре в 09:02';
+  const turn=await begin('Только в кинотеатре',async(_,guard)=>guard.citedAnswer({answer,citations:[0]},guard.sourcesFor([
+    {title:'Афиша',url,snippet:answer},
+    {title:'Сеансы отменены',url:url+'#hall',snippet:screening('Амели','9:02','2027-01-01')},
+  ],'opened')));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('Не могу подтвердить сеансы.');
+});
+
+test('an equivalent screening without an exact cited row cannot establish availability',async()=>{
+  const {begin}=await fixture();
+  const turn=await begin(strict,listing(screening(' Амели ','21:02'),citedRow));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('Не могу подтвердить сеансы после 20:00.');
 });
 
 test('a cancellation with the other supported date format leaves the next screening available',async()=>{
@@ -258,7 +283,9 @@ test('only a matching cited page can establish a screening and unrelated cancell
   const {begin}=await fixture();
   const pages=[{title:'Афиша',url,snippet:citedRow},
     {title:'Афиша',url:url+'#other',snippet:screening('Амели','21:05')+'\nСеанс отменён'},
-    {title:'Афиша',url:url+'/next',snippet:screening('Дюна','21:02')}];
+    {title:'Афиша',url:url+'/next',snippet:screening('Дюна','21:02')},
+    {title:'Сеансы отменены',url:url+'/elsewhere',snippet:citedRow.replace('«Мир»','«Заря»')},
+    {title:'Сеансы отменены',url:url+'/other',snippet:screening('Дюна','21:02')}];
   for(const citations of [[2],[2,0]]){
     const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations},
       guard.sourcesFor(pages,'opened')));

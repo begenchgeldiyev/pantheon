@@ -28,7 +28,7 @@ async function fixture(...outcomes:Result[]){
     if(cmd.op==='reminder.list')return state.listAvailable?
       {status:'ok',data:{items:structuredClone(items)}}:{status:'failed',data:{}};
     if(cmd.op==='calendar.busy')return {status:'ok',data:{busy:[[start,start+1800]]}};
-    if(cmd.op==='reminder.create')return {status:'ok',data:{ref:'new',revision:1}};
+    if(cmd.op.startsWith('reminder.'))return {status:'ok',data:{ref:'new',revision:1}};
     writes.push(cmd);
     return outcomes.shift()??{status:'ok',data:{ref:'walk',revision:1}};
   });
@@ -130,6 +130,118 @@ test('calendar conflict: busy alone, refusal, and later standalone reminders hav
   expect((await f.remind(no)).status).toBe('denied');
   expect(f.bridge.calendarReply(no)).toMatch(/Событие.*Напоминание/);
   expect((await f.remind(await f.admit('Поставь напоминание о прогулке'))).status).toBe('ok');
+});
+
+test('calendar conflict: a reminder first cannot escape the calendar decision or a refusal',async()=>{
+  const f=await fixture(conflict(0));
+  const turn=await f.admit('Поставь напоминание за час и запланируй прогулку завтра с 18:00 до 19:00');
+  expect((await f.remind(turn)).status).toBe('denied');
+  expect((await f.plan(turn)).status).toBe('clarify');
+  expect(f.questions[0]).toMatch(/17:30.*18:30/);
+  const no=await f.admit('Нет, не надо');
+  expect((await f.remind(no)).status).toBe('denied');
+  expect(f.bridge.calendarReply(no)).toMatch(/Событие.*Напоминание не меняла/);
+  const stale=await f.admit('да');
+  expect(await f.proposal(stale)).toBeUndefined();
+  expect((await f.plan(stale,shifted(1800))).status).toBe('clarify');
+  expect(f.writes).toHaveLength(1);
+});
+
+test('calendar conflict: guard checks every calendar instruction regardless of order and punctuation',async()=>{
+  const f=await fixture();
+  for(const text of [
+    'Напомни за час, добавь в календарь прогулку в 18:00',
+    'Создай нам напоминание за час. Запиши прогулку на завтра',
+    'Поставь напоминание за час; внеси прогулку в календарь',
+    'Напомни за час — поставь прогулку на 18:00',
+    'Напомни за час, а затем создай встречу в 18:00',
+    'Поставь напоминание за час и ещё запланируй, пожалуйста, прогулку',
+    'Напомни за час: перенеси встречу на 18:00',
+    'Поставь на 17:00 напоминание;запланируй прогулку в 18:00',
+    'Напомни за час\nПеренеси прогулку на завтра',
+    'Поставь напоминание за час! Перенеси прогулку на завтра',
+    'Напомни про прогулку и передвинь её на 18:00',
+    'Сдвинь прогулку на час и поставь на 17:00 напоминание',
+    'Перенеси прогулку с напоминанием на завтра',
+    'Запланируй прогулку и напоминание за час',
+  ]){
+    const turn=await f.admit(text);
+    for(const op of ['reminder.create','reminder.change','reminder.cancel','reminder.rules'] as const)
+      expect((await f.bridge.invoke(turn,op,{})).status,text).toBe('denied');
+    await f.bridge.invoke(turn,'calendar.busy',{start,end:walk.end});
+    expect(f.bridge.calendarReply(turn),text).toMatch(/Занято.*Событие.*Напоминание/);
+  }
+});
+
+test('calendar conflict: standalone reminder instructions keep their own reply and invalidate pending offers',async()=>{
+  for(const before of ['none','offer','refusal']){
+    const f=await fixture(conflict(0));
+    if(before!=='none')await f.plan(await f.admit());
+    if(before==='refusal')await f.admit('Нет, не надо');
+    for(const [op,text] of [
+      ['reminder.create','Поставь на завтра в 17:00 напоминание о прогулке'],
+      ['reminder.change','Перенеси на 17:30 напоминание о прогулке'],
+      ['reminder.cancel','Отмени на завтра все напоминания о прогулке'],
+      ['reminder.rules','Гестия, пожалуйста, поставь для прогулки напоминания за час и за полчаса'],
+      ['reminder.create','Поставь нам на завтра, 15 февраля, напоминание о встрече'],
+      ['reminder.create','Запиши расход на чай и напомни купить молоко'],
+      ['reminder.create','Давай напомни завтра о встрече'],
+    ] as const){
+      const turn=await f.admit(text);
+      expect(await f.proposal(turn)).toBeUndefined();
+      await f.bridge.invoke(turn,'calendar.busy',{start,end:walk.end});
+      expect(f.bridge.calendarReply(turn),text).toBeUndefined();
+      expect((await f.bridge.invoke(turn,op,{})).status,text).toBe('ok');
+    }
+    const stale=await f.admit('да');
+    expect(await f.proposal(stale)).toBeUndefined();
+    expect((await f.plan(stale,shifted(1800))).status).toBe('clarify');
+  }
+});
+
+test('calendar conflict: a standalone reminder cannot authorize a discarded calendar proposal',async()=>{
+  const f=await fixture(conflict(0));
+  await f.plan(await f.admit());
+  const standalone=await f.admit('Поставь на завтра в 17:00 напоминание о прогулке');
+  expect(await f.proposal(standalone)).toBeUndefined();
+  expect((await f.plan(standalone,shifted(1800))).status).not.toBe('ok');
+  expect(f.writes).toHaveLength(1);
+});
+
+test('calendar conflict: simple create defaults follow the offer without changing public arguments',async()=>{
+  for(const [kind,offset,original,next] of [
+    ['cinema',3600,'17:00','17:30'],['restaurant',7200,'16:00','16:30'],['task',0,'18:00','18:30'],
+  ] as const){
+    const f=await fixture(conflict(0));
+    const args={kind,title:walk.title,start,end:walk.end,zone:walk.zone};
+    const moved={...args,start:start+1800,end:walk.end+1800};
+    f.items.push({...manual,at:start-offset});
+    await f.plan(await f.admit('Запланируй прогулку в 18:00'),args);
+    expect(f.questions[0]).toContain('Напоминание уже есть');
+    expect(f.questions[0]).toContain(original);
+    expect(f.questions[0]).toContain('перенесу его');
+    expect(f.questions[0]).toContain(next);
+    const yes=await f.admit('да');
+    expect(await f.proposal(yes)).toEqual({op:'calendar.create',args:moved});
+    expect((await f.plan(yes,moved)).status).toBe('ok');
+    expect(f.writes.map(c=>c.args)).toEqual([args,{...moved,originalAt:start-offset}]);
+  }
+});
+
+test('calendar conflict: a default reminder match must still be current and an explicit rule overrides it',async()=>{
+  const f=await fixture(conflict(0),conflict(0));
+  const args={kind:'cinema',title:walk.title,start,end:walk.end,zone:walk.zone};
+  const moved={...args,start:start+1800,end:walk.end+1800};
+  f.items.push({...manual});
+  await f.plan(await f.admit(),args);
+  f.items[0].revision=2;
+  expect((await f.plan(await f.admit('да'),moved)).status).toBe('clarify');
+  expect(f.writes).toHaveLength(1);
+  const reminder={at:start-7200};
+  await f.plan(await f.admit(),{...args,reminder});
+  expect(f.questions[1]).toMatch(/поставлю его.*16:00/);
+  expect((await f.plan(await f.admit('да'),{...moved,reminder})).status).toBe('ok');
+  expect(f.writes[2].args).toEqual({...moved,reminder});
 });
 
 test('calendar conflict: standalone reminder writes are blocked before and after calendar calls',async()=>{

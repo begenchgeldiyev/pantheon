@@ -21,7 +21,12 @@ const request=/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?(?:доба
 const move=/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?(?:перенеси|передвинь|сдвинь)\s/iu;
 const agreement=/^(?:давай|идём|идем|согласна|согласен)\s/iu;
 const cancel=/^(?:гестия[,! ]+)?(?:отмени|удали)\s/iu;
-const reminderOnly=/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?\S+\s+(?:мне\s+|нам\s+)?напоминани/iu;
+const remind=/^напомни(?:\s|$)/iu;
+const reminderObject=/(?<!\p{L})напоминани[еяй](?!\p{L})/iu;
+const otherObject=/^(?:в\s+)?(?:расходы?|покупку|трату|бюджет|память|список|заметку|наблюдение)(?!\p{L})/iu;
+const separator=/(?<=[,;.!?…—–\n])\s*|(?<=:|\s(?:и|а|затем|потом|также|ещ[её]))\s+/iu;
+// Keep in sync with the single-offset defaults in hestia_jobs.py.
+const defaultOffsets=new Map([['cinema',3600],['restaurant',7200],['task',0]]);
 const clarify:Result={status:'clarify',data:{}};
 const denied:Result={status:'denied',data:{}};
 const unchanged='Событие оставила без изменений. Напоминание не меняла.';
@@ -29,9 +34,23 @@ const ambiguous='Нашла несколько подходящих напоми
 const unknown='Не удалось подтвердить запись события. Статус напоминания пока неизвестен.';
 const day=86400;
 
-function scheduling(text:string){
-  return (request.test(text)||move.test(text)||agreement.test(text)||/\sи\s+(?:запланируй|перенеси|добавь в календарь)\s/iu.test(text)) &&
-    !reminderOnly.test(text);
+// Scope a reminder object to its own instruction. Dates, recipients and polite
+// inserts may precede the object, and another instruction may follow it.
+// This guard does not grant permission to write a calendar event.
+function scheduling(text:string,includeCancel=false){
+  const clauses:string[]=[];
+  for(const fragment of text.split(separator)){
+    const part=fragment.replace(/,$/,' ');
+    if(!clauses.length || [request,move,cancel,agreement,remind].some(verb=>verb.test(part)))clauses.push(part);
+    else clauses[clauses.length-1]+=' '+part;
+  }
+  return clauses.some(clause=>{
+    const verb=[request,move,cancel,agreement].find(pattern=>pattern.test(clause));
+    if(!verb || verb===cancel&&!includeCancel)return false;
+    const object=clause.replace(verb,'').trim();
+    if(remind.test(object)||otherObject.test(object)&&!/календар/iu.test(clause))return false;
+    return !reminderObject.test(clause)||/\s(?:и|без)\s+напоминани/iu.test(clause);
+  });
 }
 
 function clock(zone:string){
@@ -123,7 +142,7 @@ export class Plans {
   blocksReminder(origin:Origin,msg:Message){
     const text=(msg.text??msg.caption??'').trim();
     return this.replies.has(origin)||affirmative.test(text)||refusal.test(text)||
-      scheduling(text)||cancel.test(text) && !reminderOnly.test(text);
+      scheduling(text,true);
   }
   busy(origin:Origin,msg:Message,args:Data,outcome:Result){
     if(!scheduling(msg.text?.trim()??''))return;
@@ -265,6 +284,9 @@ export class Plans {
       return this.commit(origin,saved,io);
     }
     const booking=!clean(msg) || /(?:билет|брони|бронь|рейс)/iu.test(text) || args.kind==='flight';
+    // A verb such as "поставь" may refer only to the reminder, even when the
+    // model replays the exact calendar arguments from an earlier offer.
+    if(reminderObject.test(text)&&!scheduling(text,true))return denied;
     if(op==='cancel' && (!clean(msg)||!cancel.test(text)))return denied;
     const explicit=!booking && (op==='create'?request:move).test(text) && !/[?«»"\n]/.test(text);
     const existing=op!=='create'?await io.describe(String(args.ref)):undefined;
@@ -282,7 +304,13 @@ export class Plans {
     const first:Evidence={origin,id:proposal.id,revision:1,original:true,at:now,
       intent:explicit?'request':agreement.test(text)?'agree':'suggest'};
     const plan:Plan={proposal,first,args:structuredClone(args),title,topic:String(existing?.topic??origin.topic)};
-    if(op==='move' && !('reminder' in args))plan.effectiveReminder=structuredClone(existing?.effectiveReminder);
+    if(!('reminder' in args)){
+      if(op==='move')plan.effectiveReminder=structuredClone(existing?.effectiveReminder);
+      if(op==='create' && typeof args.kind==='string'){
+        const offset=defaultOffsets.get(args.kind);
+        if(offset!==undefined)plan.effectiveReminder={offset};
+      }
+    }
     this.pending.delete(key);
     if(authorizePlan(origin,[first],proposal)==='allow')return this.commit(origin,plan,io);
     if(!booking && op!=='cancel' && first.intent!=='agree'){

@@ -88,12 +88,13 @@ def validate(cmd):
             state._fields(rule,'at')
             if type(rule['at']) is not int or not 0 <= rule['at'] <= MAX_INSTANT:
                 raise ValueError('invalid reminder instant')
-    if 'originalAt' in args and (op=='move' or op=='create' and 'reminder' in args):
-        # Hermes can validate the envelope without access to reminder plans.
-        # Only the shared reservation can check an inherited offset.
+    if 'originalAt' in args and op in ('create','move'):
+        # Hermes has no scheduler. The shared reservation checks the actual
+        # default or inherited offset before granting a write capability.
         required += ' originalAt'
         rule = args.get('reminder', {})
-        if ('at' in rule or type(args['originalAt']) is not int or
+        if ((op=='create' and not rule and args['kind'] not in ('cinema','restaurant','task')) or
+                'at' in rule or type(args['originalAt']) is not int or
                 not 0 <= args['originalAt'] < args['start']-rule.get('offset',0)):
             raise ValueError('invalid original reminder')
     state._fields(args,required)
@@ -147,6 +148,10 @@ def _reserve(db, cmd, op):
                     rule = _jobs().effective_reminder(db,src,old)
                     if not rule or 'offset' not in rule or args['originalAt'] >= args['start']-rule['offset']:
                         return result('denied')
+            elif op=='create' and 'originalAt' in args and 'reminder' not in args:
+                offset = _jobs().DEFAULT_OFFSETS.get(args['kind'])
+                if offset is None or args['originalAt'] >= args['start']-offset:
+                    return result('denied')
             if op in ('create','move') and _jobs().ambiguous(db,cmd):
                 state.claim_in_transaction(db,cmd)
                 state.settle_in_transaction(db,cmd,result('clarify'))

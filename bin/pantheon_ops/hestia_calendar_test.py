@@ -221,9 +221,9 @@ class CalendarTest(unittest.TestCase):
     def test_strict_reminder_envelope_and_private_provider_fields(self):
         for extra in [dict(reminder=v) for v in (None,{},[1],dict(offset=1,at=2),dict(at=True),
                 dict(offset=True),dict(offset=-1),dict(offset=366*86400+1),dict(at=253402300800))]+[
-                dict(originalAt=10),dict(reminder=dict(at=20),originalAt=10),
+                dict(kind='other',originalAt=10),dict(reminder=dict(at=20),originalAt=10),
                 dict(reminder=dict(offset=60),originalAt=240),dict(reminder=dict(offset=60),originalAt=True)]:
-            self.assertEqual(self.call(self.cmd('create',12,0,**self.create['args'],**extra))['status'],'denied')
+            self.assertEqual(self.call(self.cmd('create',12,0,**dict(self.create['args'],**extra)))['status'],'denied')
         args=dict(self.create['args'],reminder=dict(offset=60),originalAt=180)
         result=self.call(self.cmd('create',12,0,**args))
         self.assertEqual(set(result['data']),{'ref','revision'})
@@ -232,6 +232,36 @@ class CalendarTest(unittest.TestCase):
         self.assertNotIn('originalAt',saved)
         written=next(v for k,v in self.provider.events.items() if k!='private')
         self.assertFalse({'reminder','originalAt'} & written.keys())
+
+    def test_default_alternative_reuses_original_manual_without_explicit_rule(self):
+        now=jobs.local('2027-01-01T10:00')
+        original=jobs.local('2027-01-01T17:00')
+        start=jobs.local('2027-01-01T18:30')
+        manual=dict(self.create,op='reminder.create',args=dict(at=original,text='Кино'))
+        ref=jobs.manual(self.db,manual,now)['data']['ref']
+        args=dict(self.create['args'],start=start,end=start+3600,originalAt=original)
+        cmd=self.cmd('create',13,0,**args)
+        with patch('hestia_jobs.time.time',return_value=now):
+            saved=self.call(cmd)
+            self.assertEqual(saved['status'],'ok')
+            self.assertEqual(self.call(cmd),saved)
+        plan=saved['data']['ref']
+        self.assertFalse({'originalAt','reminder'} & event(self.db,self.scope,plan).keys())
+        row,=jobs.manual(self.db,dict(manual,op='reminder.list',args={}),now)['data']['items']
+        self.assertEqual((row['ref'],row['plan'],row['at']),(ref,plan,original+1800))
+        self.assertEqual(self.provider.writes,['create'])
+
+    def test_default_original_time_requires_a_single_offset_and_earlier_instant(self):
+        base=dict(self.create['args'],start=10000,end=11000)
+        for kind,offset in [('cinema',3600),('restaurant',7200),('task',0)]:
+            args=dict(base,kind=kind,originalAt=10000-offset)
+            self.assertEqual(calendar(self.db,self.cmd('create',12,0,**args),self.fail)['status'],'denied')
+            args['originalAt']-=1
+            with patch.object(hestia_calendar,'_jobs',side_effect=AssertionError):
+                self.assertEqual(hestia_calendar.validate(self.cmd('create',12,0,**args)),'create')
+        for kind in ('other','flight','birthday'):
+            with self.assertRaises(ValueError):
+                hestia_calendar.validate(self.cmd('create',12,0,**dict(base,kind=kind,originalAt=10)))
 
     def test_write_timeout_readback(self):
         self.provider.timeout = True

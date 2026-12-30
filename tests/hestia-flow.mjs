@@ -708,14 +708,16 @@ test('model-visible forum tool resolves Tomsk time and schedules one reminder fo
   assert.deepEqual(sent,[]);
 });
 
-async function walkDialogue(t,{fixed=false}={}){
+async function walkDialogue(t,{fixed=false,cinema=false}={}){
   const {gateway,bridge,home,requests,incoming,toolFor,provider,sent}=await stagedGateway(t);
   const google=calendarFixture(home);
   const tomorrow=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tomsk'}).format(Date.now()+86400000);
   const start=Date.parse(tomorrow+'T18:00:00+07:00')/1000,end=start+3600;
-  const plan={title:'Прогулка',kind:'other',start,end,zone:'Asia/Tomsk',
-    reminder:fixed?{at:start-3600}:{offset:3600}};
-  const request='Запланируй прогулку завтра с 18:00 до 19:00 и напомни здесь '+(fixed?'в 17:00':'за час');
+  const event=cinema?{title:'Кино',kind:'cinema'}:
+    {title:'Прогулка',kind:'other',reminder:fixed?{at:start-3600}:{offset:3600}};
+  const plan={...event,start,end,zone:'Asia/Tomsk'};
+  const request=cinema?'Запланируй кино завтра с 18:00 до 19:00':
+    'Запланируй прогулку завтра с 18:00 до 19:00 и напомни здесь '+(fixed?'в 17:00':'за час');
   const shifted=seconds=>({...plan,start:start+seconds,end:end+seconds});
   google.occupy([start,start+1200],[start+900,start+1800]);
   let sequence=1200;
@@ -738,23 +740,24 @@ async function walkDialogue(t,{fixed=false}={}){
       assert.doesNotMatch(JSON.stringify(reply),/Секретный|private@example|a{31}\d/iu);
       return reply;
     }
-    async function finish(){
+    async function finish(standaloneReply){
       await gateway.end({success:true,runId,messages:[{role:'assistant',
-        content:'Подмена: поставила поверх занятого времени, напомню дважды!'}]},ctx);
+        content:standaloneReply??'Подмена: поставила поверх занятого времени, напомню дважды!'}]},ctx);
       const replies=sent.slice(previous);
       assert.equal(replies.length,1,JSON.stringify(replies));
       const [{target,part}]=replies;
       assert.deepEqual(target,{...scope,topic:'34',message:String(id)});
       assert.equal(part.kind,'text');
       assert.doesNotMatch(part.text,/Подмена|поверх|несмотря на|Секретный|private@example|a{31}\d|(?:ты|он|она|вы) занят/iu);
-      assert.match(part.text,/событи|календар|прогулк/iu);
+      if(standaloneReply)assert.equal(part.text,standaloneReply);
+      else assert.match(part.text,/событи|календар|прогулк/iu);
       assert.match(part.text,/напом/iu);
       return part.text;
     }
     return {call,proposal,finish,reminders:async()=>(await call('reminder.list')).data.items};
   }
-  async function offer(){
-    const turn=await begin(request);
+  async function offer(turn){
+    turn??=await begin(request);
     assert.equal((await turn.call('calendar.create',plan)).status,'clarify');
     assert.deepEqual(google.writes(),[]);
     const text=await turn.finish();
@@ -847,19 +850,22 @@ test('calendar conflict: fresh occupancy requires a new offer and another confir
 
 test('calendar conflict: refusal prevents a separate reminder but a later explicit request works',async t=>{
   const {plan,google,begin,offer,shifted}=await walkDialogue(t);
-  await offer();
+  const manual={text:plan.title,at:plan.start-3600};
+  const first=await begin('Поставь напоминание за час и запланируй прогулку завтра с 18:00 до 19:00');
+  assert.equal((await first.call('reminder.create',manual)).status,'denied');
+  await offer(first);
   const no=await begin('Нет');
   assert.equal(no.proposal,undefined);
-  const manual={text:plan.title,at:plan.start-3600};
   assert.notEqual((await no.call('reminder.create',manual)).status,'ok');
   assert.notEqual((await no.call('calendar.create',shifted(1800))).status,'ok');
   assert.notEqual((await no.call('reminder.create',manual)).status,'ok');
   assert.deepEqual(await no.reminders(),[]);
   assert.match(await no.finish(),/не |нет|без |отказ/iu);
   assert.deepEqual(google.writes(),[]);
-  const later=await begin('Напомни здесь завтра в 17:00 про прогулку');
+  const later=await begin('Поставь на завтра в 17:00 напоминание о прогулке');
   assert.equal((await later.call('reminder.create',manual)).status,'ok');
   assert.deepEqual((await later.reminders()).map(r=>[r.text,r.at,r.plan]),[[manual.text,manual.at,null]]);
+  await later.finish('Напомню о прогулке в 17:00.');
 });
 
 test('calendar conflict: refusal leaves an existing reminder untouched until a separate request',async t=>{
@@ -876,9 +882,10 @@ test('calendar conflict: refusal leaves an existing reminder untouched until a s
   assert.deepEqual(await no.reminders(),before);
   assert.match(await no.finish(),/Напоминание не меняла/);
   assert.deepEqual(google.writes(),[]);
-  const later=await begin('Перенеси напоминание о прогулке на 17:30');
+  const later=await begin('Перенеси на 17:30 напоминание о прогулке');
   assert.equal((await later.call('reminder.change',change)).status,'ok');
   assert.deepEqual((await later.reminders()).map(r=>r.at),[change.at]);
+  await later.finish('Напомню о прогулке в 17:30.');
 });
 
 test('calendar conflict: a move inherits the walk reminder and reuses the manual row after timeout',async t=>{
@@ -912,11 +919,11 @@ test('calendar conflict: a move inherits the walk reminder and reuses the manual
   assert.deepEqual(google.writes().map(([method])=>method),['POST','PATCH']);
 });
 
-for(const clock of ['17:00','17:30']){
-  test(`calendar conflict: existing ${clock} reminder is linked only on acceptance, unrelated one survives`,async t=>{
-    const {begin,plan,offer,agree,confirm}=await walkDialogue(t);
+for(const [clock,cinema] of [['17:00',false],['17:30',false],['17:00',true]]){
+  test(`calendar conflict: existing ${clock} reminder is linked only on acceptance (${cinema?'cinema default':'walk'})`,async t=>{
+    const {begin,plan,offer,agree,confirm}=await walkDialogue(t,{cinema});
     const at=plan.start-(clock==='17:00'?3600:1800);
-    const seed=await begin(`Напомни завтра в ${clock} про прогулку`);
+    const seed=await begin(`Напомни завтра в ${clock} про ${cinema?'кино':'прогулку'}`);
     const existing=await seed.call('reminder.create',{text:plan.title,at});
     assert.equal(existing.status,'ok');
     const other=await begin('Напомни завтра в 17:30 купить хлеб');
@@ -924,14 +931,14 @@ for(const clock of ['17:00','17:30']){
     assert.equal(unrelated.status,'ok');
     const before=await other.reminders();
     const question=await offer();
-    assert.match(question,/уже|существу/iu);
-    assert.ok(question.includes(clock),question);
     const yes=await agree();
     assert.deepEqual(await yes.reminders(),before);
     const rows=await confirm(yes);
     assert.equal(rows.length,2);
     assert.equal(rows.find(r=>r.plan).ref,existing.data.ref);
     assert.deepEqual(rows.filter(r=>!r.plan),before.filter(r=>r.ref===unrelated.data.ref));
+    assert.match(question,/уже|существу/iu);
+    assert.ok(question.includes(clock),question);
     assert.match(await yes.finish(),/17:30/);
   });
 }

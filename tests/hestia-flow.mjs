@@ -709,7 +709,7 @@ test('model-visible forum tool resolves Tomsk time and schedules one reminder fo
 });
 
 async function walkDialogue(t,{fixed=false}={}){
-  const {gateway,home,requests,incoming,toolFor,provider,sent}=await stagedGateway(t);
+  const {gateway,bridge,home,requests,incoming,toolFor,provider,sent}=await stagedGateway(t);
   const google=calendarFixture(home);
   const tomorrow=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tomsk'}).format(Date.now()+86400000);
   const start=Date.parse(tomorrow+'T18:00:00+07:00')/1000,end=start+3600;
@@ -788,7 +788,7 @@ async function walkDialogue(t,{fixed=false}={}){
       [[saved.data.ref,'34',plan.title,start-3600+(fixed?0:delay)]]);
     return rows;
   }
-  return {google,plan,request,shifted,begin,offer,agree,confirm};
+  return {google,bridge,plan,request,shifted,begin,offer,agree,confirm};
 }
 
 test('calendar conflict: the requester accepts 18:30 and the one-hour reminder follows the walk',async t=>{
@@ -860,6 +860,56 @@ test('calendar conflict: refusal prevents a separate reminder but a later explic
   const later=await begin('Напомни здесь завтра в 17:00 про прогулку');
   assert.equal((await later.call('reminder.create',manual)).status,'ok');
   assert.deepEqual((await later.reminders()).map(r=>[r.text,r.at,r.plan]),[[manual.text,manual.at,null]]);
+});
+
+test('calendar conflict: refusal leaves an existing reminder untouched until a separate request',async t=>{
+  const {begin,plan,offer,google}=await walkDialogue(t);
+  const seed=await begin('Напомни завтра в 17:00 про прогулку');
+  const manual=await seed.call('reminder.create',{text:plan.title,at:plan.start-3600});
+  assert.equal(manual.status,'ok');
+  const before=await seed.reminders();
+  const change={...manual.data,text:plan.title,at:plan.start-1800};
+  await offer();
+  const no=await begin('Нет, не надо');
+  assert.equal((await no.call('reminder.change',change)).status,'denied');
+  assert.equal((await no.call('reminder.cancel',manual.data)).status,'denied');
+  assert.deepEqual(await no.reminders(),before);
+  assert.match(await no.finish(),/Напоминание не меняла/);
+  assert.deepEqual(google.writes(),[]);
+  const later=await begin('Перенеси напоминание о прогулке на 17:30');
+  assert.equal((await later.call('reminder.change',change)).status,'ok');
+  assert.deepEqual((await later.reminders()).map(r=>r.at),[change.at]);
+});
+
+test('calendar conflict: a move inherits the walk reminder and reuses the manual row after timeout',async t=>{
+  const {begin,plan,shifted,google,bridge}=await walkDialogue(t);
+  const first=await begin('Запланируй прогулку завтра с 15:00 до 16:00 и напомни за час');
+  const created=await first.call('calendar.create',shifted(-10800));
+  assert.equal(created.status,'ok');
+  assert.match(await first.finish(),/14:00/);
+  const seed=await begin('Напомни завтра в 17:00 про прогулку');
+  const manual=await seed.call('reminder.create',{at:plan.start-3600,text:plan.title});
+  assert.equal(manual.status,'ok');
+  const before=await seed.reminders();
+  const move=await begin('Перенеси прогулку на завтра с 18:00 до 19:00');
+  const args={...created.data,start:plan.start,end:plan.end,zone:plan.zone};
+  assert.equal((await move.call('reminder.rules',{...created.data,offsets:[1800]})).status,'denied');
+  assert.equal((await move.call('calendar.move',args)).status,'clarify');
+  const question=await move.finish();
+  const yes=await begin('да');
+  assert.deepEqual(yes.proposal,{op:'calendar.move',args:{...args,start:args.start+1800,end:args.end+1800}});
+  const change={...manual.data,text:plan.title,at:plan.start-1800};
+  assert.equal((await yes.call('reminder.change',change)).status,'denied');
+  assert.deepEqual(await yes.reminders(),before);
+  assert.equal((await yes.call(yes.proposal.op,yes.proposal.args)).status,'unknown');
+  assert.match(await yes.finish(),/не удалось подтвердить.*неизвестен/iu);
+  assert.equal(await bridge.reconcile(),1);
+  assert.equal(await bridge.reconcile(),0);
+  const check=await begin('Когда напомнишь про прогулку?');
+  assert.deepEqual((await check.reminders()).map(r=>[r.ref,r.plan,r.at]),
+    [[manual.data.ref,created.data.ref,plan.start-1800]]);
+  assert.match(question,/уже есть.*17:00.*17:30.*18:30.*19:30/iu);
+  assert.deepEqual(google.writes().map(([method])=>method),['POST','PATCH']);
 });
 
 for(const clock of ['17:00','17:30']){

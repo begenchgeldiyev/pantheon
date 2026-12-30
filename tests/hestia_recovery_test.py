@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / 'deploy'))
 from pantheon_ops import hestia_state as state, hestia_access as access, hestia_calendar as calendar
 from pantheon_ops import hestia_memory as memory, hestia_jobs as jobs, hestia_watches as watches
 from pantheon_ops import hestia_budget as budget, hermes_calendar as hermes
+from pantheon_ops import hestia_bridge as bridge
 from deploy.recovery import inventory, verify
 
 
@@ -331,40 +332,83 @@ class Recovery(unittest.TestCase):
                     inventory(copy)
 
     def test_restored_move_retimes_one_manual_after_original_deadline(self):
+        self.restored_move([-1700],explicit=True)
+
+    def test_restored_inherited_move_resolves_manual_at_agreed_deadline(self):
+        self.restored_move([-1,0,300],explicit=False)
+
+    def restored_move(self,deltas,*,explicit):
         now=1800000000
         with closing(state.open_store(self.shared)) as db, closing(state.open_store(self.private)) as private:
             move=self.move(db,now+9000)
-            move['args'].update(reminder=dict(offset=3600),originalAt=now+3600)
+            move['args']['originalAt']=now+3600
+            if explicit:
+                move['args']['reminder']=dict(offset=3600)
             src=move['source']
             manual=dict(self.cmd('reminder.create',at=now+3600,text='кино'),source=dict(src,message='103'))
             original=jobs.manual(db,manual,now)['data']['ref']
+            outcomes=[]
             def dropped(request):
-                result=hermes.execute(private,request,hermes.GoogleCalendar('fixture',self.google),authority=db)
-                self.assertEqual(result,dict(status='ok',data=dict(ref=self.ref,revision=2)))
+                outcomes.append(hermes.execute(private,request,hermes.GoogleCalendar('fixture',self.google),authority=db))
                 raise TimeoutError()
             with patch('time.time',return_value=now):
                 self.assertEqual(calendar.calendar(db,move,dropped)['status'],'unknown')
-        restored=self.root/'restored'
+            self.assertEqual(outcomes,[dict(status='ok',data=dict(ref=self.ref,revision=2))])
         manifest=inventory(self.snapshot)
-        shutil.copytree(self.snapshot,restored)
-        verify(restored,manifest)
-        with closing(state.open_store(restored/'pantheon/hestia')) as db, \
-             closing(state.open_store(restored/'pantheon/hermes-calendar')) as private, \
-             patch('time.time',return_value=now+3700):
-            self.assertEqual(jobs.due(db,self.scope,now+3700),[])
-            inventory(restored)
-            readback=lambda request:hermes.execute(private,request,hermes.GoogleCalendar('fixture',self.fail),authority=db)
-            self.assertEqual(calendar.reconcile(db,self.scope,src['epoch'],readback),1)
-            self.assertEqual(calendar.reconcile(db,self.scope,src['epoch'],self.fail),0)
-            self.assertNotIn('originalAt',calendar.event(db,self.scope,self.ref))
-            self.assertEqual(db.execute('SELECT ref,at,revision,submitted FROM reminders WHERE plan=?',(self.ref,)).fetchall(),
-                             [(original,now+5400,2,0)])
-            notice,=jobs.due(db,self.scope,now+3700)
-            self.assertIn('Напоминание назначено',notice['text'])
-            inventory(restored)
-            db.execute('UPDATE reminders SET at=at-1800 WHERE ref=?',(original,))
-            with self.assertRaises(ValueError):
-                inventory(restored)
+        for delta in deltas:
+            with self.subTest(delta=delta):
+                restored=self.root/f'restored-{delta}'
+                shutil.copytree(self.snapshot,restored)
+                verify(restored,manifest)
+                when=now+5400+delta
+                with closing(state.open_store(restored/'pantheon/hestia')) as db, \
+                     closing(state.open_store(restored/'pantheon/hermes-calendar')) as private, \
+                     patch('time.time',return_value=when):
+                    self.assertEqual(jobs.due(db,self.scope,when),[])
+                    inventory(restored)
+                    readback=lambda request:hermes.execute(private,request,hermes.GoogleCalendar('fixture',self.fail),authority=db)
+                    self.assertEqual(calendar.reconcile(db,self.scope,src['epoch'],readback),1)
+                    self.assertEqual(calendar.reconcile(db,self.scope,src['epoch'],self.fail),0)
+                    event=calendar.event(db,self.scope,self.ref)
+                    self.assertNotIn('originalAt',event)
+                    self.assertEqual('reminder' in event,explicit)
+                    notice,=jobs.due(db,self.scope,when)
+                    inventory(restored)
+                    if delta>=0:
+                        self.assertIn('уже прошло',notice['text'])
+                        self.assertEqual(db.execute('SELECT ref FROM reminders WHERE ref=? OR plan=?',
+                                                    (original,self.ref)).fetchall(),[])
+                        continue
+                    self.assertEqual(db.execute('SELECT ref,at,revision,submitted FROM reminders WHERE plan=?',(self.ref,)).fetchall(),
+                                     [(original,now+5400,2,0)])
+                    self.assertIn('Напоминание назначено',notice['text'])
+                    db.execute('UPDATE reminders SET at=at-1800 WHERE ref=?',(original,))
+                    with self.assertRaises(ValueError):
+                        inventory(restored)
+
+    def test_trusted_event_projects_only_the_current_single_rule(self):
+        with closing(state.open_store(self.shared)) as db, closing(state.open_store(self.private)) as private:
+            move=self.move(db,9000)
+            src=move['source']
+            self.assertTrue(bridge.dispatch(db,self.scope,dict(action='admit',source=src)))
+            def effective():
+                request=dict(action='event',source=src,ref=self.ref)
+                return bridge.dispatch(db,self.scope,request)['effectiveReminder']
+            self.assertEqual(effective(),dict(offset=3600))
+            move['args']['reminder']=dict(at=7200)
+            provider=hermes.GoogleCalendar('fixture',self.google)
+            self.assertEqual(calendar.calendar(db,move,lambda r:hermes.execute(private,r,provider,authority=db))['status'],'ok')
+            self.assertEqual(effective(),dict(at=7200))
+            for version,(offsets,expected) in enumerate([([],None),([60,120],None),([90,90],dict(offset=90))],2):
+                cmd=self.cmd('reminder.rules',ref=self.ref,offsets=offsets)
+                cmd.update(source=dict(src,message=str(200+version)),revision=version)
+                self.assertEqual(jobs.manual(db,cmd,100)['status'],'ok')
+                self.assertEqual(effective(),expected)
+            item,=bridge.listing(db,self.scope,src,'calendar.list',{},100)['data']['items']
+            self.assertEqual(item['reminder'],dict(at=7200))
+            self.assertNotIn('effectiveReminder',item)
+            self.assertNotIn('effectiveReminder',calendar.event(db,self.scope,self.ref))
+            inventory(self.snapshot)
 
     def test_missed_unexpired_job_required_but_not_past_offsets_or_disabled_jobs(self):
         now = int(datetime.now(UTC).timestamp())

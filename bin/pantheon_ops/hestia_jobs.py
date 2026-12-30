@@ -34,14 +34,17 @@ def _requested_at(args):
     return rule['at'] if 'at' in rule else args['start']-rule['offset']
 
 
+DEFAULT_OFFSETS={'restaurant':7200,'cinema':3600,'task':0}
+
+
 def times(plan, offsets=None):
     start,zone,kind=plan['start'],plan['zone'],plan['kind']
     if offsets is not None:
         return sorted({start-o for o in offsets if o>0 or kind!='flight'})
     if 'reminder' in plan:
         return [_requested_at(plan)]
-    if kind in ('restaurant','cinema','task'):
-        return [start-{'restaurant':7200,'cinema':3600,'task':0}[kind]]
+    if kind in DEFAULT_OFFSETS:
+        return [start-DEFAULT_OFFSETS[kind]]
     if kind not in ('birthday','flight'):
         return []
     clock=datetime.fromtimestamp(start,ZoneInfo(zone)).replace(tzinfo=None)
@@ -57,6 +60,29 @@ def times(plan, offsets=None):
 KEY='account=? AND forum=?'
 DENIED=dict(status='denied',data={})
 CONFLICT=dict(status='conflict',data={})
+
+
+def _single_rule(plan,offsets):
+    if plan['cancelled']:
+        return None
+    if offsets is None:
+        if 'reminder' in plan:
+            return plan['reminder']
+        if plan['kind'] not in DEFAULT_OFFSETS:
+            return None
+    instants=times(plan,offsets)
+    if len(instants)==1:
+        return dict(offset=plan['start']-instants[0])
+
+
+def effective_reminder(db,scope,event):
+    key=access._scope(scope)
+    row=db.execute('SELECT detail,offsets FROM reminder_plans WHERE '+KEY+' AND ref=?',
+                   (*key,event['ref'])).fetchone()
+    if row:
+        plan=json.loads(row[0])
+        if dict(plan,fenced=event['fenced'])==dict(event,account=key[0],forum=key[1]):
+            return _single_rule(plan,json.loads(row[1]) if row[1] is not None else None)
 
 
 def _init(db):
@@ -86,11 +112,11 @@ def _insert(db,key,topic,at,expires,body,plan=None,revision=1,*,authority=None):
     return dict(ref=ref,revision=revision)
 
 
-def occurrences(plan,offsets,scheduled_at):
+def occurrences(plan,offsets,scheduled_at=None):
     if plan['cancelled']:
         return
     for at in times(plan,offsets):
-        if at>scheduled_at:
+        if scheduled_at is None or at>scheduled_at:
             expires=plan['start'] if plan['kind'] in ('flight','cinema','restaurant') else max(plan['start'],at+3600)
             if 'reminder' in plan and offsets is None and at>=expires:
                 expires=at+3600
@@ -140,16 +166,21 @@ def _held(db,key):
     return held
 
 
-def _schedule(db,key,plan,offsets,now,original_at=None):
+def _schedule(db,key,plan,offsets,now,original_at=None,*,confirmed=False):
     # Keep submission evidence, but detach even submitted members from the
     # old batch. A final transport check requires the full original membership.
     state.change(db,'reminders','UPDATE reminders SET batch=NULL WHERE '+KEY+' AND plan=? AND submitted=1',(*key,plan['ref']))
     state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND plan=? AND submitted=0',(*key,plan['ref']))
-    for at,expires in occurrences(plan,offsets,now):
+    # Calendar confirmation also resolves the held manual when readback
+    # arrives too late to schedule the agreed time. Rule edits hold no jobs.
+    for at,expires in occurrences(plan,offsets,None if confirmed else now):
         matches=_manual_matches(db,key,plan['topic'],plan['title'],at,original_at,now)
         if len(matches)>1:
             raise ValueError('ambiguous manual reminders')
-        if matches:
+        if at<=now:
+            if matches:
+                state.change(db,'reminders','DELETE FROM reminders WHERE '+KEY+' AND ref=?',(*key,matches[0][0]))
+        elif matches:
             state.change(db,'reminders','UPDATE reminders SET at=?,plan=?,revision=?,expires=?,batch=NULL WHERE '+KEY+' AND ref=?',
                          (at,plan['ref'],plan['revision'],expires,*key,matches[0][0]))
         else:
@@ -175,7 +206,7 @@ def sync_event(db,previous,current,*,notice=None,original_at=None,explicit=False
     state.change(db,'reminder_plans','INSERT INTO reminder_plans VALUES(?,?,?,?,?,1,?,0) ON CONFLICT(account,forum,ref) '
                'DO UPDATE SET detail=excluded.detail,offsets=excluded.offsets,version=version+1,scheduled_at=excluded.scheduled_at,pruned_at=0',
                (*key,ref,json.dumps(current),rules,now))
-    _schedule(db,key,current,offsets,now,original_at)
+    _schedule(db,key,current,offsets,now,original_at,confirmed=True)
     # A background readback has no active turn to announce its result. Retire
     # stale notices with the revision, including any last pre-transport check.
     plan='notice:'+ref
@@ -186,8 +217,9 @@ def sync_event(db,previous,current,*,notice=None,original_at=None,explicit=False
         zone=current['zone']
         local_start=datetime.fromtimestamp(current['start'],ZoneInfo(zone))
         text=f"Событие {verb}: «{current['title']}», {local_start:%d.%m.%Y %H:%M} ({zone})."
-        if 'reminder' in current and not current['cancelled'] and offsets is None:
-            at=_requested_at(current)
+        rule=_single_rule(current,offsets)
+        if rule:
+            at=_requested_at(dict(current,reminder=rule))
             if at>now:
                 text+=f" Напоминание назначено на {datetime.fromtimestamp(at,ZoneInfo(zone)):%d.%m.%Y %H:%M} ({zone})."
             else:

@@ -15,13 +15,13 @@ async function fixture(...outcomes:Result[]){
   const grant={...settings,epoch:1,verified:true,calendarEnabled:true,ownerPaused:false,membershipPaused:false};
   const questions:string[]=[],writes:Command[]=[],items:Data[]=[];
   let id=10;
-  const state={listAvailable:true};
+  const state:{listAvailable:boolean;effectiveReminder:Data|null}={listAvailable:true,effectiveReminder:walk.reminder};
   const bridge=new Bridge(async({action,command})=>{
     if(action==='setup'||action==='grant')return grant;
     if(action==='resolve')return {...grant,topic:'general',open:true,current:true};
     if(action==='admit'||action==='submit'||action==='settle')return true;
     if(action==='claim')return 'claimed';
-    if(action==='event')return {...walk,topic:'general',revision:1};
+    if(action==='event')return {...walk,topic:'general',revision:1,effectiveReminder:state.effectiveReminder};
     if(action!=='invoke')throw Error(String(action));
     const cmd=command as Command;
     if(cmd.op==='context')return {status:'ok',data:{facts:[]}};
@@ -130,6 +130,52 @@ test('calendar conflict: busy alone, refusal, and later standalone reminders hav
   expect((await f.remind(no)).status).toBe('denied');
   expect(f.bridge.calendarReply(no)).toMatch(/Событие.*Напоминание/);
   expect((await f.remind(await f.admit('Поставь напоминание о прогулке'))).status).toBe('ok');
+});
+
+test('calendar conflict: standalone reminder writes are blocked before and after calendar calls',async()=>{
+  const f=await fixture(conflict(0));
+  const args={ref:'walk',revision:1,start,end:walk.end,zone:walk.zone};
+  async function guarded(turn:TrustedTurn){
+    for(const op of ['reminder.create','reminder.change','reminder.cancel','reminder.rules'] as const)
+      expect((await f.bridge.invoke(turn,op,{})).status).toBe('denied');
+    expect((await f.bridge.invoke(turn,'reminder.list',{})).status).toBe('ok');
+  }
+  const move=await f.admit('Перенеси прогулку на 18:00');
+  await guarded(move);
+  await f.bridge.plan(move,'calendar.move',args,f.io);
+  await guarded(move);
+  const yes=await f.admit('да');
+  await guarded(yes);
+  await f.bridge.plan(yes,'calendar.move',{...args,start:start+1800,end:walk.end+1800},f.io);
+  await guarded(yes);
+  expect(f.writes.map(c=>c.args.originalAt)).toEqual([undefined,start-3600]);
+  for(const cmd of f.writes){
+    expect(cmd.args).not.toHaveProperty('reminder');
+    expect(cmd.args).not.toHaveProperty('effectiveReminder');
+  }
+});
+
+test('calendar conflict: confirmation rechecks the trusted move rule, including later overrides',async()=>{
+  const args={ref:'walk',revision:1,start,end:walk.end,zone:walk.zone};
+  const moved={...args,start:start+1800,end:walk.end+1800};
+  for(const rule of [{offset:1800},{at:start-1800},null]){
+    const f=await fixture(conflict(0));
+    f.state.effectiveReminder=rule;
+    const move=await f.admit('Перенеси прогулку на 18:00');
+    await f.bridge.plan(move,'calendar.move',args,f.io);
+    if(rule)expect(f.questions[0]).toMatch('offset' in rule?/поставлю его.*18:00/:/поставлю его.*17:30/);
+    else expect(f.questions[0]).toContain('сохраню их настройки');
+    const yes=await f.admit('да');
+    expect(await f.proposal(yes)).toEqual({op:'calendar.move',args:moved});
+    f.state.effectiveReminder=walk.reminder;
+    expect((await f.bridge.plan(yes,'calendar.move',moved,f.io)).status).toBe('clarify');
+    expect(f.bridge.calendarReply(yes)).toMatch(/Напоминание не меняла.*Уточните/);
+    expect(f.writes).toHaveLength(1);
+  }
+  const f=await fixture();
+  const spoof=await f.admit('Перенеси прогулку на 18:00');
+  expect((await f.bridge.plan(spoof,'calendar.move',{...args,effectiveReminder:walk.reminder},f.io)).status).toBe('denied');
+  expect(f.writes).toHaveLength(0);
 });
 
 test('calendar conflict: move preserves ref, revision and fixed instant',async()=>{

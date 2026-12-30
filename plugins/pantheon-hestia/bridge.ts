@@ -28,7 +28,7 @@ export const operations=['context','clock','memory.add','memory.correct','memory
 type Operation=typeof operations[number];
 const writes=['calendar.create','calendar.move','calendar.cancel'] as const;
 const reserved=['actor','account','forum','topic','source','update','epoch','message','grant','policy','scope',
-  'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote','originalAt'];
+  'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote','originalAt','effectiveReminder'];
 
 function words(text:string):string[]{
   return text.toLowerCase().replaceAll('ё','е').match(/[\p{L}\p{N}]+/gu)??[];
@@ -230,7 +230,8 @@ export class Bridge {
     if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx))return denied;
     try {
       const msg=this.turns.get(ctx)!;
-      if(op==='reminder.create' && (this.decisions.has(ctx)||this.plans.blocksReminder(ctx.origin,msg)))return denied;
+      if(op.startsWith('reminder.') && op!=='reminder.list' &&
+         (this.decisions.has(ctx)||this.plans.blocksReminder(ctx.origin,msg)))return denied;
       if(op==='calendar.busy'){
         const outcome=await this.execute(ctx,op,args).catch(():Result=>({status:'unknown',data:{}}));
         if(!this.decisions.has(ctx))this.plans.busy(ctx.origin,msg,args,outcome);

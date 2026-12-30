@@ -207,6 +207,44 @@ class JobsTest(unittest.TestCase):
         row,=self.call('list')['data']['items']
         self.assertEqual((row['ref'],row['at'],row['plan']),(second['ref'],self.now+6000,saved['data']['ref']))
 
+    def test_move_inherits_offset_and_adopts_original_manual_once(self):
+        from hestia_calendar import calendar, event
+        start=self.now+5*3600
+        cmd=dict(self.booking(),args=dict(kind='other',title='Прогулка',zone='Asia/Tomsk',
+                 start=start,end=start+3600,reminder=dict(offset=3600)))
+        ref=calendar(self.db,cmd,self.accepted)['data']['ref']
+        original=self.now+7*3600
+        manual=self.call('create',13,at=original,text='Прогулка')['data']['ref']
+        move=dict(cmd,source=dict(self.origin,message='14'),op='calendar.move',revision=1,
+                  args=dict(ref=ref,start=original+5400,end=original+9000,zone='Asia/Tomsk',originalAt=original))
+        saved=calendar(self.db,move,self.accepted)
+        self.assertEqual(saved,dict(status='ok',data=dict(ref=ref,revision=2)))
+        self.assertEqual(calendar(self.db,move,self.fail),saved)
+        self.assertNotIn('originalAt',event(self.db,self.scope,ref))
+        row,=self.call('list')['data']['items']
+        self.assertEqual((row['ref'],row['plan'],row['at']),(manual,ref,original+1800))
+        self.assertEqual(jobs.due(self.db,self.scope,original),[])
+
+    def test_original_time_requires_current_single_relative_rule(self):
+        from hestia_calendar import calendar
+        cmd=self.booking()
+        cmd['args'].pop('originalAt')
+        cmd['args']['reminder']=dict(at=self.now+4000)
+        ref=calendar(self.db,cmd,self.accepted)['data']['ref']
+        self.call('create',13,at=self.now+5000,text='Кино')
+        move=dict(cmd,source=dict(self.origin,message='14'),op='calendar.move',revision=1,
+                  args=dict(ref=ref,start=self.now+8000,end=self.now+9000,zone='Asia/Tomsk',originalAt=self.now+5000))
+        for version,offsets in enumerate((None,[],[60,120],[3100])):
+            if offsets is not None:
+                self.assertEqual(self.call('rules',20+version,version,ref=ref,offsets=offsets)['status'],'ok')
+            before=self.call('list')
+            self.assertEqual(calendar(self.db,move,self.fail)['status'],'denied')
+            self.assertEqual(self.call('list'),before)
+        self.assertEqual(self.call('rules',25,4,ref=ref,offsets=[1200])['status'],'ok')
+        self.assertEqual(calendar(self.db,move,self.accepted)['status'],'ok')
+        row,=self.call('list')['data']['items']
+        self.assertEqual((row['plan'],row['at']),(ref,self.now+6800))
+
     def test_pending_write_blocks_prepared_manual_batch_until_refusal(self):
         from hestia_calendar import calendar, reconcile
         self.call('create',13,at=self.now+5000,text='Кино')
@@ -236,6 +274,38 @@ class JobsTest(unittest.TestCase):
         notice,=jobs.due(self.db,self.scope,self.now+6001)
         self.assertIn('уже прошло',notice['text'])
         self.assertEqual(self.call('list')['data']['items'],[])
+
+    def test_elapsed_confirmation_retires_prepared_manual_and_later_move_has_one_job(self):
+        from hestia_calendar import calendar, reconcile
+        self.call('create',13,at=self.now+5000,text='Кино')
+        prepared,=jobs.due(self.db,self.scope,self.now+5000)
+        self.call('create',14,topic='72',at=self.now+5000,text='Кино')
+        cmd=self.booking()
+        self.assertEqual(calendar(self.db,cmd,lambda _:None)['status'],'unknown')
+        self.clock.return_value=self.now+6000
+        self.assertEqual(reconcile(self.db,self.scope,1,self.accepted),1)
+        with write(self.db):
+            self.assertFalse(jobs.submit(self.db,prepared['source'],self.now+6000))
+        self.assertEqual([row['topic'] for row in self.call('list')['data']['items']],['72'])
+        ref=calendar(self.db,cmd,self.fail)['data']['ref']
+        move=dict(cmd,source=dict(self.origin,message='15'),op='calendar.move',revision=1,
+                  args=dict(ref=ref,start=self.now+10000,end=self.now+11000,zone='Asia/Tomsk'))
+        self.assertEqual(calendar(self.db,move,self.accepted)['status'],'ok')
+        self.assertEqual([(r['topic'],r['at']) for r in self.call('list')['data']['items']],
+                         [('72',self.now+5000),('34',self.now+8000)])
+
+    def test_elapsed_fixed_manual_retired_only_on_success(self):
+        from hestia_calendar import calendar
+        cmd=self.booking()
+        at=cmd['args'].pop('originalAt')
+        cmd['args']['reminder']=dict(at=at)
+        self.call('create',13,at=at,text='Кино')
+        self.clock.return_value=at+1
+        self.assertEqual(calendar(self.db,cmd,lambda _:dict(status='failed',data={}))['status'],'failed')
+        self.assertEqual(len(jobs.due(self.db,self.scope,at+1)),1)
+        cmd['source']=dict(self.origin,message='14')
+        self.assertEqual(calendar(self.db,cmd,self.accepted)['status'],'ok')
+        self.assertEqual(jobs.due(self.db,self.scope,at+1),[])
 
     def test_fixed_relative_and_later_rules_override_in_order(self):
         from hestia_calendar import calendar

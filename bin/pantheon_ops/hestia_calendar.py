@@ -84,14 +84,18 @@ def validate(cmd):
             state._fields(rule,'offset')
             if type(rule['offset']) is not int or not 0 <= rule['offset'] <= 366*86400:
                 raise ValueError('invalid reminder offset')
-            if 'originalAt' in args:
-                required += ' originalAt'
-                if type(args['originalAt']) is not int or not 0 <= args['originalAt'] < args['start']-rule['offset']:
-                    raise ValueError('invalid original reminder')
         else:
             state._fields(rule,'at')
             if type(rule['at']) is not int or not 0 <= rule['at'] <= MAX_INSTANT:
                 raise ValueError('invalid reminder instant')
+    if 'originalAt' in args and (op=='move' or op=='create' and 'reminder' in args):
+        # Hermes can validate the envelope without access to reminder plans.
+        # Only the shared reservation can check an inherited offset.
+        required += ' originalAt'
+        rule = args.get('reminder', {})
+        if ('at' in rule or type(args['originalAt']) is not int or
+                not 0 <= args['originalAt'] < args['start']-rule.get('offset',0)):
+            raise ValueError('invalid original reminder')
     state._fields(args,required)
     if (cmd['revision']==0) != (op in ('busy','create')):
         raise ValueError('invalid revision')
@@ -139,6 +143,10 @@ def _reserve(db, cmd, op):
                     return result('denied')
                 if old['revision']!=cmd['revision'] or old['cancelled'] or old['fenced']:
                     return result('conflict')
+                if 'originalAt' in args and 'reminder' not in args:
+                    rule = _jobs().effective_reminder(db,src,old)
+                    if not rule or 'offset' not in rule or args['originalAt'] >= args['start']-rule['offset']:
+                        return result('denied')
             if op in ('create','move') and _jobs().ambiguous(db,cmd):
                 state.claim_in_transaction(db,cmd)
                 state.settle_in_transaction(db,cmd,result('clarify'))

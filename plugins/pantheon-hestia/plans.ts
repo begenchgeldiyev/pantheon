@@ -6,7 +6,7 @@ import type {Access,Data,Origin,Result} from './contracts.ts';
 export type Message = {date:number;text?:string;caption?:string;quote?:unknown;reply_to_message?:unknown;
   document?:unknown;photo?:unknown;video?:unknown;voice?:unknown;media_group_id?:string};
 type Plan={proposal:Proposal;args:Data;first:Evidence;title:string;topic:string;
-  originalAt?:number;manual?:Data};
+  effectiveReminder?:Data[string];originalAt?:number;manual?:Data};
 type Pending=Plan & {after:number};
 type PlanIO={
   question:(text:string)=>Promise<Result>;
@@ -21,6 +21,7 @@ const request=/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?(?:доба
 const move=/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?(?:перенеси|передвинь|сдвинь)\s/iu;
 const agreement=/^(?:давай|идём|идем|согласна|согласен)\s/iu;
 const cancel=/^(?:гестия[,! ]+)?(?:отмени|удали)\s/iu;
+const reminderOnly=/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?\S+\s+(?:мне\s+|нам\s+)?напоминани/iu;
 const clarify:Result={status:'clarify',data:{}};
 const denied:Result={status:'denied',data:{}};
 const unchanged='Событие оставила без изменений. Напоминание не меняла.';
@@ -30,7 +31,7 @@ const day=86400;
 
 function scheduling(text:string){
   return (request.test(text)||move.test(text)||agreement.test(text)||/\sи\s+(?:запланируй|перенеси|добавь в календарь)\s/iu.test(text)) &&
-    !/^(?:гестия[,! ]+)?(?:пожалуйста[, ]+)?\S+\s+(?:мне\s+|нам\s+)?напоминани/iu.test(text);
+    !reminderOnly.test(text);
 }
 
 function clock(zone:string){
@@ -66,8 +67,8 @@ function availability(start:number,end:number,busy:unknown,zone:string,duration?
   return {summary,next:candidate+duration<=end?candidate:undefined};
 }
 
-function reminderAt({args}:Plan){
-  const rule=args.reminder;
+function reminderAt({args,effectiveReminder}:Plan){
+  const rule=args.reminder??effectiveReminder;
   if(!rule||typeof rule!=='object'||Array.isArray(rule))return;
   if(typeof rule.offset==='number')return Number(args.start)-rule.offset;
   if(typeof rule.at==='number')return rule.at;
@@ -121,7 +122,8 @@ export class Plans {
   reply(origin:Origin){return this.replies.get(origin)}
   blocksReminder(origin:Origin,msg:Message){
     const text=(msg.text??msg.caption??'').trim();
-    return this.replies.has(origin)||affirmative.test(text)||refusal.test(text);
+    return this.replies.has(origin)||affirmative.test(text)||refusal.test(text)||
+      scheduling(text)||cancel.test(text) && !reminderOnly.test(text);
   }
   busy(origin:Origin,msg:Message,args:Data,outcome:Result){
     if(!scheduling(msg.text?.trim()??''))return;
@@ -235,7 +237,7 @@ export class Plans {
     if(!this.current(origin))return clarify;
     const previous=this.pending.get(key);
     if(previous && (previous.proposal.expires<=now || origin.epoch!==previous.first.origin.epoch))this.pending.delete(key);
-    if('originalAt' in args || grant.epoch!==origin.epoch || !grant.calendarEnabled || msg.quote || msg.reply_to_message || !Number.isSafeInteger(msg.date) ||
+    if('originalAt' in args || 'effectiveReminder' in args || grant.epoch!==origin.epoch || !grant.calendarEnabled || msg.quote || msg.reply_to_message || !Number.isSafeInteger(msg.date) ||
        Math.abs(msg.date*1000-now)>600000)return denied;
     if(affirmative.test(text) && clean(msg)) {
       const saved=this.pending.get(key);
@@ -251,6 +253,15 @@ export class Plans {
       }
       if(authorizePlan(origin,[saved.first,current],plan)!=='allow')return clarify;
       this.pending.delete(key);
+      // Reminder rules can change independently of the calendar revision.
+      if(op==='move' && !('reminder' in args)){
+        const fresh=await io.describe(String(args.ref));
+        if(!fresh || fresh.revision!==args.revision || fresh.cancelled || fresh.fenced ||
+           !isDeepStrictEqual(fresh.effectiveReminder,saved.effectiveReminder)){
+          this.replies.set(origin,unchanged+' Уточните, пожалуйста, время напоминания.');
+          return clarify;
+        }
+      }
       return this.commit(origin,saved,io);
     }
     const booking=!clean(msg) || /(?:билет|брони|бронь|рейс)/iu.test(text) || args.kind==='flight';
@@ -271,6 +282,7 @@ export class Plans {
     const first:Evidence={origin,id:proposal.id,revision:1,original:true,at:now,
       intent:explicit?'request':agreement.test(text)?'agree':'suggest'};
     const plan:Plan={proposal,first,args:structuredClone(args),title,topic:String(existing?.topic??origin.topic)};
+    if(op==='move' && !('reminder' in args))plan.effectiveReminder=structuredClone(existing?.effectiveReminder);
     this.pending.delete(key);
     if(authorizePlan(origin,[first],proposal)==='allow')return this.commit(origin,plan,io);
     if(!booking && op!=='cancel' && first.intent!=='agree'){

@@ -19,6 +19,14 @@ const otherClass=/(?<!\p{L})(?:бизнес(?:[- ]?класс)?|премиум|�
 const children=/ребен|дет[еиья]|младен/u;
 const roundTrip=/обратно|туда[- ]обратно/u;
 
+// Only a full date (#) supplies a departure. A bare day (~) can still
+// signal a choice or a correction. Keep literal markers out of the grammar.
+function dateShape(text:string){
+  return text.replace(/[#~]/gu,'?').replace(dates,'#')
+    .replace(/(?<![\p{L}\d_.-])\d{1,2}(?:-?(?:го|е))?(?![\p{L}\d_]|\.\d)/gu,'~')
+    .replace(/(?<!\p{L})(?:года )?(?:или|либо)(?: же)?(?: лучше)?(?: на)? /gu,'или ');
+}
+
 function departure({year,day}:Fields){
   if(!year||!day)return;
   const iso=year+'-'+day;
@@ -29,13 +37,16 @@ function departure({year,day}:Fields){
 // Missing fields survive an edit. Multiple candidates clear just the affected
 // field, including short alternatives such as "18 или 19 мая".
 function details(fields:Fields,text:string,initial=false){
-  const found=[...text.matchAll(dates)].filter(m=>!initial||
-    /(?:^|\s)(?:на|вылет|вылетом|билеты|авиабилеты|рейс|перелет|или|либо) $/u.test(text.slice(0,m.index)));
+  const candidates=[...text.matchAll(dates)];
+  const found=candidates.filter(m=>!initial||
+    /(?:^|\s)(?:на|вылет|вылетом|билеты|авиабилеты|рейс|перелет|(?:или|либо)(?: же)?(?: лучше)?) $/u.test(text.slice(0,m.index)));
   if(found.length){
     const years=new Set(found.map(m=>m[1]??m[6]??m[8]).filter(Boolean));
     if(years.size)fields.year=years.size===1?[...years][0]:undefined;
     const [, ,month,day,d,m,,name]=found[0];
-    fields.day=found.length===1&&!/\d{1,2} (?:или|либо) $/u.test(text.slice(0,found[0].index))?
+    // A second date can veto a lookup even without its own flight prefix.
+    const shortChoice=/(?:~ или #|# или (?:[\p{L}\p{Pd}]+ ){0,3}~)/u.test(dateShape(text));
+    fields.day=candidates.length===1&&!shortChoice?
       [month??m??String(months.indexOf(name)+1),day??d].map(v=>v.padStart(2,'0')).join('-'):undefined;
   }
   const people=[...text.matchAll(passengers)];
@@ -53,13 +64,14 @@ function details(fields:Fields,text:string,initial=false){
 
 function route(fields:Fields,cities:City[]){
   const choices={from:[] as City[],to:[] as City[]};
+  const singleSide=cities.slice(1).every(c=>c.previous==='или'||c.previous==='либо');
   let side:'from'|'to'|undefined;
   for(const {key,term,previous} of cities){
     if(previous==='из')side='from';
     else if(previous==='в'||previous==='до')side='to';
     else if(previous!=='или'&&previous!=='либо'){
-      // A bare city can fill a single gap. A bare pair follows route order.
-      if(cities.length===1)side=fields.from&&!fields.to?'to':fields.to&&!fields.from?'from':undefined;
+      // Bare alternatives answer the same gap. A bare pair follows route order.
+      if(singleSide)side=fields.from&&!fields.to?'to':fields.to&&!fields.from?'from':undefined;
       else if(!side)side=cities[1].previous==='из'?'to':'from';
       else side=side==='from'?'to':'from';
     }
@@ -99,7 +111,9 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
   let sentence=path;
   for(const part of clauses){
     const clause=part.trim();
-    const dateOnly=/^(?:на|вылет) #(?: (?:или|либо) (?:на )?#)?(?: года)?$/u.test(clause.replace(dates,'#').replace(choicePrefix,'# '));
+    const shape=dateShape(clause);
+    const dateOnly=/^(?:на|вылет) [#~](?: или [#~])*(?: года)?$/u.test(shape)||
+      /^или [#~](?: года)?$/u.test(shape)&&/[#~](?: года)?$/u.test(dateShape(sentence));
     if(!fareDetails(clause)&&!dateOnly&&!/^через альфа[\p{Pd} ]?тр[аеэ]вел$/u.test(clause))break;
     sentence+=' '+clause;
   }
@@ -127,12 +141,24 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
 // A city mentioned in an unrelated request is never an edit.
 export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields|undefined {
   const text=normalize(input).replace(/[.!?]+$/u,'').replace(/[, ]+пожалуйста$/u,'')
-    .replace(/^(?:(?:нет|лучше|тогда|давай|поменяй|исправь|пожалуйста)[, ]+)+/u,'');
+    .replace(/^(?:(?:нет|лучше|тогда|давай|поменяй|исправь|пожалуйста)[, ]+)+/u,'')
+    .replace(/^(?:дат[ау](?: вылета)?|вылет) (не |на |(?=\d))/u,(_,prefix)=>prefix||'на ');
+  // In "не X, а Y" only Y can supply a new departure. A rejected day
+  // without a clear replacement still invalidates the old confirmation.
+  if(text.startsWith('не ')){
+    const shape=dateShape(text);
+    if(/^не (?:на )?[#~](?: года)?,? а (?:на )?#(?: года)?$/u.test(shape)){
+      const replacement=parseEdit(saved,text.split(' а ')[1],names);
+      if(replacement)return replacement;
+    }
+    if(/^не (?:на )?(?:#|~(?:,| а |$))/u.test(shape)||/^не \d{1,2}-?(?:го|е)(?!\p{L})/u.test(text))
+      return {...saved,day:undefined};
+  }
   const edit=parseEdit(saved,text,names);
   if(edit)return edit;
   // Even a malformed date correction supersedes the previous summary.
   if(/^(?:на |вылет |дата )?20\d\d (?:или|либо) /u.test(text))return {...saved,year:undefined};
-  if(/^(?:(?:на|вылет|дата) \d|\d{1,2}[./-]\d|20\d\d-|\d{1,2} (?:янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя|дек))/u.test(text))
+  if(/^(?:не )?(?:на \d|\d{1,2}[./-]\d|20\d\d-|\d{1,2} (?:янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя|дек))/u.test(text))
     return {...saved,day:undefined};
 }
 

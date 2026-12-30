@@ -16,7 +16,18 @@ const attempted=/(?:подтверждаю|подтверди|подтвержд
 const flightIntent=/(?:билет|рейс|перелет)/u;
 const seller=/(?:альфа[\p{Pd} ]?тр[аеэ]вел|alfa travel)/u;
 const cancelReply=/^(?:отмена|отмени|хватит|стоп|не надо|не нужно|уже не надо|передумал[аи]?|забудь)(?: поиск| искать)?[.!]?$/u;
-const assent=/^(?:да|подтверждаю|соглас(?:ен|на)|давай|ищи|ок|поехали)[.!]?$/u;
+const assent=/^(?:да|ага|конечно|подтверждаю|соглас(?:ен|на)|давай(?:те)?|ищи|ок|окей|ok|поехали|верно|правильно|договорились)$/u;
+const replyWord=/^(?:я|все|и|пожалуйста|искать|поищем|поиск|билеты|код|этот|вариант)$/u;
+
+// Only the exact command above can authorize a lookup. Recognize whole
+// replies here so "Да, подтверждаю" is guarded but "Да, проверь музей" is not.
+function confirmationReply(text:string){
+  const words=text.match(/[\p{L}\d]+/gu)??[];
+  const labelled=words.some(word=>/^(?:подтверждаю|код)$/u.test(word));
+  const code=labelled?/^[a-z0-9]+$/u:/^(?:[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})$/u;
+  return words.some(word=>assent.test(word)||code.test(word))&&
+    words.every(word=>assent.test(word)||replyWord.test(word)||code.test(word));
+}
 
 export class FlightDrafts {
   private drafts=new Map<string,Draft>();
@@ -43,7 +54,7 @@ export class FlightDrafts {
       else record();
       return;
     }
-    if(assent.test(text)&&[...this.drafts.values()].some(d=>d.topic===topicKey(turn))){
+    if(confirmationReply(text)&&[...this.drafts.values()].some(d=>d.topic===topicKey(turn))){
       record();
       return;
     }
@@ -62,8 +73,7 @@ export class FlightDrafts {
     if(!original&&!spokenRequest){
       // A masked city can justify a question, never a lookup or an edit.
       if(initial)record({clarify:flightQuestion(initial)?flightSummary(initial)+'. '+flightQuestion(initial):''});
-      else if(alfa||saved&&
-        (reviseFlight(saved.fields,raw.replace(/[«»“”"<>]/gu,''),names)||assent.test(text)))record();
+      else if(alfa||saved&&reviseFlight(saved.fields,raw.replace(/[«»“”"<>]/gu,''),names))record();
       return;
     }
     const fields=initial??(saved&&reviseFlight(saved.fields,raw,names));

@@ -4,7 +4,8 @@ import type {TrustedTurn} from './contracts.ts';
 import type {Research} from './research.ts';
 
 const names={'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],
-  'сочи':['city_aer','Сочи'],'москву':['city_mow','Москва'],'томска':['city_tof','Томск']} as const;
+  'сочи':['city_aer','Сочи'],'москву':['city_mow','Москва'],'москва':['city_mow','Москва'],
+  'казань':['city_kzn','Казань'],'томска':['city_tof','Томск']} as const;
 const settings:Settings={account:'test',forum:'-100111',pair:['11','22'],bot:'33',topics:{},terms:{tea:'чай'},watchRules:[]};
 const start='Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых, эконом, без багажа';
 const complete=start.replace('из Казани','из Казани в Сочи');
@@ -110,7 +111,26 @@ test('ambiguous fields stay unresolved and unrelated known fields survive each r
   expect(queries).toEqual([]);
 });
 
-for(const dates of ['18 мая 2027 либо 19 мая 2027','18 либо 19 мая 2027']){
+for(const [request,choice,known,question,fix] of [
+  [start,'Сочи или Москва','Вылет — Казань','Куда летим?','В Сочи'],
+  [start.replace('из Казани','в Сочи'),'Казань либо Москва','Прибытие — Сочи','Откуда летим?','Из Казани'],
+]){
+  test(`bare alternatives only affect the missing city: ${choice}`,async()=>{
+    const {open,reply,blocked,response}=await fixture();
+    await reply(request);
+    const edit=await open(choice);
+    expect(response(edit)).toBe(known+', Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. '+question);
+    await blocked(edit);
+    const summary=await reply(fix);
+    expect(summary).toContain(itinerary.replace('05-19','05-18'));
+    approval(summary);
+  });
+}
+
+for(const dates of ['18 мая 2027 либо 19 мая 2027','18 либо 19 мая 2027',
+  '18 мая 2027 или же 19 мая 2027','18 мая 2027 или 19-го','18 мая 2027 или 19',
+  '18 мая 2027 или лучше 19 мая','18-го либо же 19 мая 2027','18 мая 2027 либо на 19-е',
+  '18 мая 2027 года или 19-го','18 мая 2027 или может 19-го','18 мая 2027, или же 19 мая']){
   test(`initial date choice keeps the year and blocks lookup until clarified and confirmed: ${dates}`,async()=>{
     const {open,response,blocked}=await fixture();
     const first=await open(complete.replace('18 мая 2027',dates));
@@ -120,6 +140,24 @@ for(const dates of ['18 мая 2027 либо 19 мая 2027','18 либо 19 м�
     expect(response(clarified)).toContain(itinerary);
     approval(response(clarified));
     await blocked(clarified);
+  });
+}
+
+for(const correction of ['Нет, не 18, а 19 мая','Не на 18 мая, а на 19 мая, пожалуйста','Не 18-го а 19.05.2027']){
+  test(`a date replacement supersedes both pending and repeated approval: ${correction}`,async()=>{
+    const {open,reply,blocked,response,search,queries}=await fixture();
+    await reply(start);
+    const old=approval(await reply('В Сочи'));
+    const pending=await open(old);
+    const edit=await open(correction);
+    await blocked(edit);
+    await blocked(pending);
+    await blocked(await open(old));
+    expect(response(edit)).toContain(itinerary);
+    const current=approval(response(edit));
+    expect(current).not.toBe(old);
+    expect((await search(await open(current))).status).toBe('ok');
+    expect(queries).toEqual([expected]);
   });
 }
 
@@ -163,7 +201,7 @@ test('a draft expires ten minutes after creation, including a pending confirmati
 });
 
 test('a correction, cancellation or replacement wins during the final asynchronous access check',async()=>{
-  for(const edit of ['Нет, на 19 мая','Отмени поиск','Не ищи','Передумала',start.replace('Казани','Томска')]){
+  for(const edit of ['Нет, на 19 мая','Нет, не 18, а 19 мая','Отмени поиск','Не ищи','Передумала',start.replace('Казани','Томска')]){
     const {open,reply,search,research,blocked,queries}=await fixture();
     await reply(start);
     const code=approval(await reply('В Сочи'));
@@ -265,13 +303,17 @@ test('polite corrections and foreign assent cannot dispatch a model query, unrel
 
 test('invalid or ambiguous date edits revoke a complete version and retain unrelated fields',async()=>{
   const {open,reply,blocked,response}=await fixture();
-  for(const text of ['Нет, на 32 мая','Нет, на 19 мая или 20 июня','На 19.05.27','На 18 или 19 мая','Нет, на 19 мая или 20']){
+  for(const text of ['Нет, на 32 мая','Нет, на 19 мая или 20 июня','На 19.05.27','На 18 или 19 мая','Нет, на 19 мая или 20',
+    'Нет, не 18, а 19 или 20 мая','Не на 18 мая, а позже','Нет, не 18-го вечером','Поменяй дату на 19 или 20 мая',
+    'Вылет 19','Поменяй дату 5']){
     await reply(start);
     const code=approval(await reply('В Сочи'));
+    const pending=await open(code);
     const edit=await open(text);
     expect(response(edit)).toEndWith('Дата вылета?');
     expect(response(edit)).not.toContain('Подтверждаю поиск');
     await blocked(edit);
+    await blocked(pending);
     await blocked(await open(code));
     expect(await reply('На 19 мая')).toContain(itinerary);
   }

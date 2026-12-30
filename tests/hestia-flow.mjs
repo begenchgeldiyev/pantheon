@@ -1344,6 +1344,28 @@ test('Alfa: collect only the destination, revise the date and search exactly the
   await check.end('NO_REPLY');
 });
 
+test('Alfa: foreign assent and incomplete confirmations cannot search or write records',async t=>{
+  const {open,reply,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const current=confirmation(await reply('В Сочи'));
+  const code=current.split(' ').at(-1);
+  for(const [actor,text] of [[22,'Да, подтверждаю'],[22,'Ок, давай искать!'],[22,code],
+    [11,'Подтверждаю '+code],[22,'Подтверждаю, код: '+code.slice(1)]]){
+    const turn=await open(text,{actor});
+    const expense={date:'2026-12-24',currency:'RUB',amount:'5000',purpose:'билеты',category:'транспорт',completed:true,payer:String(actor)};
+    assert.equal((await turn.call('budget.add',expense)).status,'denied',text);
+    assert.ok(['denied','clarify'].includes((await turn.call('search',museum)).status),text);
+    await turn.end('NO_REPLY');
+    assert.deepEqual(queries,[],text);
+  }
+  const other=await open('Да, проверь музеи Томска',{actor:22});
+  assert.deepEqual((await other.call('budget.list',{})).data.items,[]);
+  assert.equal((await other.call('search',museum)).status,'ok');
+  await other.end('NO_REPLY');
+  await reply(current);
+  assert.deepEqual(queries,['информация Томск',sochiQuery.replace('05-19','05-18')]);
+});
+
 test('Alfa: invalid confirmations block general search and overlapping confirmations dispatch once',async t=>{
   const {open,reply,blocked,queries}=await alfaFlow(t);
   await reply(kazan);

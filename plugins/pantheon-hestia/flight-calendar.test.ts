@@ -2,7 +2,7 @@ import {expect,test} from 'bun:test';
 import {Bridge,type Settings} from './bridge.ts';
 import type {Command,TrustedTurn} from './contracts.ts';
 
-async function fixture(){
+async function fixture(offerWalk=true){
   const settings:Settings={account:'test',forum:'-100111',pair:['11','22'],bot:'33',topics:{},terms:{tea:'чай'},watchRules:[]};
   const access={...settings,epoch:1,verified:true,membershipPaused:false,ownerPaused:false,calendarEnabled:true};
   const start=Date.parse('2035-02-15T18:00:00+07:00')/1000,end=start+3600;
@@ -14,11 +14,12 @@ async function fixture(){
     if(action==='resolve')return {...access,topic:'general',open:true,current:true};
     if(action==='admit'||action==='submit'||action==='settle')return true;
     if(action==='claim')return 'claimed';
+    if(action==='event')return {...walk,topic:'general',revision:1};
     if(action!=='invoke')throw Error(String(action));
     const cmd=command as Command;
     if(cmd.op==='reminder.list')return {status:'ok',data:{items:[]}};
     writes.push(cmd);
-    if(writes.length===1)return {status:'clarify',data:{start,end:end+86400,busy:[[start,start+1800]]}};
+    if(cmd.op==='calendar.create'&&writes.length===1)return {status:'clarify',data:{start,end:end+86400,busy:[[start,start+1800]]}};
     return {status:'ok',data:{ref:'walk',revision:1}};
   },undefined,{'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],'сочи':['city_aer','Сочи']});
   await bridge.setup(settings);
@@ -38,10 +39,48 @@ async function fixture(){
   const code=bridge.flight(await admit('В Сочи'))?.clarify?.match(/Подтверждаю поиск [a-f0-9]{8}/u)?.[0];
   if(!code)throw Error('Missing flight code');
   expect((await confirm(await admit('да'))).status).toBe('denied');
-  const request=await admit('Запланируй прогулку завтра с 18:00 до 19:00 и напомни здесь за час');
-  expect((await bridge.plan(request,'calendar.create',walk,io)).status).toBe('clarify');
+  if(offerWalk){
+    const request=await admit('Запланируй прогулку завтра с 18:00 до 19:00 и напомни здесь за час');
+    expect((await bridge.plan(request,'calendar.create',walk,io)).status).toBe('clarify');
+  }
   return {bridge,admit,search,confirm,io,walk,shifted,code,writes,queries};
 }
+
+test.each(['Точно отменяем','Да, отменяем'])('only the proposed calendar cancellation can use “%s”',async text=>{
+  const {bridge,admit,search,io,code,writes,queries}=await fixture(false);
+  const args={ref:'walk',revision:1};
+  const unsolicited=await admit(text);
+  expect((await bridge.plan(unsolicited,'calendar.cancel',args,io)).status).toBe('denied');
+  expect(bridge.allowed(unsolicited,'budget.add')).toBe(false);
+  await search(unsolicited);
+
+  const request=await admit('Отмени прогулку');
+  expect(bridge.flight(request)).toBeUndefined();
+  expect((await bridge.plan(request,'calendar.cancel',args,io)).status).toBe('clarify');
+  await Bun.sleep(2); // Cancellation evidence must be newer than the question.
+  const yes=await admit(text);
+  expect((await bridge.plan(yes,'calendar.cancel',{...args,ref:'other'},io)).status).toBe('denied');
+  expect(bridge.allowed(yes,'budget.add')).toBe(false);
+  await search(yes);
+  expect((await bridge.plan(yes,'calendar.cancel',args,io)).status).toBe('ok');
+  expect(writes.map(c=>[c.op,c.args.ref])).toEqual([['calendar.cancel','walk']]);
+  expect(queries).toEqual([]);
+  await search(await admit(code));
+  expect(queries).toEqual(['авиабилеты Казань Сочи Альфа-Тревел 2027-05-18 взрослых: 2 эконом без багажа']);
+});
+
+test('a calendar cancellation cannot mask a flight cancellation in the same turn',async()=>{
+  const {bridge,admit,search,code,queries}=await fixture(false);
+  const combined=await admit('Отмени прогулку. Точно отменяем');
+  expect(bridge.allowed(combined,'calendar.cancel')).toBe(false);
+  expect(bridge.allowed(combined,'budget.add')).toBe(false);
+  await search(combined);
+  const mixed=await admit('Отмени прогулку и отмени поиск');
+  expect(bridge.allowed(mixed,'calendar.cancel')).toBe(false);
+  expect(bridge.flight(mixed)?.clarify).toBe('Поиск отменён.');
+  await search(await admit(code));
+  expect(queries).toEqual([]);
+});
 
 test('calendar assent while a flight is pending can only confirm the offered slot',async()=>{
   const {bridge,admit,search,confirm,io,walk,shifted,code,writes,queries}=await fixture();

@@ -21,6 +21,7 @@ const flightIntent=/(?:билет|рейс|перелет)/u;
 const seller=/(?:альфа[\p{Pd} ]?тр[аеэ]вел|alfa travel)/u;
 const cancelReply=/^(?:отмена|отменим?|хватит|стоп|не надо|не нужно|уже не надо|передумал[аи]?|забудь)(?: (?:этот )?поиска?| искать)?(?: (?:авиа)?билет(?:ы|ов)?)?$/u;
 const assent=/^(?:да|ага|конечно|давай(?:те)?|ок|окей|ok|хорошо|поехали|верно|правильно|договорились|подходит)(?!\p{L})/u;
+const cancellationAssent=/(?:^| )точно отменяем(?: |$)/u;
 const qualification=/(?:^| )(?:но|однако|только|если|при условии|лучше|точнее|поправка|вместо|кроме)(?: |$)/u;
 const objection=/(?:^| )(?:нет|не|против|отклоняю|передумал[аи]?)(?: |$)/u;
 const dateHint=/(?:^| )(?:на \d|20\d\d |\d{1,2}(?:$| (?:го|е|янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя|дек|\d)))/u;
@@ -65,11 +66,12 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
   if(!list&&!(payment.test(words)&&amount.test(text))&&!shoppingUpdate.test(words)&&
     !removeTicket.test(words)&&!schedule.test(words))return;
   if(objection.test(words))return 'reject';
-  let possibleApproval=approval.test(words)||version.test(words)||seller.test(words);
+  let possibleApproval=approval.test(words)||version.test(words)||seller.test(words)||cancellationAssent.test(words);
   for(const part of text.split(/[!?;]|[.,](?!\d)/u)){
     let clause=replyWords(part);
     if(!clause)continue;
-    if(schedule.test(clause))clause=replyWords(part.replace(/(?<!\d)\d{1,2}:\d\d(?!\d)/gu,' '))
+    const scheduled=schedule.test(clause);
+    if(scheduled)clause=replyWords(part.replace(/(?<!\d)\d{1,2}:\d\d(?!\d)/gu,' '))
       .replace(/(?<!\p{L})(?:завтра|послезавтра)(?!\p{L})/gu,'');
     if(constraint.test(clause)||/(?:^| )на \d/u.test(clause))return 'reject';
     if(shoppingUpdate.test(clause)){
@@ -86,6 +88,8 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
     if(list)clause=clause.replace(shopping,'').replace(/^вместо /u,'');
     if(qualification.test(clause)||[...matchedNames(names,clause)].some(m=>m.key.startsWith('city_')))return 'reject';
     const tokens=clause.split(' ');
+    // Only the leading verb belongs to the schedule. Keep scanning for a second cancellation.
+    if(scheduled&&tokens[0]==='отмени'&&!flightSubject.test(clause))tokens.shift();
     if(tokens.some(word=>field.test(word)||cancelReply.test(word)))return 'reject';
     possibleApproval||=flightSubject.test(clause.replace(removeTicket,''))||tokens.some(word=>assent.test(word)||lookup.test(word));
   }
@@ -111,7 +115,7 @@ function draftReply(words:string,names:PublicNames){
   const related=flight||detail||modifier.test(subject);
   if(qualification.test(body)||objection.test(body)||dateHint.test(body)||constraint.test(body)||
     edit.test(request)&&related)return 'reject';
-  if(approval.test(words)||version.test(words)||assent.test(words))return 'assent';
+  if(approval.test(words)||version.test(words)||assent.test(words)||cancellationAssent.test(words))return 'assent';
   if(search)return !search[1]||related?'assent':undefined;
   if(detail)return 'reject';
   if(flight)return 'assent';

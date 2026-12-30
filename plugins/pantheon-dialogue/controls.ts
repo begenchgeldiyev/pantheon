@@ -110,10 +110,11 @@ function standaloneName(arg:string,inventory:()=>Connection[]) {
   const target=arg.replace(/^на /,'');
   const quoted=target.match(/^«(.+)»$|^"(.+)"$/);
   const name=quoted?.[1]??quoted?.[2]??target;
+  if(quoted)return connectionName.test(name) && /[\p{L}\d]/u.test(name);
   if(!/^.{1,48}$/u.test(name))return false;
   const words=name.split(' ');
   const plausible=words.every(word=>/^[\p{L}\p{Nd}][\p{L}\p{M}\p{Nd}]*(?:[._+-][\p{L}\p{M}\p{Nd}]+)*\+*$/u.test(word));
-  if(plausible && (quoted || words.length===1))return true;
+  if(plausible && words.length===1)return true;
   if(!plausible && !connectionName.test(name))return false;
 
   // A configured name can start with «на» or with a shorter known name.

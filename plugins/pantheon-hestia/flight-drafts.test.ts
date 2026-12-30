@@ -505,6 +505,53 @@ test('concurrent confirmations have one winner while an independent topic remain
   expect(queries).toEqual([expected.replace('05-19','05-18'),expected.replace('05-19','05-18').replace('Казань Сочи','Томск Москва')]);
 });
 
+test('purchases and shopping from either participant preserve an already admitted confirmation',async()=>{
+  const {bridge,open,reply,search,queries}=await fixture();
+  await reply(start);
+  const pending=await open(approval(await reply('В Сочи')));
+  for(const from of [{id:11,is_bot:false},{id:22,is_bot:false}]){
+    for(const [text,op] of [
+      ['Подарил 800 рублей на билет','budget.correct'],
+      ['Уточняю, я подарила только 500,25 ₽','budget.correct'],
+      ['12 июня за кофе заплатила 90 ₽','budget.add'],
+      ['24.12.2026 купили чай за 350 ₽','budget.add'],
+      ['Вместо супа салат. Что в итоге купить?','shopping.list'],
+      ['Вместо риса гречка. Составь список покупок','shopping.list'],
+      ['Покажи список покупок','shopping.list'],
+    ]){
+      const other=await open(text,{from});
+      expect(bridge.flight(other)).toBeUndefined();
+      expect(bridge.allowed(other,op)).toBeTrue();
+    }
+  }
+  expect((await search(pending)).status).toBe('ok');
+  expect(queries).toEqual([expected.replace('05-19','05-18')]);
+});
+
+test('a shopping or payment clause cannot disguise a flight reply',async()=>{
+  const {bridge,open,reply,blocked,search,queries}=await fixture();
+  await reply(start);
+  const code=approval(await reply('В Сочи'));
+  const other={from:{id:22,is_bot:false}};
+  for(const text of [code+'. Что купить?', 'Да, ищи в Сочи. Что купить?', 'Отмени поиск. Что купить?',
+    'Вместо Сочи в Москву. Что купить?', 'На 19 мая. Заплатил 200 ₽ за обед',
+    'Подарил 800 ₽ на билет, подтверждаю маршрут', 'Подарил 800 ₽ на билет. Нет, с багажом',
+    'Что купить? Да, ищи в Сочи', 'Купил билет за 100 ₽, подтверждаю']){
+    const mixed=await open(text,other);
+    await blocked(mixed);
+    expect(bridge.allowed(mixed,'budget.add')).toBeFalse();
+  }
+  await blocked(await open('«На 19 мая». Что купить?'));
+  expect((await search(await open(code))).status).toBe('ok');
+  expect(queries).toEqual([expected.replace('05-19','05-18')]);
+  for(const text of ['Что купить? Нет, на 19 мая','Да, но трое взрослых. Подарил 700 ₽ на билет']){
+    await reply(start);
+    const pending=await open(approval(await reply('В Сочи')));
+    await blocked(await open(text));
+    await blocked(pending);
+  }
+});
+
 test('one-shot lookup keeps an explicit independent trip and unrelated operations still work mid-draft',async()=>{
   const {bridge,open,reply,search,calls,queries}=await fixture();
   await reply(start);

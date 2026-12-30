@@ -1368,6 +1368,34 @@ test('Alfa: collect only the destination, revise the date and search exactly the
   await check.end('NO_REPLY');
 });
 
+test('Alfa: a ticket gift, shopping list and dated purchase preserve the pending flight proposal',async t=>{
+  const {open,reply,queries}=await alfaFlow(t);
+  async function run(text,op,args,actor=11){
+    const turn=await open(text,{actor});
+    const result=await turn.call(op,args);
+    assert.equal(result.status,'ok',text);
+    await turn.end('NO_REPLY');
+    return result.data;
+  }
+  const expense={date:'2026-12-24',currency:'RUB',completed:true};
+  const {ref,revision}=await run('Я купил второй билет за 1200 ₽','budget.add',
+    {...expense,amount:'1200',purpose:'билет',category:'кино',payer:'22'},22);
+  await reply(kazan);
+  const original=confirmation(await reply('В Сочи'));
+  await run('Я подарила Ивану 1200 ₽ на его билет','budget.correct',{ref,revision,gift:{from:'11',amount:'1200'}});
+  const list=await run('Вместо пасты омлет из яиц, зелень по желанию. Что купить?','shopping.list',
+    {ingredients:[{name:'яйца'},{name:'зелень',optional:true}]});
+  assert.deepEqual(list,{required:[{name:'яйца'}],optional:[{name:'зелень'}]});
+  await run('24 декабря 2026 за сыр заплатил 150 ₽','budget.add',
+    {...expense,amount:'150',purpose:'сыр',category:'еда',payer:'11'});
+  assert.deepEqual(queries,[]);
+  await reply(original);
+  assert.deepEqual(queries,[sochiQuery.replace('05-19','05-18')]);
+  const totals=await run('Какой вклад каждого?','budget.totals',{});
+  assert.deepEqual(totals.payers,{'11':15000,'22':120000});
+  assert.deepEqual(totals.contributions,{'11':135000,'22':0});
+});
+
 test('Alfa: foreign replies and incomplete confirmations cannot search or write records',async t=>{
   const {open,reply,blocked,queries}=await alfaFlow(t);
   await reply(kazan);

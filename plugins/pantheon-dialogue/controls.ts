@@ -166,8 +166,15 @@ function named(rows:Connection[],arg:string) {
 
 function selection(arg:string) {
   const effort=arg.match(/(?:^| )(high|medium|low)$/);
-  const choice=(effort?arg.slice(0,effort.index):arg).replace(/^astra 6\.3$/,'gpt-6.3-astra');
-  return {choice,effort:effort?.[1]};
+  const target=effort?arg.slice(0,effort.index):arg;
+  const choice=target.replace(/^astra 6\.3$/,'gpt-6.3-astra');
+  return {target,choice,effort:effort?.[1]};
+}
+
+function conflictsWithName(rows:Connection[],arg:string) {
+  const {target,choice}=selection(arg);
+  // Neither stripping an effort nor expanding a model alias may hide a connection.
+  return [arg,target].some(name=>name!==choice && named(rows,name).length>0);
 }
 
 function recognized(op:string,arg:string,inventory:()=>Connection[]) {
@@ -176,7 +183,8 @@ function recognized(op:string,arg:string,inventory:()=>Connection[]) {
   try {
     if(op==='clarify')return standaloneName(choice,inventory);
     const rows=validate(inventory());
-    return named(rows,choice).length>0 || (op==='switch' && rows.some(r=>r.models.some(m=>equal(m.model,choice))));
+    return named(rows,choice).length>0 || (op==='switch' &&
+      (conflictsWithName(rows,arg) || rows.some(r=>r.models.some(m=>equal(m.model,choice)))));
   } catch {return false;}
 }
 
@@ -216,6 +224,7 @@ export class Controls {
       s.seen=[...s.seen.slice(-127),key];
       publish(this.file,s);
       if(op==='clarify')return 'Уточни название или ID подключения из списка «Подписки». Не отправляй ключ в чат.';
+      if(intent.bare && op==='switch' && conflictsWithName(rows,arg))return unknown;
       const label=(p:Profile)=>rows.find(r=>r.id===p.connectionId && r.generation===p.generation)?.name??'подключение недоступно';
       const describe=(p:Profile)=>`${label(p)} · ${p.model} · ${p.effort}`;
       if(op==='models') {

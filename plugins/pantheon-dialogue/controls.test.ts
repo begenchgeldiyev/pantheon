@@ -73,6 +73,31 @@ test('complete names, IDs and model choices retain tracking and verified switchi
   } finally {f.cleanup();}
 });
 
+test('bare use clarifies configured names that also parse as effort or model choices',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    const before=f.read();
+    f.rows[1].name='Nova High';
+    expect(await f.run('Используй Nova High')).toContain('Уточни');
+    f.rows[2].name='Nova';
+    expect(await f.run('Используй Nova High')).toContain('Уточни');
+    f.rows.reverse();
+    expect(await f.run('Используй Nova High')).toContain('Уточни');
+    f.rows[0].name='Astra 6.3';
+    expect(await f.run('Используй Astra 6.3')).toContain('Уточни');
+    expect(await f.run('Используй Astra 6.3 medium')).toContain('Уточни');
+    expect(f.read().profiles).toEqual(before.profiles);
+    expect(f.read().revision).toBe(before.revision);
+    expect(calls).toBe(0);
+
+    await f.run('Используй Nova medium');
+    expect(f.read().profiles.main).toMatchObject({connectionId:'id2',effort:'medium'});
+    await f.run('Используй high');
+    expect(f.read().profiles.main).toMatchObject({connectionId:'id2',effort:'high'});
+    expect(calls).toBe(4);
+  } finally {f.cleanup();}
+});
+
 test('disconnected and explicit unknown subscriptions get guidance without selecting a model',async()=>{
   let calls=0; const f=fixture(()=>calls++);
   try {

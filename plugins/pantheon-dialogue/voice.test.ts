@@ -78,8 +78,10 @@ function fixture(account = 'personal') {
     const result = await send(text, id);
     expect(result?.handled).toBe(true);
     expect(result?.text).toBeTruthy();
-    expect(await reply(result!.text!, id)).toBeUndefined();
-    return result!.text!;
+    const formatted = await reply(result!.text!, id);
+    if (!formatted) return result!.text!;
+    expect(formatted.text).toBeTruthy();
+    return formatted.text!;
   }
   return { ok, audio, calls, notes, send, reply, plain, restart, inbound,
     get dispatch() { return dispatch; }, get format() { return format; },
@@ -128,25 +130,47 @@ test('one-shot requests select body, Reply or last answer only for their own ID'
   expect(await f.plain(once, 1)).toContain('Пришли текст');
   const words = 'раз\nдва  три';
   await f.reply(words, 2);
-  expect(await f.send(once, 3)).toEqual({ handled: true, text: words });
+  const last = await f.send(once, 3);
+  expect(last?.handled).toBe(true);
+  expect(last?.text).not.toContain(words);
   expect(await f.reply('другое', 4)).toBeUndefined();
-  expect(await f.reply(words, 3)).toEqual(f.audio);
+  expect(await f.reply(last!.text!, 3)).toEqual(f.audio);
   const target = { message_id: 25, chat: { type: 'private', id: 123 }, from: { id: 999, is_bot: true }, text: voice };
   const extra = { reply_to_message: target };
-  expect(await f.send(once, 5, extra)).toEqual({ handled: true, text: voice });
-  expect(await f.reply(voice, 5)).toEqual(f.audio);
+  const selected = await f.send(once, 5, extra);
+  expect(selected?.text).not.toContain(voice);
+  expect(await f.reply(selected!.text!, 5)).toEqual(f.audio);
   expect(await f.send(voice, 6, extra)).toBeUndefined();
   expect((await f.send(once, 7, { reply_to_message: { ...target, text: undefined } }))?.text).toContain('Пришли текст');
   expect((await f.send(once, 8, { reply_to_message: { ...target, chat: { type: 'supergroup', id: -123 } } }))?.text).toContain('Пришли текст');
   const body = 'Начало\n' + 'слово '.repeat(1000) + '\nконец.';
   const request = once + ': ' + body;
-  expect(await Promise.all([f.send(request, 9), f.send(request, 9)])).toEqual([{ handled: true, text: body }, { handled: true }]);
-  expect(await Promise.all([f.reply(body, 9), f.reply(body, 9)])).toEqual([f.audio, undefined]);
+  const [first, duplicate] = await Promise.all([f.send(request, 9), f.send(request, 9)]);
+  expect(duplicate).toEqual({ handled: true });
+  expect(first?.text).not.toContain(body);
+  expect(await Promise.all([f.reply(first!.text!, 9), f.reply(first!.text!, 9)])).toEqual([f.audio, undefined]);
   expect(f.calls.map(c => c.text)).toEqual([words, voice, body]);
   expect(await f.plain(status, 10)).toContain('текстом');
   f.restart();
   expect(await f.send(request, 9)).toEqual({ handled: true });
   expect(await f.reply('следующий ответ', 11)).toBeUndefined();
+});
+
+test('selected words bypass normalization once, while genuine silence stays silent', async () => {
+  const f = fixture();
+  const words = 'Точный ответ.\nHEARTBEAT_OK';
+  await f.reply(words, undefined, 'agent:seneca:main');
+  const first = await f.send(once + ': NO_REPLY', 1);
+  const second = await f.send(once + ': HEARTBEAT_OK', 2);
+  expect(readFileSync(join(stateDir, 'personal.123.json'), 'utf8')).not.toContain('HEARTBEAT_OK');
+  for (const text of ['NO_REPLY', 'REPLY_SKIP', 'ANNOUNCE_SKIP', 'HEARTBEAT_OK'])
+    expect(await f.reply(text, 1)).toBeUndefined();
+  expect(await f.reply(second!.text!, 2)).toEqual(f.audio);
+  expect(await f.reply(first!.text!, 1)).toEqual(f.audio);
+  expect(await f.reply(first!.text!, 1)).toBeUndefined();
+  expect(await f.plain(replay, 3)).toBe(words);
+  expect(f.calls.map(c => c.text)).toEqual(['HEARTBEAT_OK', 'NO_REPLY']);
+  expect(await f.plain(status, 4)).toContain('текстом');
 });
 
 test('only trusted current original owner instructions can choose a format', async () => {

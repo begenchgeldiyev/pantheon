@@ -5,13 +5,16 @@ import { promisify } from 'node:util';
 import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugin-sdk/plugin-entry';
 import { Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
-import { formatVoice, voiceCommand, type Reply, type Speech } from './voice.ts';
+import { formatVoice, voiceCommand, type Reply, type Selection, type Speech } from './voice.ts';
 
 const replyFormat = Symbol.for('pantheon.telegram.reply-format');
 const origin = Symbol.for('pantheon.telegram.origin');
 const callback = Symbol.for('pantheon.telegram.callback');
 
 const route = 'agent:zeus:main';
+// Native normalization interprets silence tokens before the reply hook runs.
+// Keep selected words out of that path and leave a safe notice if the hook is absent.
+const formatUnavailable = 'Не удалось подготовить ответ в выбранном формате.';
 const unavailable = 'Лимиты сейчас недоступны.';
 const commands = new Set(['лимиты', 'лимиьы', 'лимиы', 'kbvbns', '/limits']);
 type Context = { senderId?: string; sessionKey?: string; messageId?: string; accountId?: string;
@@ -69,7 +72,7 @@ function formatLimits(raw: string) {
 }
 
 export class Dialogue {
-  private readonly recent = new Map<string, 'plain' | 'once'>();
+  private readonly recent = new Map<string, 'plain' | Selection>();
   private lastAnswer?: string;
   private readonly notes?: Notes;
   private currentOwner = '';
@@ -91,8 +94,8 @@ export class Dialogue {
     return owner;
   }
 
-  private remember(key: string, once = false) {
-    this.recent.set(key, once ? 'once' : 'plain');
+  private remember(key: string, selection?: Selection) {
+    this.recent.set(key, selection ?? 'plain');
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!);
   }
 
@@ -102,11 +105,15 @@ export class Dialogue {
         ![route, 'agent:main:main', 'agent:seneca:main'].includes(session) ||
         !text.trim() || /^(?:NO_REPLY|REPLY_SKIP|ANNOUNCE_SKIP|HEARTBEAT_OK)$/.test(text.trim())) return;
     const key = session === route && messageId ? chat + ':' + messageId : undefined;
-    const kind = key && this.recent.get(key);
-    if (kind === 'plain') return;
-    if (kind === 'once' && key) this.remember(key);
-    else this.lastAnswer = text.length <= 65536 ? text : undefined;
-    const result = await formatVoice(reply, kind === 'once', this.speech);
+    const selection = key && this.recent.get(key);
+    if (selection === 'plain') return;
+    if (selection && key) {
+      if (!text.endsWith(formatUnavailable)) return;
+      this.remember(key);
+      if (selection.mode === 'text') return { text: selection.text };
+      reply = { ...reply, text: selection.text };
+    } else this.lastAnswer = text.length <= 65536 ? text : undefined;
+    const result = await formatVoice(reply, !!selection, this.speech);
     if (chat === this.identity()) return result;
   }
 
@@ -136,8 +143,9 @@ export class Dialogue {
         String(source.message?.message_id) === event.messageId;
       const request = trusted && voiceCommand(source, owner, this.lastAnswer);
       if (request) {
-        this.remember(key, request.once);
-        return request.text ? { handled: true, text: request.text } : { handled: true };
+        this.remember(key, request.selection);
+        const text = request.selection ? formatUnavailable : request.text;
+        return text ? { handled: true, text } : { handled: true };
       }
       const controls = installedControls(this.account + ':' + owner);
       if (controls) {

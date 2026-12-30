@@ -7,6 +7,8 @@ import { originalCommand, publish, readPrivate, type Origin } from './controls.t
 export type Reply = { account: string; chat: string; session: string; messageId?: string; text: string };
 export type Speech = (reply: Reply) => ReturnType<OpenClawPluginApi['runtime']['tts']['textToSpeech']>;
 type Mode = 'text' | 'voice';
+export type Selection = { mode: Mode; text: string };
+type Request = { text?: string; selection?: Selection };
 type Preference = { mode: Mode; seen: string[] };
 const missing = 'Пришли текст после двоеточия или ответь на сообщение с текстом.';
 const unavailable = 'Не удалось проверить настройку формата ответов.';
@@ -36,7 +38,7 @@ function preference(account: string, owner: string, id?: string, change?: Mode) 
   return state.mode;
 }
 
-function intent(source: Origin, owner: string, last?: string): { text?: string; once?: boolean; change?: Mode } | undefined {
+function intent(source: Origin, owner: string, last?: string): (Request & { change?: Mode }) | undefined {
   // Only one-shot speech may be requested via Reply. Validate the current
   // instruction separately and never parse the target as a command.
   const { reply_to_message: reply, ...current } = source.message;
@@ -53,7 +55,7 @@ function intent(source: Origin, owner: string, last?: string): { text?: string; 
       if (target.chat?.type === 'private' && String(target.chat.id) === owner && target.message_thread_id === undefined && !target.is_topic_message)
         text = target.text ?? (typeof target.caption === 'string' ? target.caption : undefined);
     }
-    return typeof text === 'string' && text.trim() ? { text, once: true } : { text: missing };
+    return typeof text === 'string' && text.trim() ? { selection: { mode: 'voice', text } } : { text: missing };
   }
   if (reply !== undefined) return;
   const command = raw.trim().toLowerCase().replace(/[.!?]+$/, '').replace(/\s+/g, ' ');
@@ -62,16 +64,16 @@ function intent(source: Origin, owner: string, last?: string): { text?: string; 
     return { change: 'text' };
   if (/^какой (?:сейчас )?режим ответов(?: (?:сейчас )?выбран)?$/.test(command)) return {};
   if (/^(?:теперь )?эти же слова текстом$/.test(command))
-    return { text: last ?? 'Нет предыдущего ответа в памяти. Пришли нужное сообщение.' };
+    return last ? { selection: { mode: 'text', text: last } } : { text: 'Нет предыдущего ответа в памяти. Пришли нужное сообщение.' };
 }
 
-export function voiceCommand(source: Origin, owner: string, last?: string): { text?: string; once?: boolean } | undefined {
+export function voiceCommand(source: Origin, owner: string, last?: string): Request | undefined {
   const request = intent(source, owner, last);
   if (!request) return;
   try {
     const mode = preference(source.account, owner, String(source.message.message_id), request.change);
     if (!mode) return {};
-    if (request.text) return { text: request.text, once: request.once };
+    if (request.text || request.selection) return request;
     return { text: mode === 'voice' ? 'Выбран режим ответов голосом.' : 'Выбран режим ответов текстом.' };
   } catch { return { text: unavailable }; }
 }

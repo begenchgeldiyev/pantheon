@@ -936,7 +936,7 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
   const source={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceTool:'sessions_send',sourceChannel:'telegram'};
   const tool=createMessageTool({config:cfg,agentId:'seneca',agentSessionKey:session,
     senderIsOwner:true,inputProvenance:source,workspaceDir:home});
-  const args={action:'send',channel:'telegram',target:'123',message:'От Сенеки.'};
+  const args={action:'send',channel:'telegram',target:'123',message:'От Сенеки.\nHEARTBEAT_OK'};
   const result=await tool.execute('fixture',args);
   assert.equal(result.details.ok,true,JSON.stringify(result));
   const sent=attempts.at(-1);
@@ -956,6 +956,27 @@ test('owner reply format uses native Telegram shortcuts and final delivery witho
   assert.equal(silent(params),true);
   assert.equal(continuation(params),null);
   assert.equal((await reply(2011,'Теперь эти же слова текстом')).text,args.message);
+  let id=2012;
+  for(const text of ['HEARTBEAT_OK','NO_REPLY','Первая строка\nHEARTBEAT_OK','Обычный текст']){
+    for(const viaReply of [true,false]){
+      for(const fail of [false,true]){
+        failed=fail;
+        const calls=speech.length,submissions=attempts.length;
+        const payload=viaReply?await reply(id++,request,undefined,{reply_to_message:{...target,text}}):
+          await reply(id++,request+': '+text);
+        assert.deepEqual(speech.slice(calls).map(input=>input.text),[text]);
+        assert.equal(attempts.length,submissions+1);
+        if(failed){
+          assert.ok(payload.text.startsWith(text+'\n'));
+          assert.match(payload.text,/не удалось/i);
+        }else assert.equal(payload.mediaUrl,audioPath);
+      }
+    }
+  }
+  failed=false;
+  assert.deepEqual(generated,[2002,2006]);
+  assert.equal((await reply(id++,'Теперь эти же слова текстом')).text,args.message);
+  assert.equal((await reply(id++,'И ещё раз')).mediaUrl,audioPath);
   uncertain=true;
   const count=attempts.length;
   await assert.rejects(tool.execute('uncertain',{...args,message:'Ещё один ответ.'}),/submission unknown/);

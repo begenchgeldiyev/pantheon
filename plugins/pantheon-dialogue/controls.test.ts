@@ -25,6 +25,161 @@ function fixture(t:()=>void = ()=>{}) {
   return {run,read,rows,prompts,owner,make,file,restart(){controls=make();},cleanup(){rmSync(dir,{recursive:true});}};
 }
 
+for(const state of ['ready','locked','blocked','switching']) {
+  test(`ordinary requests and partial control targets pass through when ${state}`,async()=>{
+    let calls=0; const f=fixture(()=>calls++);
+    try {
+      if(state==='locked')writeFileSync(f.file+'.lock','');
+      if(state==='blocked'||state==='switching')writeFileSync(f.file,JSON.stringify({...f.read(),[state]:true}));
+      const before=readFileSync(f.file,'utf8');
+      for(const text of [
+        'Верни встречу на 15:00','Купил билеты, добавь в календарь','Используй то же время',
+        'Я купил кофе','Верни Kimi в список гостей','Купил OpenCode Go и билеты',
+        'Используй GPT Personal для письма','Используй Astra 6.3 medium для отчёта',
+        'Купил подписку на журнал, добавь в расходы','Я купил подписку Nova и запиши в расходы',
+        'Купил подписку на журнал запиши расход','Используй подписку Kimi при составлении отчёта',
+        'Верни подписку Kimi после отпуска','Верни подписку Kimi завтра',
+        'Используй подписку gpt-6.3-astra завтра','Используй подписку на Astra 6.3 for work',
+        'Используй подписку medium завтра','Используй подписку на low for work',
+        'Купил подписку на «Мой новый тариф» запиши расход',
+        'Купил подписку «+»','Используй подписку на "Кино + Спорт" для отчёта',
+        'Верни подписку Kimi. Напомни завтра.','Используй подписку GPT Team для отчёта',
+        'КУПИЛ ПОДПИСКУ NOVA И БИЛЕТЫ','Купил подписку Nova\nНапомни',
+        'Купил подписку на яндекс плюс и ещё одну','Верни подписку Nova в список',
+        'Используй подписку на Nova для отчёта','Купил подписку Nova. Запиши',
+      ])expect(await f.run(text),text).toBeUndefined();
+      expect(readFileSync(f.file,'utf8')).toBe(before);
+      expect(f.prompts).toEqual([]);
+      expect(calls).toBe(0);
+    } finally {f.cleanup();}
+  });
+}
+
+test('complete names, IDs and model choices retain tracking and verified switching',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    expect(await f.run('Купил OpenCode Go')).toContain('OpenCode Go');
+    expect(await f.run('Я купил id3')).toContain('OpenCode Go');
+    expect(f.read().tracking.id3).toBeUndefined();
+    await f.run('Верни id3');
+    expect(f.read().tracking.id3).toBe('tracked');
+    f.rows[2].models[0].model='kimi';
+    expect(await f.run('Купил Kimi')).toContain('Kimi Pro');
+    expect(await f.run('Верни Kimi')).toContain('Kimi Pro: в лимитах');
+    expect(await f.run('Используй Kimi')).toContain('Уточни');
+    expect(calls).toBe(0);
+    await f.run('Используй id1');
+    expect(f.read().profiles.main.connectionId).toBe('id1');
+    f.rows[1].models.push({...f.rows[1].models[0],model:'demo-model',route:'pantheon-demo'});
+    await f.run('Используй demo-model');
+    expect(f.read().profiles.main.model).toBe('demo-model');
+    await f.run('Используй Astra 6.3 medium');
+    expect(f.read().profiles.main).toMatchObject({connectionId:'id1',model:'gpt-6.3-astra',effort:'medium'});
+    expect(calls).toBe(6);
+  } finally {f.cleanup();}
+});
+
+test('bare use clarifies configured names that also parse as effort or model choices',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    const before=f.read();
+    const others=f.rows.splice(2);
+    f.rows[1].name='Nova High.';
+    expect(await f.run('Используй Nova High.')).toContain('Уточни');
+    f.rows.push(...others);
+    f.rows[1].name='Nova High';
+    expect(await f.run('Используй Nova High')).toContain('Уточни');
+    f.rows[2].name='Nova';
+    expect(await f.run('Используй Nova High')).toContain('Уточни');
+    f.rows.reverse();
+    expect(await f.run('Используй Nova High')).toContain('Уточни');
+    f.rows[2].name='Nova High.';
+    expect(await f.run('Используй Nova High.')).toContain('Уточни');
+    f.rows[0].name='Astra 6.3';
+    expect(await f.run('Используй Astra 6.3')).toContain('Уточни');
+    expect(await f.run('Используй Astra 6.3 medium')).toContain('Уточни');
+    f.rows[0].name='gpt-6.3-astra';
+    f.rows[0].models[0].model='demo-model';
+    expect(await f.run('Используй Astra 6.3 high')).toContain('Уточни');
+    expect(f.read().profiles).toEqual(before.profiles);
+    expect(f.read().revision).toBe(before.revision);
+    expect(calls).toBe(0);
+
+    await f.run('Используй Nova medium');
+    expect(f.read().profiles.main).toMatchObject({connectionId:'id2',effort:'medium'});
+    await f.run('Используй high');
+    expect(f.read().profiles.main).toMatchObject({connectionId:'id2',effort:'high'});
+    expect(calls).toBe(4);
+  } finally {f.cleanup();}
+});
+
+test('disconnected and explicit unknown subscriptions get guidance without selecting a model',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    f.rows.splice(2);
+    const before=f.read();
+    for(const text of ['Купил OpenCode Go','Верни Kimi','Я купил подписку Nova',
+      'Верни подписку Nova','Используй подписку gpt-6.3-astra','Используй подписку medium',
+      'Используй подписку на Astra 6.3',
+      'Купил подписку nova pro plus!','Я купил подписку Яндекс Плюс','Верни подписку',
+      'Купил подписку на «Мой новый тариф»','Используй подписку 星云',
+      'Купил подписку «Кино + Спорт»','Используй подписку на "Кино + Спорт"',
+      'Купил подписку «İstanbul»','Купил подписку на "İstanbul + Spor"','Верни подписку '+'İ'.repeat(48),
+      'купил подписку яндекс плюс','Купил подписку на Nova','я купил подписку на яндекс плюс']) {
+      const reply=await f.run(text);
+      expect(reply,text).toMatch(/подключ|подписк|авторизац/i);
+      expect(reply).not.toMatch(/(?:пришли|введи|укажи) (?:ключ|токен|пароль)/i);
+    }
+    expect(f.read().profiles).toEqual(before.profiles);
+    expect(f.read().revision).toBe(before.revision);
+    expect(f.prompts).toEqual([]);
+    expect(calls).toBe(0);
+  } finally {f.cleanup();}
+});
+
+test('explicit subscriptions accept the whole configured name even when a shorter name matches',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    f.rows[1].name='Astra 6.3 for work';
+    f.rows[2].name='İstanbul + Spor';
+    f.rows[3].name='GPT Team для работы';
+    const before=f.read();
+    expect(await f.run('Используй подписку GPT Team')).toContain('Уточни');
+    expect(await f.run('Используй подписку на GPT Team для работы')).toContain('Уточни');
+    expect(await f.run('Используй подписку на Astra 6.3 for work')).toContain('Уточни');
+    expect(await f.run('Купил подписку НА İSTANBUL + SPOR')).toContain('Уточни');
+    const after=readFileSync(f.file,'utf8');
+    expect(await f.run('Используй подписку GPT Team for work')).toBeUndefined();
+    expect(await f.run('Используй подписку на GPT Team для работы завтра')).toBeUndefined();
+    expect(readFileSync(f.file,'utf8')).toBe(after);
+    expect(f.read().profiles).toEqual(before.profiles);
+    expect(f.read().revision).toBe(before.revision);
+    expect(f.prompts).toEqual([]);
+    expect(calls).toBe(0);
+  } finally {f.cleanup();}
+});
+
+test('a configured subscription name can start with the optional preposition на',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    f.rows[2].name='На связи';
+    f.rows[3].name='На связи без границ';
+    const before=f.read();
+    for(const text of ['Купил подписку На связи без границ','Верни подписку на На связи без границ',
+      'Используй подписку «На связи без границ»','Купил подписку на "На связи без границ"'])
+      expect(await f.run(text),text).toContain('Уточни');
+    const after=readFileSync(f.file,'utf8');
+    for(const text of ['Верни подписку На связи завтра','Купил подписку На связи без границ завтра',
+      'Используй подписку на На связи без границ завтра'])
+      expect(await f.run(text),text).toBeUndefined();
+    expect(readFileSync(f.file,'utf8')).toBe(after);
+    expect(f.read().profiles).toEqual(before.profiles);
+    expect(f.read().revision).toBe(before.revision);
+    expect(f.prompts).toEqual([]);
+    expect(calls).toBe(0);
+  } finally {f.cleanup();}
+});
+
 test('explicit Hestia override survives common change, reserve in use',async()=>{
   const f=fixture();
   try {
@@ -119,6 +274,7 @@ test('agent and household switches verify exact connection and roll back failed 
     expect(f.prompts).toHaveLength(0);
     f.rows[2].name='GPT Team';
     expect(await f.run('Используй GPT Team')).toContain('Уточни');
+    expect(f.read().profiles.main.connectionId).toBe('id1');
   } finally {f.cleanup();}
 });
 

@@ -35,6 +35,8 @@ type State = { version:1; revision:number; profiles:Record<Agent,Profile>; block
 type Adapter = (op:'verify'|'remove', subject:Partial<Profile>)=>Promise<boolean>;
 const token = () => randomBytes(16).toString('hex');
 const initial = ['GPT Team','GPT Personal','Kimi Pro'];
+const documentedConnections = [...initial,'Kimi','OpenCode Go'];
+const modelAliases = new Map([['astra 6.3','gpt-6.3-astra']]);
 const unknown = 'Уточни подключение, модель и уровень усилий. Проверь «Подписки» и «Модели».';
 const failed = 'Переключить не удалось. Сохранены предыдущие настройки.';
 const unavailable = 'Управление временно недоступно. Проверь «Модели» и «Подписки» перед повтором.';
@@ -47,6 +49,7 @@ function usage(s:State,id:string) {
 }
 const equal = (a:string,b:string) => a.toLowerCase()===b.toLowerCase();
 const identifier = (s:string) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(s) && !Object.hasOwn(Object.prototype,s);
+const connectionName = /^[\p{L}\d ._+-]{1,48}$/u;
 
 function readPrivate(file:string) {
   const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
@@ -71,7 +74,7 @@ function publish(file:string,s:State) {
 function validate(rows:Connection[]) {
   const ids=new Set(), aliases=new Set();
   for (const row of rows) {
-    if (!identifier(row.id) || !identifier(row.generation) || ids.has(row.id) || !/^[\p{L}\d ._+-]{1,48}$/u.test(row.name)) throw Error();
+    if (!identifier(row.id) || !identifier(row.generation) || ids.has(row.id) || !connectionName.test(row.name)) throw Error();
     ids.add(row.id);
     for (const m of row.models) {
       if (!identifier(m.provider) || !identifier(m.model) || !/^pantheon-[a-z0-9.-]{1,90}$/.test(m.route) || aliases.has(m.route)) throw Error();
@@ -104,30 +107,101 @@ function report(s:State,rows:Connection[],raw:string) {
   return lines;
 }
 
+const normalize = (text:string) => text.trim().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
+
+function standaloneName(arg:string,inventory:()=>Connection[]) {
+  const target=arg.replace(/^на /i,'');
+  const quoted=target.match(/^«(.+)»$|^"(.+)"$/);
+  const name=quoted?.[1]??quoted?.[2]??target;
+  if(quoted)return connectionName.test(name) && /[\p{L}\d]/u.test(name);
+  if(!/^.{1,48}$/u.test(name))return false;
+  const words=name.split(' ');
+  const plausible=words.every(word=>/^[\p{L}\p{Nd}][\p{L}\p{M}\p{Nd}]*(?:[._+-][\p{L}\p{M}\p{Nd}]+)*\+*$/u.test(word));
+  if(plausible && words.length===1)return true;
+  if(!plausible && !connectionName.test(name))return false;
+
+  // A configured name can start with «на» or with a shorter known name.
+  const rows=validate(inventory());
+  const models=new Set(rows.flatMap(r=>r.models.map(m=>m.model.toLowerCase())));
+  for(const [alias,model] of modelAliases)if(models.has(model))models.add(alias);
+  const known=[...documentedConnections,...rows.flatMap(r=>[r.name,r.id]),...models,'high','medium','low']
+    .map(label=>normalize(label).toLowerCase());
+  const candidates=[arg.toLowerCase(),name.toLowerCase()];
+  if(known.some(label=>candidates.includes(label)))return true;
+  if(!plausible || known.some(label=>candidates.some(value=>value.startsWith(label+' '))))return false;
+  return words.length===2 || /^[\p{Script=Latin}\p{M}\d ._+-]+$/u.test(name);
+}
+
 function parse(text:string) {
-  const cmd=text.trim().toLowerCase().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
+  const input=normalize(text);
+  const cmd=input.toLowerCase();
   if (/^(лимиты|лимиьы|лимиы|kbvbns|\/limits|покажи лимиты)$/.test(cmd)) return {op:'limits',arg:''};
   if (/^(подписки|\/subscriptions|покажи подписки)$/.test(cmd)) return {op:'subscriptions',arg:''};
   if (/^(модели|\/models|покажи модели)$/.test(cmd)) return {op:'models',arg:''};
   if (/^(?:покажи )?лимиты гестии$/.test(cmd))return {op:'sharedLimits',arg:''};
   if (/^(пауза гестии|приостанови гестию|возобнови гестию|отключи календарь гестии|включи календарь гестии)$/.test(cmd))return {op:'permission',arg:cmd};
+  const bare=input.match(/^(верни|(?:я )?купил|используй) (.+)$/i);
+  if(bare) {
+    // Lowercasing can change a label's characters and length (İ → i + combining dot).
+    const subscription=bare[2].match(/^подписку(?: (.+))?$/i);
+    if(subscription) {
+      if(/[\r\n\u2028\u2029]/.test(text.trim()))return;
+      return {op:'clarify',arg:subscription[1]??'',bare:true};
+    }
+    const verb=bare[1].toLowerCase();
+    const op=verb==='верни'?'track':verb==='используй'?'switch':'buy';
+    return {op,arg:bare[2].toLowerCase(),cmd,bare:true};
+  }
   for (const [op,re] of [
     ['shared',/^(?:переведи гестию на|пусть гестия работает через) (.+)$/],
     ['reserves',/^резерв гестии: (.+)$/],
     ['catalog',/^(?:какие модели доступны в|модели в) (.+)$/],
-    ['buy',/^(?:я )?купил (.+)$/], ['ignore',/^игнорируй (.+)$/],
+    ['ignore',/^игнорируй (.+)$/],
     ['hide',/^(?:скрой|убери) (.+?) из лимитов$/],
-    ['track',/^(?:верни|отслеживай|добавь в лимиты) (.+)$/],
+    ['track',/^(?:отслеживай|добавь в лимиты) (.+)$/],
     ['stop',/^(?:я больше не пользуюсь|отключи подписку|удали подключение) (.+)$/],
-    ['switch',/^(?:используй|переведи всех на|поставь всем|зевс,? поставь себе|пусть (?:сенека|гермес|зевс) работает через|переведи (?:сенеку|гермеса|зевса) на) (.+)$/],
+    ['switch',/^(?:переведи всех на|поставь всем|зевс,? поставь себе|пусть (?:сенека|гермес|зевс) работает через|переведи (?:сенеку|гермеса|зевса) на) (.+)$/],
   ] as const) {
     const match=cmd.match(re);
     if(match) return {op,arg:match[1],cmd};
   }
 }
 
-function named(rows:Connection[],arg:string) {
-  return rows.filter(r=>equal(r.name,arg) || equal(r.id,arg) || (arg==='kimi' && r.name==='Kimi Pro'));
+function named(rows:Connection[],arg:string,key=(label:string)=>label) {
+  return rows.filter(r=>equal(key(r.name),arg) || equal(key(r.id),arg) || (arg==='kimi' && key(r.name)==='Kimi Pro'));
+}
+
+function selection(arg:string) {
+  const effort=arg.match(/(?:^| )(high|medium|low)$/);
+  const target=effort?arg.slice(0,effort.index):arg;
+  const choice=modelAliases.get(target)??target;
+  return {target,choice,effort:effort?.[1]};
+}
+
+function bareTarget(op:string,arg:string,rows:Connection[]) {
+  const {target,choice}=op==='switch'?selection(arg):{target:arg,choice:arg};
+  const matches=named(rows,choice);
+  // Normalization can hide a visible name at any step. Only the exact choice
+  // may select an account, and a model alias must never select one.
+  const forms=[...new Set([arg,target,choice].map(normalize).filter(Boolean))];
+  if(matches.length>1 || (matches.length && target!==choice) ||
+    forms.some(form=>named(rows,form,normalize).some(r=>form!==choice || r!==matches[0])))return 'ambiguous';
+  if(op==='switch') {
+    const models=rows.flatMap(r=>r.models).filter(m=>forms.includes(normalize(m.model).toLowerCase()));
+    if(models.length)return !matches.length && models.every(m=>equal(m.model,choice))?'known':'ambiguous';
+  }
+  if(matches.length) {
+    const {id,generation}=matches[0];
+    return {id,generation};
+  }
+  if(!choice || documentedConnections.some(name=>equal(name,choice)))return 'known';
+}
+
+function preflight(op:string,arg:string,inventory:()=>Connection[]) {
+  try {
+    if(op==='clarify')return !arg || documentedConnections.some(name=>equal(name,arg)) || standaloneName(arg,inventory);
+    return bareTarget(op,arg,validate(inventory()));
+  } catch {return op!=='clarify' && bareTarget(op,arg,[]);}
 }
 
 export class Controls {
@@ -156,6 +230,9 @@ export class Controls {
   async command(text:string,id:string,owner:()=>boolean,send:Prompt,limits:()=>Promise<string>,effective?:RegistryCheck,sharedStatus?:()=>string|null) {
     const intent=parse(text);
     if (!intent) return;
+    // Ordinary speech must pass through even while a profile change holds the lock.
+    const target=intent.bare && preflight(intent.op,intent.arg,()=>owner()?this.inventory():[]);
+    if(intent.bare && !target)return;
     return this.locked(owner,async(s,rows)=>{
       const {op,arg}=intent;
       if(s.blocked && !['subscriptions','limits','catalog'].includes(op))return unavailable;
@@ -163,6 +240,8 @@ export class Controls {
       if(s.seen.includes(key)) return '';
       s.seen=[...s.seen.slice(-127),key];
       publish(this.file,s);
+      if(op==='clarify')return 'Уточни название или ID подключения из списка «Подписки». Не отправляй ключ в чат.';
+      if(intent.bare && (target==='ambiguous' || !isDeepStrictEqual(target,bareTarget(op,arg,rows))))return unknown;
       const label=(p:Profile)=>rows.find(r=>r.id===p.connectionId && r.generation===p.generation)?.name??'подключение недоступно';
       const describe=(p:Profile)=>`${label(p)} · ${p.model} · ${p.effort}`;
       if(op==='models') {
@@ -238,8 +317,7 @@ export class Controls {
     const targets:Agent[]=op!=='switch'?[]:/^(переведи сенеку|пусть сенека)/.test(cmd)?['seneca']:
       /^(переведи гермеса|пусть гермес)/.test(cmd)?['main']:/^(зевс|переведи зевса|пусть зевс)/.test(cmd)?['zeus']:all;
     function choose(arg:string,old:Profile):Profile|undefined {
-      const effort=arg.match(/(?:^| )(high|medium|low)$/)?.[1];
-      const choice=arg.replace(/(?:^| )(high|medium|low)$/,'').replace(/^astra 6\.3$/,'gpt-6.3-astra');
+      const {choice,effort}=selection(arg);
       const matches=named(rows,choice);
       if(matches.length>1)return;
       const row=matches[0]??rows.find(r=>r.id===old.connectionId && r.generation===old.generation);

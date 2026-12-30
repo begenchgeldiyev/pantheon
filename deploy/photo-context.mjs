@@ -26,9 +26,15 @@ function plainTextReply(reply) {
     !reply.external_reply && !forwarded(reply);
 }
 
-// Until an atomic save succeeds, ignore the old selection for this index only.
-// A failed photo turn needs a refusal, while a text reset just clears the selection.
-const pendingResets = new Map();
+// Remember only the last selection intent across index outages. The index
+// remains the sole source of retained photos, including for explicit Replies.
+const selectionIntents = new Map();
+
+function rememberSelection(path, {active, unavailable}) {
+  const intent = unavailable ? 'unavailable' : active ? 'photo' : 'text';
+  selectionIntents.set(path,intent);
+  return intent;
+}
 
 // Store only the original inbound references, never a second copy of the media.
 // The caller admits just one owner DM and one session before accessing the index.
@@ -45,33 +51,30 @@ export function photoContext({dir, account, owner, message, messageId, current, 
     const trusted = !forwarded(message) && !message.external_reply && (!message.quote || reply) &&
       (!reply || (String(reply.chat?.id) === owner && (!reply.chat.type || reply.chat.type === 'private')));
     const textReply = reply && trusted && plainTextReply(reply);
+    const prior = selectionIntents.get(path);
     try { state = JSON.parse(readFileSync(path,'utf8')); }
     catch (e) {
-      if (e.code !== 'ENOENT') {
-        // A clear text turn supersedes the old selection even when we cannot read it.
-        if (!current && trusted && !media.length && text.trim() && (reply ? textReply : !followup)) {
-          pendingResets.set(path,false);
-          return visual ? missing : undefined;
-        }
-        throw e;
+      // A missing index may be temporary, even when the directory is gone.
+      if (!current && trusted && !media.length && text.trim() &&
+          (reply ? textReply : !followup || prior === 'text')) {
+        selectionIntents.set(path,'text');
+        return visual ? missing : undefined;
       }
+      if (e.code !== 'ENOENT') throw e;
     }
-    const pending = pendingResets.get(path);
-    if (pending !== undefined) {
-      state.active = null;
-      state.unavailable = pending;
-    }
+    const intent = prior ?? rememberSelection(path,state);
     const target = reply && state.groups.find(g => g.photos.messageIds.includes(String(reply.message_id)));
     const replyImage = reply?.photo?.length || reply?.document?.mime_type?.startsWith('image/');
     const save = (active, unavailable = false) => {
       try {
         const tmp = `${path}.${randomUUID()}`;
-        writeFileSync(tmp, JSON.stringify({active,unavailable,groups:state.groups.slice(-64)}), {mode:0o600,flag:'wx'});
+        const next = {active,unavailable,groups:state.groups.slice(-64)};
+        writeFileSync(tmp, JSON.stringify(next), {mode:0o600,flag:'wx'});
         renameSync(tmp,path);
-        pendingResets.delete(path);
+        rememberSelection(path,next);
       } catch (error) {
         const needsPhoto = active !== null || unavailable;
-        pendingResets.set(path,needsPhoto);
+        selectionIntents.set(path,needsPhoto ? 'unavailable' : 'text');
         if (needsPhoto) throw error;
       }
     };
@@ -92,16 +95,18 @@ export function photoContext({dir, account, owner, message, messageId, current, 
       save(messageId);
       return {photos:current,media};
     }
-    const group = reply ? !reply.text && target : followup && state.groups.find(g=>g.id === state.active);
+    const group = reply ? !reply.text && target :
+      followup && intent === 'photo' && state.groups.find(g=>g.id === state.active);
     if (!group || media.length || !text || !trusted) {
       if (target || replyImage) return unavailable();
       // Only a trusted Reply to text can override a failed selection on a retry.
       const textFollowup = followup && !media.length;
-      if (textFollowup && state.unavailable && !textReply) {
-        return pending ? unavailable() : missing;
+      if (textFollowup && intent === 'unavailable' && !textReply) {
+        return state.unavailable ? missing : unavailable();
       }
-      if (textFollowup && !reply && trusted && state.active) return missing;
-      if (pending !== undefined || state.active || state.unavailable) save(null);
+      if (textFollowup && !reply && trusted && intent === 'photo') return missing;
+      if (state.active || state.unavailable) save(null);
+      else selectionIntents.set(path,'text');
       return textFollowup && (visual || !trusted || (reply && !textReply)) ? missing : undefined;
     }
     const hashes = fingerprints(group.media);
@@ -112,7 +117,7 @@ export function photoContext({dir, account, owner, message, messageId, current, 
     return {photos:{...group.photos,instruction:text,instructionId:messageId},media:group.media};
   } catch {
     // An upload or unresolved Reply can fail before reaching save().
-    if (current || reply) pendingResets.set(path,true);
+    if (current || reply) selectionIntents.set(path,'unavailable');
     return current || reply || followup ? missing : undefined;
   }
 }

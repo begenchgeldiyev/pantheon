@@ -22,12 +22,19 @@ function fixture(t) {
   return {dir,turn,media,upload:()=>turn(43,'',{},{current,media})};
 }
 
+function hideIndex(dir) {
+  const index = join(dir,readdirSync(dir).find(file=>file.endsWith('.json')));
+  renameSync(index,index+'.offline');
+  return index;
+}
+
 function unavailable(result) {
   assert.deepEqual(result?.photos.factIndexes,[]);
   assert.deepEqual(result.media,[]);
 }
 
-for (const request of ['Добавь это в календарь','Добавь в календарь']) {
+const requests = ['Добавь это в календарь','Добавь в календарь'];
+for (const request of requests) {
   for (const reply of [false,true]) {
     test(`“${request}” after text stays on the text route ${reply?'with':'without'} Reply`, t => {
       const {turn} = fixture(t);
@@ -43,6 +50,13 @@ for (const request of ['Добавь это в календарь','Добавь
     assert.deepEqual(followup.media,media);
     assert.deepEqual(followup.photos.factIndexes,[0,1]);
     assert.equal(followup.photos.instruction,request);
+  });
+
+  test(`“${request}” stays blocked when the active album index disappears`, t => {
+    const {dir,turn,upload,media} = fixture(t);
+    assert.deepEqual(upload().media,media);
+    hideIndex(dir);
+    unavailable(turn(44,request));
   });
 
   test(`“${request}” replying to text ignores and clears the active album`, t => {
@@ -79,20 +93,23 @@ for (const [name,text,fields,check] of [
   ['a text Reply','Добавь это в календарь',{reply_to_message:rehearsal},textRoute],
   ['an unrelated photo Reply','Добавь в календарь',photoReply(39),unavailable],
 ]) {
-  test(`${name} during an index read failure supersedes the active album`, t => {
-    const {dir,turn,upload,media} = fixture(t);
-    assert.deepEqual(upload().media,media);
-    const index = join(dir,readdirSync(dir).find(file=>file.endsWith('.json')));
-    renameSync(index,index+'.offline');
-    mkdirSync(index);
-    try {
-      check(turn(44,text,fields));
-    } finally {
-      rmdirSync(index);
-      renameSync(index+'.offline',index);
-    }
-    check(turn(45,'Добавь в календарь'));
-  });
+  for (const failure of ['missing','unreadable']) {
+    test(`${name} supersedes the active album while the index is ${failure}`, t => {
+      for (const request of requests) {
+        const {dir,turn,upload,media} = fixture(t);
+        assert.deepEqual(upload().media,media);
+        const index = hideIndex(dir);
+        if (failure==='unreadable') mkdirSync(index); // EISDIR even as root
+        check(turn(44,text,fields));
+        if (failure==='unreadable') {
+          check(turn(45,request));
+          rmdirSync(index);
+        }
+        renameSync(index+'.offline',index);
+        check(turn(46,request));
+      }
+    });
+  }
 }
 
 test('only retained DM facts can supply pixels to the current instruction', t => {

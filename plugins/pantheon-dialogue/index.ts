@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugin-sdk/plugin-entry';
 import { Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
+import { scheduleTimer, timerSeconds } from './timer.ts';
 import { formatVoice, voiceCommand, type Reply, type Selection, type Speech } from './voice.ts';
 
 const replyFormat = Symbol.for('pantheon.telegram.reply-format');
@@ -21,6 +22,13 @@ type Context = { senderId?: string; sessionKey?: string; messageId?: string; acc
   conversationId?: string; channelId?: string };
 type Message = Context & { content: string; channel?: string; isGroup?: boolean; body?: string; [origin]?:Origin };
 type PortfolioEntry = { enabled?: boolean; config?: Record<string, unknown> };
+
+function timerRequest(message: Origin['message'], raw: string) {
+  if (message.message_id <= 0 || message.is_topic_message || message.direct_messages_topic ||
+      Object.keys(message).some(key => key.startsWith('forward_')) ||
+      (Array.isArray(message.entities) && message.entities.some(e => ['blockquote', 'expandable_blockquote'].includes(e.type)))) return;
+  return timerSeconds(raw);
+}
 
 // The portfolio webhook replaces private questions before any dispatch hook runs.
 function filtersNotes(account: string, entry?: PortfolioEntry) {
@@ -78,7 +86,7 @@ export class Dialogue {
   private currentOwner = '';
 
   constructor(private account: string, private owner: () => string, private read: () => Promise<string>,
-              fork?: Fork, now = Date.now, portfolio?: PortfolioEntry, private speech?: Speech) {
+              fork?: Fork, private now = Date.now, portfolio?: PortfolioEntry, private speech?: Speech) {
     if (fork) this.notes = new Notes(fork, now, filtersNotes(account, portfolio));
   }
 
@@ -147,12 +155,21 @@ export class Dialogue {
         const text = request.selection ? formatUnavailable : request.text;
         return text ? { handled: true, text } : { handled: true };
       }
+      const raw = trusted && originalCommand(source.message, owner, source.transcript);
+      const current = () => this.identity() === owner && !this.notes?.collecting();
+      if (trusted && typeof raw === 'string') {
+        const seconds = timerRequest(source.message, raw);
+        if (seconds !== undefined) {
+          this.remember(key);
+          let text: string | undefined;
+          try { text = await scheduleTimer(source, owner, seconds, this.now, current); }
+          catch { text = 'Не удалось подтвердить таймер. Проверь напоминания.'; }
+          return text && current() ? { handled: true, text } : { handled: true };
+        }
+      }
       const controls = installedControls(this.account + ':' + owner);
       if (controls) {
-        if (!trusted) return;
-        const raw = originalCommand(source.message, owner, source.transcript);
-        if (!raw) return;
-        const current = () => this.identity() === owner && !this.notes?.collecting();
+        if (!trusted || !raw) return;
         const text = await controls.command(raw, event.messageId, current, source.send, this.read, source.effective, source.sharedStatus);
         if (text === undefined) return;
         this.remember(key);

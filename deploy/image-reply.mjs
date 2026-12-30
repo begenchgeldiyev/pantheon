@@ -195,6 +195,43 @@ function newCalendarRequest(text){
     /^(?:на полчаса (?:меньше|больше)|только сегодня это (?:личное|рабочее)|теперь всегда отмечай так)$/iu.test(request);
 }
 
+// A recurring request can be shorthand and can end in a second sentence
+// about holidays. Match the entire instruction separately from ordinary
+// commands so neither the extra sentence nor a weekday grants general access.
+const weekdays={понедельник:'MO',вторник:'TU',среду:'WE',четверг:'TH',пятницу:'FR',субботу:'SA',воскресенье:'SU'};
+function weeklyInterval(rule){
+  const hours=/ (?:[-–—] )?(?:с |в )?\d{1,2}(?::\d\d)?(?: до | ?[-–—] ?)\d{1,2}(?::\d\d)?$/u;
+  if(!hours.test(rule))return false;
+  const days=rule.replace(hours,'');
+  if(days.startsWith('по '))return days.slice(3).split(' и ').every(day=>
+    /^(?:понедельникам|вторникам|средам|четвергам|пятницам|субботам|воскресеньям|будням)$/u.test(day));
+  const single=/^кажд(?:ый|ую|ое) (\p{L}+)$/u.exec(days);
+  const range=/^со? (?:понедельника|вторника|среды|четверга|пятницы|субботы|воскресенья) по (\p{L}+)$/u.exec(days);
+  return Object.hasOwn(weekdays,(single??range)?.[1]);
+}
+
+function seriesRequest(text){
+  const line=text.trim().toLowerCase().replaceAll('ё','е').replace(/[ \t]+/gu,' ')
+    .replace(/^(?:(?:гермес|зевс|пожалуйста)[, ]+)+/u,'').replace(/[.!]+$/u,'').replace(/,? пожалуйста$/u,'');
+  const cancel=/^(?:отмени|удали) (?:только )?(.+)$/u.exec(line);
+  if(cancel){
+    const target=cancel[1].replace(/^(?:созвон|встречу|звонок) (?:только )?(?:в |на )?/u,'');
+    const next=/^(?:ближайш|следующ)(?:ий|ую|ее) (?:(?:созвон|встречу|звонок) (?:во? |на ))?(\p{L}+)$/u.exec(target);
+    if(next&&Object.hasOwn(weekdays,next[1]))return {cancelWeekday:weekdays[next[1]]};
+    return;
+  }
+
+  const source=/[.,;]? (?:ориентируйся на|по|согласно) (?:российск(?:ий|ому) )?производственн(?:ый|ому) календар(?:ь|ю)(?: рф| россии)?$/u;
+  const holidays=/[.,;]? (?:праздники (?:пропусти|пропускай|исключи)|(?:пропусти|пропускай|исключи) праздники|без праздников)$/u;
+  const request=line.replace(source,'').replace(holidays,'')
+    .replace(/^(?:добавь|запланируй|создай|поставь|назначь|внеси) (?:в календарь )?/u,'');
+  const period=/(?:^| )(?:до|по) (?:(?:конца|\d{1,2}) (?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?: \d{4}(?: года)?)?|\d{1,2}\.\d{1,2}(?:\.\d{4})?)(?= |$)/u;
+  const meeting=/(?:^| )(?:созвоны?|встреч[ауи]|звонок|звонки|планерк[ауи])(?= |,|$)/u;
+  if(!period.test(request)||!meeting.test(request))return;
+  const rules=request.replace(period,'').replace(meeting,'').trim().split(/(?:[,;] *| и (?=по |со? |кажд))(?:а )?/u);
+  if(rules.every(weeklyInterval))return {canSchedule:true};
+}
+
 function calendarInput(message,account,botId,transcript,api,registerQuestion){
   const chat=message.chat.id, id=message.message_id;
   if(!originalPrivate(message,chat)||typeof account!=='string'||!account.trim())return;
@@ -213,10 +250,11 @@ function calendarInput(message,account,botId,transcript,api,registerQuestion){
     }else if(reply.from?.is_bot!==false||reply.from.id!==chat)return;
   }
   const affirmative=/^да(?:(?:[,.!]\s*|\s+)оставь\s+пересечение)?[.!]*$/iu.test(text.trim());
-  const canPrepare=!voice&&!telegram.replyTo&&newCalendarRequest(text);
+  const series=!voice&&reply===undefined&&seriesRequest(text);
+  const canPrepare=!voice&&!telegram.replyTo&&!series&&newCalendarRequest(text);
   const instruction=Object.freeze({owner:String(chat),request:String(id),telegram:Object.freeze(telegram),
-    affirmative,canPrepare});
-  if(canPrepare&&telegramId(botId)&&typeof api?.sendMessage==='function'){
+    affirmative,canPrepare,unboundReply:reply!==undefined&&!telegram.replyTo,...series});
+  if((canPrepare||instruction.canSchedule)&&telegramId(botId)&&typeof api?.sendMessage==='function'){
     registerQuestion?.(instruction,async question=>{
       const sent=await api.sendMessage(chat,question,{reply_parameters:{message_id:id,allow_sending_without_reply:false}});
       const anchor=sent?.reply_to_message;

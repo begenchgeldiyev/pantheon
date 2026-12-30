@@ -11,17 +11,20 @@ import sys
 import time
 import unicodedata
 import uuid
-from zoneinfo import ZoneInfo
 
-ZONE = ZoneInfo('Asia/Tomsk')
-TTL = 15 * 60
-UNKNOWN = {'status': 'unknown'}
-KEY = 'owner=? AND calendar=? AND request=? AND item=?'
+if __package__:
+    from . import calendar_schedule as schedules
+    from .calendar_series import TIMESTAMP, ZONE
+else:
+    import calendar_schedule as schedules
+    from calendar_series import TIMESTAMP, ZONE
+
+TTL = schedules.TTL
+UNKNOWN = schedules.UNKNOWN
+KEY = schedules.KEY
+ORDINARY = "json_extract(plan, '$.receiptRef') IS NULL"
 WITH_QUESTIONS = 'operations LEFT JOIN questions USING (owner, calendar, request, item)'
 RECEIPT_ACCOUNT = "coalesce(account, json_extract(plan, '$.telegramAccount'))"
-TIMESTAMP = re.compile(
-    r'\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?'
-    r'(?:Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)', re.ASCII)
 
 
 def identifier(value):
@@ -104,7 +107,7 @@ def plan_marker(plan):
 
 def verified_identity(db, scope, plan):
     """Recover identity independently of whether the event has a category."""
-    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
+    rows = db.execute(f"""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified' AND {ORDINARY}
                          AND json_extract(plan, '$.fields.eventId')=?
                          AND json_extract(plan, '$.series') IS ? ORDER BY rowid DESC""",
                       (*scope, plan['fields']['eventId'], plan.get('series')))
@@ -183,8 +186,10 @@ def pending_change(db, scope, plan, item, *, granting):
     if not target:
         return None
     event = item.get('event')
+    if schedules.protected(db, scope, target, plan.get('series'), plan_marker(plan)):
+        return {'ask': 'scope'}
     rows = db.execute(f"""SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
-                          WHERE owner=? AND calendar=? AND status='unknown'""", scope)
+                          WHERE owner=? AND calendar=? AND status='unknown' AND {ORDINARY}""", scope)
     for encoded, previous in rows:
         other = json.loads(encoded)
         if other['operation'] == 'create':
@@ -242,7 +247,7 @@ def same_target(plan, other):
 def repeated_target(db, key, account, plan):
     """Changing the item cannot reopen a Telegram request, even after expiry."""
     rows = db.execute(f'''SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
-                          WHERE owner=? AND calendar=? AND request=?''', key[:3])
+                          WHERE owner=? AND calendar=? AND request=? AND {ORDINARY}''', key[:3])
     for encoded, previous in rows:
         # Older immediate receipts have no account. Check them on Telegram
         # replay, but keep the historical item rules for legacy-only batches.
@@ -257,9 +262,9 @@ def repeated_target(db, key, account, plan):
 
 def pending_question(db, key, account, plan, now):
     """A new message cannot replace a pending Reply with a direct write."""
-    rows = db.execute('''SELECT plan FROM operations JOIN questions USING (owner, calendar, request, item)
+    rows = db.execute(f'''SELECT plan FROM operations JOIN questions USING (owner, calendar, request, item)
                          WHERE owner=? AND calendar=? AND request<>? AND account=?
-                           AND status='confirm' AND touched>? AND touched<=?''',
+                           AND {ORDINARY} AND status='confirm' AND touched>? AND touched<=?''',
                       (*key[:3], account, now - TTL, now))
     return any(same_target(plan, json.loads(encoded)) for encoded, in rows)
 
@@ -448,6 +453,10 @@ def receipt(status, plan):
 
 def resolve(db, key, item, now, status, plan):
     event = item.get('event')
+    if isinstance(event, dict) and schedules.protected(
+            db, key[:2], event.get('id'), event.get('recurringEventId'),
+            private_properties(event).get('pantheonRequest')):
+        return UNKNOWN
     # A newer matching readback replaces the token under the same lock as its evidence.
     # A late verifier must neither overwrite that readback nor repeat its own stale checks.
     pending_token = plan.pop('readbackToken', None)
@@ -509,7 +518,8 @@ def dependency_error(db, key, item):
         dependency = (*key[:-1], identifier(item['dependsOn']))
     except ValueError:
         return 'invalid_dependency'
-    verified = db.execute(f"SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS} WHERE {KEY} AND status='verified'",
+    verified = db.execute(f"""SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
+                             WHERE {KEY} AND {ORDINARY} AND status='verified'""",
                           dependency).fetchone()
     if not verified:
         return 'unverified_dependency'
@@ -589,7 +599,7 @@ def question(plan, snapshot):
 def context(db, scope, now, account):
     rows = db.execute(f'''SELECT request, item, status, plan, evidence FROM {WITH_QUESTIONS}
                         WHERE owner=? AND calendar=? AND touched>? AND touched<=?
-                          AND status NOT IN ('cancelled', 'stale')
+                          AND {ORDINARY} AND status NOT IN ('cancelled', 'stale')
                           AND (account IS NULL OR (question_id IS NOT NULL
                                AND revision=coalesce(json_extract(plan, '$.revision'), 0)))
                           AND coalesce({RECEIPT_ACCOUNT}, ?) IS ?
@@ -655,16 +665,41 @@ def request(db, item, now):
             PRIMARY KEY(owner, calendar, request, item), UNIQUE(account, owner, question_id))''')
         # In the private DM the chat is exactly the owner. An explicit Reply
         # never falls back to recency, a caller-selected item or a new operation.
+        managed = action in ('schedule', 'bind_schedule', 'prepare_occurrence', 'confirm_rule') or 'receiptRef' in item
+        if not managed and any(field in item for field in (
+                'seriesRef', 'asOf', 'weekday', 'events', 'rules', 'years', 'timeZone', 'startDate', 'through')):
+            return {'ask': 'target'}
+        if item.get('photoReceipt') and managed:
+            return {'ask': 'target'}
         if telegram and 'replyTo' in telegram:
-            if 'item' in item or action not in ('context', 'confirm', 'cancel', 'status', 'resolve'):
-                return {'ask': 'target'}
-            bound = db.execute('''SELECT request, item FROM questions
+            bound = db.execute('''SELECT request, item, json_extract(plan, '$.operation'), evidence
+                                  FROM questions JOIN operations USING (owner, calendar, request, item)
                                   WHERE owner=? AND calendar=? AND account=? AND question_id=?''',
                                (*scope, account, identifier(telegram['replyTo']))).fetchone()
             if not bound:
                 return {'ask': 'target'}
-            result = handle_operation(db, (*scope, *bound), item, now)
+            if bound[2] == 'series':
+                result = schedules.reply(db, (*scope, bound[0]), item, now, json.loads(bound[3]),
+                                         evidence('create', item))
+                return result if 'ask' in result else {**result, 'request': bound[0]}
+            if managed or 'item' in item or action not in ('context', 'confirm', 'cancel', 'status', 'resolve'):
+                return {'ask': 'target'}
+            result = handle_operation(db, (*scope, *bound[:2]), item, now)
             return result if 'ask' in result else {**result, 'request': bound[0], 'item': bound[1]}
+        if managed:
+            source = (*scope, identifier(item['request']))
+            if action in ('schedule', 'bind_schedule'):
+                if 'item' in item or 'receiptRef' in item:
+                    return {'ask': 'target'}
+                if action == 'bind_schedule':
+                    return schedules.bind(db, source, item, now, account, identifier(item['questionId']))
+                return schedules.propose(db, source, item, now, account, evidence('create', item), times)
+            key = (*source, identifier(item['item']))
+            if action == 'prepare_occurrence' and 'receiptRef' not in item:
+                return schedules.prepare_occurrence(db, key, item, now, account)
+            if action not in ('confirm_rule', 'status', 'resolve') or (telegram and action == 'confirm_rule'):
+                return {'ask': 'confirmation'}
+            return schedules.referenced_action(db, key, item, now, account)
         if action == 'context' or (telegram and action == 'confirm' and 'item' not in item):
             return context(db, scope, now, account)
         return handle_operation(db, (*scope, identifier(item['request']), identifier(item['item'])), item, now)
@@ -679,6 +714,8 @@ def handle_operation(db, key, item, now):
     row = db.execute(f'''SELECT status, plan, touched, {RECEIPT_ACCOUNT}, revision, evidence, question_id
                          FROM {WITH_QUESTIONS} WHERE {KEY}''', key).fetchone()
     if row is None:
+        if schedules.reserved(db, key[:3]):
+            return {'ask': 'target'}
         if db.execute(f'SELECT 1 FROM project_rules WHERE {KEY}', key).fetchone():
             return {'status': 'remembered'}
         if action == 'remember':
@@ -727,7 +764,7 @@ def handle_operation(db, key, item, now):
 
     status, encoded, touched, stored_account, shown_revision, snapshot_json, question_id = row
     plan = json.loads(encoded)
-    if foreign_receipt(item, stored_account, plan):
+    if 'receiptRef' in plan or foreign_receipt(item, stored_account, plan):
         return {'ask': 'target'}
     fields = plan['fields']
     fresh = 0 <= now - touched < TTL

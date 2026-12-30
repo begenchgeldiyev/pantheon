@@ -295,7 +295,8 @@ Call the appropriate receipt tool directly or via `dispatch_action` with its bar
 name or `openclaw:core:` prefix and the same `args`. If unavailable, stop before
 writing. For Google Calendar calls via `dispatch_action`, use the tool's
 catalog ID, for example `mcp:google-calendar:google-calendar__list-events`.
-Treat each of the following as a separate step.
+For managed series and their exceptions, use the [series procedure](#managed-series)
+below. For individual events, treat each of the following as a separate step.
 
 1. Read the current calendar and check conflicts for every affected interval
    in Asia/Tomsk. Resolve the exact event ID, date, duration and occurrence.
@@ -450,9 +451,9 @@ is a known outcome even when the move is uncertain.
 
 ### Calendar questions in the owner DM
 
-For a text proposal, call `prepare` with `ask:true` and the fresh `conflicts`
-array. Include each event's `id`, `summary`, `start`, `end` and, when available,
-`etag`, `status`, `colorId`, `extendedProperties.private`, `recurringEventId`
+For an individual text proposal, call `prepare` with `ask:true` and the fresh
+`conflicts` array. Include each event's `id`, `summary`, `start`, `end` and,
+when available, `etag`, `status`, `colorId`, `extendedProperties.private`, `recurringEventId`
 and `originalStartTime`. For updates and deletions also supply the target
 `event` with the same details. Use `[]` only after checking the whole interval
 and finding no conflicts.
@@ -480,8 +481,9 @@ such as «Что добавить — чтение в 15:00 или обед в 1
 expired or mismatched Reply as no authorization. Never turn a rejected
 confirmation into a fresh `prepare`.
 
-For a new text request, use one sentence on one line with a direct instruction
-and a named event, time, calendar or project. One sentence can include several
+For a new text request outside the [schedule form below](#managed-series),
+use one sentence on one line with a direct instruction and a named event,
+time, calendar or project. One sentence can include several
 actions, as in «Перенеси „Чтение“ на 24.12.2026 в 16:00 и добавь „Почту“ на
 15:00». The runtime allows dots in numeric dates and punctuation inside named
 titles. A second sentence blocks the whole request, even if the opening
@@ -499,7 +501,7 @@ contradicts the request or the wording is unsupported, leave the calendar
 unchanged and ask for a fresh, explicit instruction in one sentence. Never
 rewrite the owner's words to obtain permission.
 
-For a matched pending proposal, read the actual target and all conflicts
+For a matched individual proposal, read the actual target and all conflicts
 **again** from the provider. Call `confirm` with `calendar`, the fresh
 `conflicts` and, for update or delete, the fresh `event`. Omit `item` on
 `context`, `confirm` and the corresponding `resolve`, `status` and
@@ -519,6 +521,89 @@ its readback. Repeat the update and verify no second write. Try bare «Да»,
 change a conflict between reads and simulate a lost Telegram response.
 Verify no write or automatic resend in these cases. Keep the matching
 runtime, helper and private database together through rollback.
+
+### Managed series
+
+Use `calendar_receipt` only with the trusted private owner text hand-off above.
+Keep the whole instruction intact, including the holiday clause in this
+schedule request. Never use a shell, `photo_calendar_receipt` or a batch of
+individual events. Stop if the provider cannot write recurrence and exclusions
+or read back series masters and cancelled instances.
+
+For «До конца марта по понедельникам созвон с 11 до 11:30, со вторника по
+пятницу с 11:15 до 11:30. Праздники пропусти, ориентируйся на российский
+производственный календарь», establish the start date, inclusive end date
+and Asia/Tomsk time zone. Check the published Russian production calendar
+for **every** covered year. Record the source, days off and working days,
+including transfers. Apply these only to the requested weekdays. A working
+Saturday adds no meeting to a Monday–Friday schedule. The helper cannot
+authenticate sources. Omitted or unverified year evidence returns
+`ask:"source"` and `years`. Tell the owner which years could not be verified
+and stop before writing.
+
+Read conflicts across all included intervals. Submit one `schedule` with
+a stable `item` per rule, no top-level `item` and one `conflicts` array for
+the whole schedule, using the [event details above](#calendar-questions-in-the-owner-dm).
+This **synthetic fixture** uses invented calendar evidence and no conflicts.
+
+```json
+{"action":"schedule","calendar":"primary","summary":"Созвон","timeZone":"Asia/Tomsk","startDate":"2026-12-28","through":"2027-03-31","conflicts":[],
+ "rules":[{"item":"mon","days":["MO"],"start":"11:00","end":"11:30"},{"item":"rest","days":["TU","WE","TH","FR"],"start":"11:15","end":"11:30"}],
+ "years":{"2026":{"verified":true,"source":"Russian fixture","daysOff":["2026-12-31"],"workingDays":[]},"2027":{"verified":true,"source":"Russian fixture","daysOff":["2027-01-05"],"workingDays":["2027-01-02"]}}}
+```
+
+In this fixture the first and last Mondays are 28 December and 29 March.
+The Tuesday–Friday rule runs from 29 December through 31 March, skipping
+31 December and 5 January. From 30 December the next eligible Tuesday is
+12 January. The working Saturday on 2 January adds no occurrence.
+
+1. The helper saves all rules together under one request. The preview is
+   immutable and expires after 15 minutes. A correction needs a new owner
+   instruction and preview. On `status:"confirm"` the tool submits one Telegram
+   question for the schedule as a Reply to the original message. It shows
+   the period, zone, each rule's weekdays, times, first and last dates,
+   skipped dates, sources and conflicts. Only `questionStatus:"accepted"`
+   indicates acknowledgment and binding to the question ID. For either
+   `accepted` or `unknown`, end with `NO_REPLY`. Never ask manually, retry
+   submission or write from the preview.
+2. Only a later affirmative owner Reply to that exact bound question on the
+   same account and chat can authorize the schedule. Call
+   `{"action":"context","calendar":"primary"}` and use each `item` and
+   `receiptRef` from the matched `preview.rules[]`. A bare answer, a Reply
+   to another question or a missing match grants no permission. Never
+   substitute a newer preview. Before **each** `confirm_rule`, read conflicts
+   again for the whole schedule. Supply `calendar`, `item`, `receiptRef` and
+   fresh `conflicts`. Stop if the read fails or evidence changes.
+3. Only a fresh `status:"ready"` permits one write of that rule's master.
+   The helper has already recorded `unknown`. Preserve the returned summary,
+   start and end with offsets and `timeZone`, complete `recurrence` (RRULE and
+   EXDATEs) and private `pantheonRequest` marker. Independently search the
+   same calendar by marker with recurrence expansion off. Pass the sole
+   matching master in the `events` array to `resolve`. Check its ID, marker,
+   summary, zoned interval, weekdays, end bound and exclusions. A write
+   response or sample instance cannot verify the series.
+4. Only a new explicit weekday cancellation such as «Отмени только ближайший
+   вторник» permits `prepare_occurrence`. Read the next eligible Tuesday of
+   the verified Tuesday–Friday rule after exclusions. If missing, already
+   cancelled or ambiguous, stop and clarify. Supply `operation:"delete"`,
+   `scope:"occurrence"`, the same calendar, a new stable `item`, the verified
+   rule's `receiptRef` as `seriesRef`, current Tomsk ISO time as `asOf`,
+   `weekday:"TU"` and the actual `event` with `id`, `recurringEventId`,
+   `originalStartTime`, `start` and `end`. On fresh `ready` delete only that
+   instance. Leave both masters and every other occurrence intact. Resolve
+   with the cancellation's own `item` and `receiptRef` and the independently
+   read matching cancelled instance alone in `events`. Never change the
+   item or advance to another Tuesday on replay.
+
+For series and cancellations, always include the original `calendar`, `item`
+and `receiptRef` on `status` and `resolve`. Use the bound Reply or a current
+non-Reply owner instruction on the same account and chat. A mismatched Reply
+cannot select a receipt. Use `rejected:true` alone only for definitive provider
+rejection. A timeout, error or ambiguous readback leaves the write unknown.
+Even after restart, use `status` and its `lookup` to read again and reconcile
+with `resolve`. Never repeat the write. On `partial`, distinguish each outcome
+in Russian, for example «Понедельники проверил в календаре. Созвоны со
+вторника по пятницу подтвердить не удалось».
 
 ### Operator reference for the local helper
 

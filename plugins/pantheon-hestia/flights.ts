@@ -6,8 +6,9 @@ const adults:Record<string,number>={один:1,одного:1,два:2,двое:
 type City={key:string;term:string;previous?:string};
 type Flight={query?:string;link?:string;clarify?:string};
 
+const calendarDate=/(?<![\p{L}\d_.])(?:(20\d\d)-(\d\d)-(\d\d)|(\d{1,2})(?:\.(\d{1,2})\.|(?:-го)? (\p{L}+) )(20\d\d))(?![\p{L}\d_])/gu;
 function departure(text:string){
-  const dates=[...text.matchAll(/(?<![\p{L}\d_.])(?:(20\d\d)-(\d\d)-(\d\d)|(\d{1,2})(?:\.(\d{1,2})\.|(?:-го)? (\p{L}+) )(20\d\d))(?![\p{L}\d_])/gu)];
+  const dates=[...text.matchAll(calendarDate)];
   if(dates.length!==1)return;
   const before=text.slice(0,dates[0].index);
   if(!/(?:^|\s)(?:на|вылет|вылетом|билеты|авиабилеты|рейс|перелет) $/u.test(before))return;
@@ -17,11 +18,17 @@ function departure(text:string){
   if(Number.isFinite(+date)&&date.toISOString().startsWith(iso))return iso;
 }
 
+const passengers=/(?<![\p{L}\d])(?:(один|одного|два|двое|двух|три|трое|трех|[1-9]) (?:взрослых|взрослого|взрослый|человек[а]?|пассажир[аов]*)|(?:на|для) (двоих|троих))(?!\p{L})/gu;
 function party(text:string){
-  const matches=[...text.matchAll(/(?<![\p{L}\d])(?:(один|одного|два|двое|двух|три|трое|трех|[1-9]) (?:взрослых|взрослого|взрослый|человек[а]?|пассажир[аов]*)|(?:на|для) (двоих|троих))(?!\p{L})/gu)];
+  const matches=[...text.matchAll(passengers)];
   if(matches.length!==1)return;
   const word=matches[0][1]??matches[0][2];
   return adults[word]??Number(word);
+}
+
+// After a sentence boundary only accept a list made entirely of fare details.
+function fareDetails(text:string){
+  return !text.replace(passengers,'').replace(/(?<!\p{L})(?:эконом(?:[- ]?класс)?|без багажа|с багажом|и)(?!\p{L})/gu,'').replace(/[,\s]/gu,'');
 }
 
 // The public form stores base64 of the percent-encoded display names. IATA
@@ -38,13 +45,29 @@ function sellerLink(from:City,to:City,date:string,count:number){
 // Resolve from the participant's words, even if configured terms hide a city
 // under another key. Neither stored trips nor model arguments supply fields.
 export function flightRequest(input:string,names:PublicNames):Flight|undefined {
-  const words=input.toLowerCase().replaceAll('ё','е');
-  if(/(?:^|[^\p{L}])(?:не|нельзя|отмени)(?!\p{L})/u.test(words))return;
-  const request=/(?:^|[^\p{L}])(?:найди|поищи|посмотри|проверь|подбери|ищи|сравни|можешь (?:найти|поискать|посмотреть|проверить))(?!\p{L})[^.!?]{0,100}?(?:авиабилет|билет|рейс|перелет)/u;
-  const sentence=words.split(/[!?;]|\.(?!\d)/u).find(s=>request.test(s));
-  if(!sentence)return;
+  const words=input.toLowerCase().replaceAll('ё','е').replace(/[\r\n\u2028\u2029]+/gu,';').replace(/\s+/gu,' ');
+  if(/(?<!\p{L})(?:отмени поиск|не (?:надо |нужно )?(?:искать|ищи|смотри|проверяй|отправляй|передавай))(?!\p{L})/u.test(words))return;
+  const command=/(?<!\p{L})(?:найди|поищи|посмотри|проверь|подбери|ищи|сравни|можешь (?:найти|поискать|посмотреть|проверить))(?!\p{L})/gu;
+  const request=[...words.matchAll(command)].find(m=>{
+    const [clause]=words.slice(m.index,m.index+120).split(/[,!?;]|\.(?!\d)| (?:и|а|но) /u);
+    return /(?<!\p{L})(?:авиабилет|билет|рейс|перелет)/u.test(clause);
+  });
+  if(!request||/(?<!\p{L})(?:не|нельзя|отмени) $/u.test(words.slice(0,request.index)))return;
+  const [first,...rest]=words.slice(request.index).split(/[!?;]|\.(?!\d)/u);
+  // Resolve both cities in the route itself. Later clauses can supply only
+  // complete fare fields, never a city from another instruction.
+  const [route,...clauses]=first.split(/,| (?:и|а|но) /u);
+  let sentence=route;
+  for(const part of clauses){
+    const clause=part.trim();
+    const dateOnly=/^(?:на|вылет) #(?: года)?$/u.test(clause.replace(calendarDate,'#'));
+    if(!fareDetails(clause)&&!dateOnly&&!/^через альфа[\p{Pd} ]?тр[ае]вел$/u.test(clause))break;
+    sentence+=' '+clause;
+  }
+  if(/(?<!\p{L})(?:не|нельзя|отмени)(?!\p{L})/u.test(sentence))return;
   const matches=[...matchedNames(names,sentence)];
   if(!matches.some(m=>m.key==='alfa_travel'))return;
+  if(rest[0]&&fareDetails(rest[0]))sentence+=' '+rest[0];
   const text=sentence.replace(/\S+/gu,t=>/[@_/\\]|:\S/u.test(t)?',':t).replace(/\s+/gu,' ').trim();
   const cities=matches.filter(m=>/^city_[a-z]{3}$/.test(m.key));
   const unclear={clarify:'Уточните, откуда и куда летим через Альфа-Тревел. В одном сообщении укажите маршрут, дату с годом, число взрослых, класс и багаж.'};
@@ -53,7 +76,7 @@ export function flightRequest(input:string,names:PublicNames):Flight|undefined {
   if(from.previous==='в'||to.previous==='из')return unclear;
   const base=publicQuery({kind:'flights',subjects:[from.key,to.key,'alfa_travel']},new Map(matches.map(m=>[m.key,m.term])));
   if(!base)return unclear;
-  if(/обратно|туда[- ]обратно|ребен|дет[еиья]|младен|бизнес|премиум|первый класс/u.test(text))
+  if(/обратно|туда[- ]обратно|ребен|дет[еиья]|младен|бизнес|премиум|первый класс/u.test(first))
     return {clarify:'Для поиска через Альфа-Тревел уточните один перелёт в одну сторону для взрослых в экономклассе.'};
   const date=departure(text),count=party(text);
   const economy=/(?:^|[^\p{L}])эконом(?:класс)?(?!\p{L})/u.test(text);

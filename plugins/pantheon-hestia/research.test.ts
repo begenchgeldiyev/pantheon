@@ -4,8 +4,33 @@ import * as research from './research';
 import {flightRequest} from './flights';
 
 const names={'альфа травел':['alfa_travel','Альфа-Тревел'],'новосибирска':['city_ovb','Новосибирск'],
-  'коломбо':['city_cmb','Коломбо'],'томска':['city_tof','Томск']} as const;
+  'коломбо':['city_cmb','Коломбо'],'томска':['city_tof','Томск'],'томске':['city_tof','Томск']} as const;
 const request='Поищи авиабилеты через Альфа-Травел из Новосибирска в Коломбо на ';
+test('budget and calendar clauses cannot complete a flight route or date',()=>{
+  const partial='найди билеты из Новосибирска через Альфа Травел';
+  for(const input of ['Веди расходы в Томске и '+partial,'Проверь расходы в Томске и '+partial,partial+' и веди расходы в Томске',
+    partial+', а в Коломбо веди расходы',partial+', в Коломбо запиши покупку',
+    'Проверь расходы в Томске\n'+partial,partial+'\nВ Коломбо веди расходы'])
+    expect(flightRequest(input,names)?.clarify).toMatch(/куда/);
+  for(const input of ['Запиши встречу на 15 апреля 2027 и '+request,request+'май, встреча на 15 апреля 2027'])
+    expect(flightRequest(input,names)?.query).toBe('авиабилеты Новосибирск Коломбо Альфа-Тревел');
+});
+
+test('a budget prohibition is distinct from cancelling the lookup',()=>{
+  const lookup=request+'15 апреля 2027';
+  expect(flightRequest('Веди расходы, но не записывай цену билетов. '+lookup,names)?.query).toContain('2027-04-15');
+  for(const text of ['Не '+lookup,'Не надо искать. '+lookup,lookup+'. Отмени поиск.',
+    'Найди билеты из Новосибирска в Коломбо не через Альфа Травел',lookup+', не ищи пока'])
+    expect(flightRequest(text,names)).toBeUndefined();
+});
+
+test('a separate flight detail list can complete the form without reading unrelated sentences',()=>{
+  const result=flightRequest(request+'15 апреля 2027. Двое взрослых, эконом, без багажа. Запиши на 3 взрослых.',names);
+  expect(result?.query).toBe('авиабилеты Новосибирск Коломбо Альфа-Тревел 2027-04-15 взрослых: 2 эконом без багажа');
+  expect(result?.link).toContain('a=2');
+  expect(flightRequest('Найди билеты из Новосибирска в Коломбо через Альфа Травел, на 15 апреля 2027, двое взрослых, эконом',names)?.link).toContain('sd=150427');
+});
+
 test('only explicit flight details in the question can populate a seller form',()=>{
   for(const date of ['15.04.2027','2027-04-15','15 апреля 2027','15-го апреля 2027']){
     const result=flightRequest(request+date+' для двух взрослых, эконом-класс, без багажа',names);
@@ -15,7 +40,6 @@ test('only explicit flight details in the question can populate a seller form',(
   for(const text of ['31 апреля 2027','15 апреля 2027 и обратно 20 апреля 2027','15 апреля 2027 с ребёнком'])
     expect(flightRequest(request+text+' на двоих эконом',names)?.link).toBeUndefined();
   expect(flightRequest(request+'15 апреля 2027. Встреча на 2 взрослых',names)?.link).toBeUndefined();
-  expect(flightRequest('Не надо искать. '+request+'15 апреля 2027',names)).toBeUndefined();
   expect(flightRequest('Обсудим билеты через Альфа Травел',names)).toBeUndefined();
   expect(flightRequest('Найди билеты в Коломбо из Томска через Альфа Травел',names)?.query)
     .toBe('авиабилеты Томск Коломбо Альфа-Тревел');

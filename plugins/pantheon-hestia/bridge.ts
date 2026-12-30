@@ -70,7 +70,8 @@ function participantText({text='',entities=[]}:Message & {entities?:unknown}){
     if(!['blockquote','expandable_blockquote','text_link','text_mention','url','email','mention'].includes(entity?.type))continue;
     const {offset,length}=entity;
     if(!Number.isSafeInteger(offset)||!Number.isSafeInteger(length)||offset<0||length<1||offset+length>chars.length)return '';
-    chars.fill('\n',offset,offset+length);
+    // Break catalogue phrases without creating a new instruction line.
+    chars.fill('|',offset,offset+length);
   }
   return chars.join('');
 }

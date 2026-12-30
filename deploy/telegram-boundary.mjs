@@ -2,7 +2,7 @@
 import {a as snapshot} from './runtime-snapshot-CHOx-IX-.mjs';
 import {o as normalizeTarget, s as parseTarget} from './targets-CsXx-Ab0.mjs';
 import {n as defaultTelegramAccount} from './account-selection-UmyVcX3v.mjs';
-import {c as metadata, m as hostNotice, o as copyMetadata, x as terminalContent} from './reply-payload-ZGNrJSsP.mjs';
+import {c as metadata, j as setMetadata, m as hostNotice, o as copyMetadata, x as terminalContent} from './reply-payload-ZGNrJSsP.mjs';
 import {researchAuthority,zeusResearch} from './pantheon-zeus-research.mjs';
 
 function forums(config) {
@@ -91,10 +91,12 @@ async function formatOwnerText(payload,account,to,session,messageId) {
   return result?.text?copyMetadata(payload,{...payload,text:result.text}):payload;
 }
 
-export function formatTelegramFinal(payload,context,messageId) {
+export async function formatTelegramFinal(payload,context,messageId) {
   if(!messageId||context.channelId!=='telegram'||context.sessionKey!=='agent:zeus:main'||
      !context.senderId||context.conversationId?.replace(/^telegram:/,'')!==context.senderId)return payload;
-  return formatOwnerText(payload,context.accountId,context.conversationId,context.sessionKey,messageId);
+  const formatted=await formatOwnerText(payload,context.accountId,context.conversationId,context.sessionKey,messageId);
+  // Native metadata follows payload copies without becoming model or Telegram data.
+  return formatted===payload?payload:setMetadata(formatted,{pantheonFormattedReply:true});
 }
 
 export function formatSpecialistReply(payload,input,agent,account,to) {

@@ -176,6 +176,15 @@ PATCHES = {
          'catch{return protectedTurn(e.sessionKey)?{...unchanged(),cancelled:true}:unchanged()}}'
          'async function applyReplyPayloadSendingHook'),
     ),
+    # The durable queue otherwise opts plain text into one blind replay after
+    # an ambiguous submission. This includes the text returned when TTS fails.
+    'delivery-queue-reconciliation-E_Cg_R_W.mjs': (
+        'c986ebf00d407b747e9e5476c64980810cba49fca86c0ecbb39dc09f5ceadec4',
+        ('function isOrdinaryFinalText(e,t){const n=e[0];', '''
+          import {c as replyMetadata} from './reply-payload-ZGNrJSsP.mjs';
+          function isOrdinaryFinalText(e,t){const n=e[0];
+            if(replyMetadata(n)?.pantheonFormattedReply)return false;'''),
+    ),
     'route-reply-T6z4XRpg.mjs': (
         '94138e10666846be6d67718d500297d411386e14028b1dc621933dca43d2148e',
         ('replyPayloadSendingHook:{kind:e.replyKind,channel:d,',
@@ -360,6 +369,34 @@ PATCHES = {
     ),
     'bot-message-DuSSSVSt.mjs': (
         '6cdf27a2163f0e6fe145fc80d297f9435fb84b898dd6282cc7dbdb6c42d5507e',
+        # A formatted payload alone is not evidence of submission. Keep native
+        # preflight failures, rejections and error accounting. Only fence a
+        # second attempt when the original request may already have gone out.
+        ('async function sendPayload(e,t,n){', '''
+          import {c as replyMetadata} from './reply-payload-ZGNrJSsP.mjs';
+          import {u as provenNotSent} from './delivery-recovery.shared-LpqALh5u.mjs';
+          async function sendPayload(e,t,n){
+            if(!n?.durable||!replyMetadata(t)?.pantheonFormattedReply)return sendNativePayload(e,t,n);
+            let attempted=false;
+            try {
+              return await sendNativePayload(e,t,{...n,assertPlatformSendAuthorized:()=>{
+                n.assertPlatformSendAuthorized?.();
+                attempted=true;
+              }});
+            } catch(error) {
+              const durable=e.finalDeliveryError===error&&error?.sentBeforeError===true;
+              if(isChannelPartialDeliveryError(error)||((attempted||durable)&&!provenNotSent(error)&&
+                 !isSafeToRetrySendError(error)&&!isTelegramClientRejection(error))) {
+                e.pantheonUncertainReply=error;
+                e.finalDispatchClaimed=true;
+              }
+              throw error;
+            }
+          }
+          async function sendNativePayload(e,t,n){'''),
+        ('async function settleTelegramReplyNotice(e,t){', '''
+          async function settleTelegramReplyNotice(e,t){
+            if(e.pantheonUncertainReply!=null&&e.pantheonUncertainReply===e.finalDeliveryError)return;'''),
         _before('const buildTelegramMessageContext=async(', '''
           import {ownerReaction} from './pantheon-telegram-reactions.mjs';
           import {acceptsProfiles,sharedStatus} from './pantheon-agent-profiles.mjs';

@@ -348,7 +348,10 @@ export class Bridge {
       const opened=!flight&&criteria.kind==='film'?new Set<object>():undefined;
       if(opened)guard.sourcesFor=(rows,provenance)=>{
         const sources=sourcesFor(rows);
-        if(provenance==='opened')for(const source of sources)opened.add(source);
+        // Deduplication or source limits can hide a cancellation. Skip holes
+        // left by unreachable DuckDuckGo results when counting opened pages.
+        if(provenance==='opened'&&Array.isArray(rows)&&rows.filter(Boolean).length===sources.length)
+          for(const source of sources)opened.add(source);
         return sources;
       };
       try {

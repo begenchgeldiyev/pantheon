@@ -230,7 +230,7 @@ test('whole rows survive whitespace flattening in cited pages',async()=>{
 });
 
 const citedRow=screening('Амели','21:02');
-test('Groq cannot join a screening across a missing page line',async()=>{
+test('Groq cannot verify screenings across missing lines or discarded pages',async()=>{
   // Expose the deployed parser in a disposable copy without calling a provider.
   const dir=mkdtempSync(join(tmpdir(),'film-pages-'));
   try{
@@ -255,7 +255,28 @@ test('Groq cannot join a screening across a missing page line',async()=>{
       expect(await turn.end()).toBe(line===4?'По афише\n'+citedRow+'\n'+url:
         'Не удалось проверить афишу. Не могу подтвердить сеансы после 20:00.');
     }
+    const page=(link:string,text:string)=>({...search,name:'browser.open',
+      output:['L0: page','L1: URL: '+link,'L2: Афиша','L3: '+text].join('\n')});
+    const listed=page(url,citedRow),cancelled=page(url,citedRow+'\nL4: Сеанс отменён');
+    for(const pages of [[listed,cancelled],[cancelled,listed],
+      [page('https://EXAMPLE.org/./listings',citedRow),cancelled],
+      [...Array.from({length:8},(_,i)=>page(url+i,citedRow)),cancelled]]){
+      const reply={model:'openai/gpt-oss-120b',status:'completed',output:[search,...pages,done]};
+      expect(openedPages(reply,{sourcesFor},false)).toHaveLength(pages.length-1);
+      const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[0]},
+        openedPages(reply,guard,false)));
+      expect(await turn.call()).toBe('failed');
+      expect(await turn.end()).toBe('Не удалось проверить афишу. Не могу подтвердить сеансы после 20:00.');
+    }
   }finally{rmSync(dir,{recursive:true,force:true})}
+});
+
+test('an unreachable DuckDuckGo result leaves a hole before a valid opened page',async()=>{
+  const {begin}=await fixture();
+  const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[0]},
+    guard.sourcesFor([,{title:'Афиша',url,snippet:citedRow}],'opened')));
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('По афише\n'+citedRow+'\n'+url);
 });
 
 test('a matching search snippet and cited answer cannot verify a screening',async()=>{

@@ -587,7 +587,8 @@ PATCHES = {
         ('let w=annotateInterSessionPromptText(f,C);', '''
           const imageReplyId=!re&&!e.replyDestination&&e.senderIsOwner===true&&J==='agent:zeus:main'&&
             e.agentChannel==='telegram'&&delegateReply(e.pantheonImageReply,h.canonicalKey,
-              textToHermes && e.agentSessionKey===J && h.canonicalKey===photoKey && h.agentId==='main');
+              textToHermes && e.agentSessionKey===J && h.canonicalKey===photoKey && h.agentId==='main' &&
+              p===undefined ? f : undefined);
           if(imageReplyId)C.imageReplyId=imageReplyId;
           let w=photo?photoDispatchMessage(photo,C):annotateInterSessionPromptText(f,C);'''),
         _before('if(!D&&S?.status===`interrupted`', '''

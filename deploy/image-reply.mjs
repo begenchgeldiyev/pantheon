@@ -146,10 +146,11 @@ export function telegramReply(message,route,config,api,options={},admitted,origi
        'message_thread_id','media_group_id','photo','caption','document','audio','video','voice','sticker']
        .some(key=>message[key]!==undefined)){
     const instruction=Object.freeze({owner:String(chat),request:String(message.message_id)});
-    textInstructions.set(source,()=>{
+    // Snapshot the admitted string. The reply's message object can change later.
+    textInstructions.set(source,{text:message.text,current:()=>{
       const live=config();
       if(live?.agents?.entries?.main && soleOwner(live) && source.current(true))return instruction;
-    });
+    }});
   }
   return source;
 }
@@ -159,11 +160,12 @@ export function bindReply(message,session,current,send){
   return {message,session,send,current:delegated=>Date.now()<expires&&current(delegated),used:false};
 }
 
-export function delegateReply(source,session,textHandoff=false){
+export function delegateReply(source,session,forwardedText){
   if(source?.session!=='agent:zeus:main'||source.message.chat.type!=='private'||!source.current(true)||source.used||
      !['agent:main:main','agent:seneca:main'].includes(session))return;
   const id=randomUUID();
-  transfers.set(id,{session,source,instruction:textHandoff?textInstructions.get(source):undefined});
+  const admitted=textInstructions.get(source);
+  transfers.set(id,{session,source,instruction:admitted && admitted.text===forwardedText?admitted.current:undefined});
   setTimeout(()=>transfers.delete(id),600000).unref();
   return id;
 }
@@ -177,7 +179,7 @@ function delegatedTicket({inputProvenance:p,sessionKey}){
 export function calendarInstruction(turn){
   const p=turn.inputProvenance;
   if(turn.sessionKey!=='agent:main:main'||(turn.agentId && turn.agentId!=='main')||
-     p?.sourceRole==='subagent'||p?.sourcePromptPrefix!==undefined||
+     p?.sourceRole==='subagent'||p?.sourcePromptPrefix!==undefined||p?.sourceSummary!==undefined||
      p?.telegramInstructionId!==undefined)return;
   return delegatedTicket(turn)?.instruction?.();
 }

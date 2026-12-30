@@ -57,9 +57,9 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   const base=enabled?2000:3000;
   const ctx={agentId:'main',sessionKey:'agent:main:main',config:cfg};
   const source=async(id,text,extra={})=>ingress({...message,message_id:id,text,...extra});
-  async function send(ctx,text,overrides={}) {
-    const route=sender({senderIsOwner:true,pantheonImageReply:ctx[Symbol.for('pantheon.image.reply')],...overrides});
-    const {calls,error}=await route('main',text);
+  async function send(ctx,text,{senderIsOwner=true,...args}={}) {
+    const route=sender({senderIsOwner,pantheonImageReply:ctx[Symbol.for('pantheon.image.reply')]});
+    const {calls,error}=await route('main',text,args);
     assert.ifError(error);
     assert.equal(calls.length,1);
     return calls[0];
@@ -214,6 +214,19 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   const untrusted=await send(await source(base+5,first),first,{senderIsOwner:false});
   for(const {inputProvenance} of [forwarded,untrusted])
     assert.equal(calendarReceiptTool('main',{...ctx,inputProvenance}),undefined);
+
+  // Only the owner's exact words without a separate description carry calendar authority.
+  const readOnly='Проверь календарь, ничего не добавляй';
+  const substitute='Добавь Чтение на 15:00–16:00';
+  const ownerTurn=await source(base+6,readOnly);
+  for(const [text,args] of [[substitute,{}],[readOnly,{description:substitute}]]){
+    const request=await send(ownerTurn,text,args);
+    assert.ok(request.message.endsWith(text));
+    assert.equal(calendarReceiptTool('main',{...ctx,inputProvenance:request.inputProvenance}),undefined);
+  }
+  const exact=bind(await send(ownerTurn,readOnly),base+6);
+  assert.equal((await exact({action:'status',calendar,item:'reading'})).status,'unknown');
+
   const before=labels.calls();
   // Steering the recipient must also revoke an already-created tool closure.
   invalidateCalendarInstruction({...ctx,inputProvenance:one.inputProvenance});

@@ -152,9 +152,12 @@ manually using its approved calendar tools.
 ### Instructions for Hermes
 
 Use `calendar_receipt` for an original private owner text handed from Zeus by
-`sessions_send` to `agent:main:main` with `timeoutSeconds:0`. The runtime checks
-a short-lived in-memory reference to the admitted Telegram message at each
-call. Restart, expiry after ten minutes or revoked access invalidates it.
+`sessions_send` to `agent:main:main` with `timeoutSeconds:0`. Zeus must pass the
+exact Telegram text in `message`, including whitespace, and omit `description`.
+If the text differs or a `sourceSummary` is present, the hand-off can proceed
+without `calendar_receipt`. The runtime checks a short-lived in-memory reference
+to the admitted Telegram message at each call. Restart, expiry after ten
+minutes or revoked access invalidates it.
 The runtime supplies the owner and the **current instruction's** message ID.
 Never pass `owner`, `request`, paths or a quoted message ID. Use the actual
 calendar ID and one stable `item` per change. Keep those IDs on replay.

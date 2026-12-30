@@ -30,6 +30,40 @@ class BudgetTest(unittest.TestCase):
     def totals(self,**filters):
         return budget.totals(self.db,self.scope,filters)
 
+    def test_topic_trip_groups_both_payers_and_never_retags_corrections(self):
+        item={k:v for k,v in self.item.items() if k!='trip'}
+        start=self.call(12,'trip',trip='Шри-Ланка')
+        self.assertEqual(start['status'],'ok')
+        self.assertEqual(self.call(12,'trip',trip='Шри-Ланка'),start)
+        self.assertEqual(self.call(12,'trip',trip='Индия')['status'],'conflict')
+        saved=self.call(13,**item)['data']
+        self.call(14,actor='456',**dict(item,amount='50',payer='123'))
+        self.call(15,**dict(item,amount='12',trip=None))
+        self.call(16,**dict(item,amount='42',trip='Индия'))
+        self.assertEqual(self.call(18,'trip',actor='456',trip=None)['status'],'ok')
+        self.assertEqual(self.call(17,'trip',trip='Индия')['status'],'conflict')
+        self.call(19,**dict(item,amount='8'))
+        memory.topic(self.db,self.scope,'35',22,name='Другое',opened=True)
+        self.src['topic']='35'
+        self.call(20,**dict(item,amount='7'))
+        self.assertEqual(self.call(21,'correct',1,ref=saved['ref'],amount='10')['status'],'ok')
+        report=self.totals(trip='Шри-Ланка')
+        self.assertEqual(report['payers'],{'123':5000,'456':1000})
+        self.assertEqual(report['categories'],{'еда':6000})
+        self.assertEqual(self.totals(trip='Индия')['kopecks'],4200)
+        self.assertEqual(self.totals(trip=None)['kopecks'],2700)
+
+    def test_trip_is_local_to_topic_and_only_applies_after_setting(self):
+        self.assertEqual(self.call(12,'trip',trip='Париж')['status'],'ok')
+        self.assertEqual(self.call(13,'trip',trip='   ')['status'],'clarify')
+        self.assertEqual(self.call(14,'trip',trip='Москва',topic='35')['status'],'denied')
+        item={k:v for k,v in self.item.items() if k!='trip'}
+        self.assertEqual(self.call(11,**item)['status'],'conflict')
+        memory.topic(self.db,self.scope,'35',22,name='Другое',opened=True)
+        self.src['topic']='35'
+        self.call(15,**item)
+        self.assertEqual(self.totals(trip='Париж')['kopecks'],0)
+
     def test_personal_counts_quote_does_not(self):
         for i,changes in enumerate([{},dict(amount='5000',payer='123',category='личное',trip=None),
                 dict(amount='3500',date='2026-11-30'),dict(amount='80000',completed=False)]):

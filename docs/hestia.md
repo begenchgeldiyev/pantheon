@@ -127,14 +127,63 @@ this can be shorter than the decoder's 900-second maximum.
 
 ### One-time public questions
 
-Only public phrases from `terms` may leave in a query. Review every phrase and
-key, including combinations, for names of participants, private locations,
-booking references, URLs and personal schedules. Criteria are `kind`, one to six
+Only catalogue phrases and bounded public criteria may leave in a query. Review `terms` including combinations
+for names of participants, private locations, booking references, URLs and personal
+schedules. Criteria are `kind`, one to six
 ordered `subjects` keys and optional `month` (`YYYY-MM`). The one-shot gateway
 uses the verified Zeus profile and a fixed, tool-free context. It has no personal
 session, history, file access or direct delivery. Only Hestia cites the resulting
 HTTPS links in the originating topic. Verification failure while authorized:
-`Не удалось проверить информацию по источникам.` A revoked turn stays silent.
+`Не удалось проверить информацию по источникам.` For flights the reply instead
+explains that prices could not be verified and suggests a carrier or fare search
+site. This is not a second lookup. A revoked turn stays silent.
+
+For [additional public names](adr/0018-one-time-public-names.md), stage the
+following public snapshots separately from the repository. Save the Travelpayouts
+Russian [countries](https://api.travelpayouts.com/data/ru/countries.json),
+[cities](https://api.travelpayouts.com/data/ru/cities.json) and
+[airlines](https://api.travelpayouts.com/data/ru/airlines.json) under their
+original filenames, and the Simple Icons v14.15.0 [titles](https://raw.githubusercontent.com/simple-icons/simple-icons/14.15.0/_data/simple-icons.json)
+as `brands.json`. Run `python3 deploy/public_names.py INPUT_DIR STAGED_PLUGIN/public-names.json`
+after passive plugin installation. Keep the generated file with the matching
+code bundle, owned and writable only by the operator and readable by the gateway.
+The compiler checks input hashes; the plugin checks the exact output hash. A new
+snapshot needs review of both pins. Absence means `terms` alone; a mismatched
+file blocks initialization. No live download or per-user dictionary lookup.
+
+Only whole names matched in the current text or bound original voice transcript
+add keys for this question. The catalogue shown to the model is restricted to
+`terms` and up to 16 local matches. The bridge independently resolves keys from
+the admitted turn. Unrecognized keys require clarification. Scheduled checks
+and watch creation still use `terms` alone. Public pages cannot establish an
+account-specific price or book a flight.
+
+**Alfa Travel.** With the pinned catalogue installed, an explicit request such
+as «Найди билеты из Новосибирска в Коломбо на 15 апреля 2027 через Альфа
+Травел, двое взрослых, эконом, без багажа» uses the two city names and seller
+from this question. The bridge can also add a calendar date, adult count,
+economy class and baggage condition from those words. These are not new
+model parameters or watch criteria. Missing or ambiguous cities need clarification.
+The gateway can finish the single lookup if the model stopped after recording
+the trip. It keeps the result of `budget.trip` separate from flight evidence.
+
+The public Alfa form link preselects the route, departure, adults and economy
+when all four are known. Check baggage in the fare details. The link is a way
+to continue manually, not a citation or evidence of availability. The seller
+can redirect through Alfa ID. The gateway neither signs in nor follows that
+redirect. Quoted prices from other sources are not confirmed Alfa fares.
+Rebuild `public-names.json` with this release before staging: the added
+«Альфа Травел» spelling changes its digest.
+
+**Trip accounting.** In a topic, `budget.trip {trip:"Шри-Ланка 2027"}` sets
+the shared default for new purchases. `context` reports `trip`. Pass a different
+trip or `null` on a purchase to override it, or `budget.trip {trip:null}` to
+stop grouping. Changes do not relabel old purchases. The label is the forum-wide
+grouping key: use distinct labels for separate journeys. `budget.totals` with
+that `trip` includes both participants, with category and payer subtotals in
+kopecks. Unconverted purchases remain in `pending` in original minor units.
+Price inquiries are not purchases. Recovery checks `topic_trips` when present
+and accepts older databases without trip settings.
 
 For the first release set `PANTHEON_RESEARCH_PROVIDER=duckduckgo` and leave
 `PANTHEON_RESEARCH_KEY` unset. [DuckDuckGo Lite](adr/0016-keyless-zeus-search.md)

@@ -9,8 +9,9 @@ import {Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
-import {publicQuery,citedAnswer,sourcesFor,type PublicCriteria,type Research} from './research.ts';
+import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
+import {flightRequest} from './flights.ts';
 import type {Providers,Rule} from './providers.ts';
 
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
@@ -21,7 +22,7 @@ type Source=Origin|JobRef;
 const denied:Result={status:'denied',data:{}};
 const now=()=>Math.floor(Date.now()/1000);
 export const operations=['context','clock','memory.add','memory.correct','memory.forget','calendar.busy',
-  'calendar.list','budget.list','watch.list',
+  'calendar.list','budget.list','budget.trip','watch.list',
   'reminder.create','reminder.change','reminder.list','reminder.cancel','reminder.rules',
   'watch.start','watch.stop','watch.change','budget.add','budget.correct','budget.delete','budget.totals'] as const;
 type Operation=typeof operations[number];
@@ -58,6 +59,21 @@ function sourceItems(text:string,op:string){
     items.push(words(action[2]));
   }
   return items;
+}
+
+// Telegram embeds quotes and link labels in text. Mask their UTF-16 ranges
+// before normalization; keep a phrase boundary even for overlapping entities.
+function participantText({text='',entities=[]}:Message & {entities?:unknown}){
+  if(!Array.isArray(entities))return '';
+  const chars=text.split('');
+  for(const entity of entities){
+    if(!['blockquote','expandable_blockquote','text_link','text_mention','url','email','mention'].includes(entity?.type))continue;
+    const {offset,length}=entity;
+    if(!Number.isSafeInteger(offset)||!Number.isSafeInteger(length)||offset<0||length<1||offset+length>chars.length)return '';
+    // Break catalogue phrases without creating a new instruction line.
+    chars.fill('|',offset,offset+length);
+  }
+  return chars.join('');
 }
 
 function logicalItem(msg:Message,op:string,args:Data){
@@ -108,7 +124,9 @@ export class Bridge {
   private plans=new Plans();
   private rate:ReturnType<typeof historicalRate>;
   scope!:Scope;
-  constructor(rpc:RPC,rate:Parameters<typeof historicalRate>[0]=async()=>null){
+  private readonly names:ReturnType<typeof loadPublicNames>;
+  constructor(rpc:RPC,rate:Parameters<typeof historicalRate>[0]=async()=>null,names=loadPublicNames()){
+    this.names=names;
     this.rpc=rpc;this.rate=historicalRate(rate);
   }
   private call(action:string,params:object={}) {return this.rpc({...params,action,scope:this.scope})}
@@ -202,7 +220,7 @@ export class Bridge {
     const outcome=result(await this.call('invoke',{command:cmd,quote,rule}));
     if(op==='context' && outcome.status==='ok') {
       const {facts}=topicContext(turn.origin,outcome.data.facts as Parameters<typeof topicContext>[1]);
-      return {status:'ok',data:{facts,...this.plans.context(turn.origin)}};
+      return {status:'ok',data:{facts,trip:outcome.data.trip??null,...this.plans.context(turn.origin)}};
     }
     return outcome;
   }
@@ -228,9 +246,18 @@ export class Bridge {
     if(decision!=='allow')return {status:decision,data:{}};
     return this.execute(turn,op,args);
   }
+  searchTerms(turn:TrustedTurn){
+    const msg=this.turns.get(turn);
+    return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
+  }
+  flight(turn:TrustedTurn){
+    const msg=this.turns.get(turn);
+    return msg?flightRequest(participantText(msg),this.names):undefined;
+  }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
-    const query=publicQuery(criteria,new Map(Object.entries(this.settings.terms)));
+    const flight=this.flight(turn);
+    const query=flight?flight.query:publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
     if(!query)return {status:'clarify',data:{}};
     const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted;
     let evidence=null;

@@ -49,6 +49,10 @@ _Avoid_: shared reminder, portfolio monitor
 The spending record for both participants, covering all purchases they report in the shared chat, including personal purchases. It tracks who paid and what they bought without implying that either participant owes the other money.
 _Avoid_: joint purchases only, debt ledger
 
+**Active trip**:
+The trip either participant has chosen for new purchases in one topic. Both participants' reported purchases there count towards it unless they specify otherwise. Changing or ending the active trip does not move previous purchases.
+_Avoid_: planned expense, booking
+
 **Parked**:
 A persona, with its retained history, for an agent that is not configured and is not a hand-off target (Athena, Heracles, Aphrodite).
 _Avoid_: disabled, inactive, archived, removed

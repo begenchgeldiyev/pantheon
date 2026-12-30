@@ -109,7 +109,8 @@ def invoke(db, scope, request, now):
     if 'actor' not in src or not route(db, scope, src, now):
         return memory.DENIED
     if op == 'context' and not args:
-        return state.outcome('ok', facts=memory.facts(db, scope))
+        from . import hestia_budget as budget
+        return state.outcome('ok', facts=memory.facts(db, scope), trip=budget.topic_trip(db, src)[1])
     if op in ('calendar.list','budget.list','watch.list'):
         return listing(db, scope, src, op, args, now)
     if op == 'clock':

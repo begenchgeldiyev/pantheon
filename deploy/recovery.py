@@ -151,6 +151,11 @@ def shared_tables(root: Path, files: dict) -> dict:
                     tables = {r[0] for r in db.execute(f"SELECT name FROM {schema}.sqlite_schema WHERE type='table'")}
                     if not {*required,'recovery_records'} <= tables:
                         raise ValueError('incomplete shared recovery schema')
+                    if schema=='main':
+                        if 'topic_trips' in tables:
+                            required = [*required,'topic_trips']
+                        elif db.execute("SELECT 1 FROM recovery_records WHERE kind='topic_trips'").fetchone():
+                            raise ValueError('missing trip settings')
                     counts[name] = {table:db.execute(f'SELECT count(*) FROM {schema}.{table}').fetchone()[0]
                                     for table in [*required,'recovery_records']}
                     hestia_state.verify_records(db,schema,required)

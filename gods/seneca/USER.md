@@ -23,4 +23,4 @@ Your mortal works at Synecta as a developer on the RZ reflectometer product.
 - Jira keys look like `PNRMN-512`.
 
 **Routine:**
-- The morning standup arrives on weekdays around 09:30 local time.
+- The morning standup arrives on weekdays around 07:00 local time.

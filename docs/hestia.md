@@ -180,10 +180,29 @@ the shared default for new purchases. `context` reports `trip`. Pass a different
 trip or `null` on a purchase to override it, or `budget.trip {trip:null}` to
 stop grouping. Changes do not relabel old purchases. The label is the forum-wide
 grouping key: use distinct labels for separate journeys. `budget.totals` with
-that `trip` includes both participants, with category and payer subtotals in
-kopecks. Unconverted purchases remain in `pending` in original minor units.
+that `trip` includes both participants, with category, payer and contribution
+subtotals in kopecks. Unconverted purchases remain in `pending` in original minor units.
 Price inquiries are not purchases. Recovery checks `topic_trips` when present
 and accepts older databases without trip settings.
+
+**Payers and personal contributions.** If a transfer is unclear, ask only
+which purchase it covered or whether it must be repaid, whichever is missing.
+Only record a gift with `budget.add` or `budget.correct` when the transfer
+explicitly covers all or part of that purchase without repayment.
+In `gift:{from:"11",amount:"1200"}`, `from` identifies the participant other
+than the known payer. The amount is a positive decimal string in the purchase
+currency, up to the purchase price. Use the current `ref` and `revision` from
+`budget.list` to replace the gift or clear it with `gift:null`. The list shows
+`gift` or `null`. Other edits preserve the fixed amount. If a change conflicts
+with the gift, ask whether to replace or clear it. Deleting the purchase also
+removes its gift.
+
+In `budget.totals`, `payers` shows who paid the seller and `contributions`
+credits the gift to the giver and the remainder to the payer. Both views sum
+to the same filtered total in kopecks. The `payer` filter selects purchases
+by who paid the seller. If Anna and Ivan each pay ₽1,200 for a ticket and
+Anna gives Ivan ₽1,200 for his ticket, spending stays at ₽2,400 across two
+purchases. Each paid the seller ₽1,200. Anna contributed ₽2,400 and Ivan ₽0.
 
 For the first release set `PANTHEON_RESEARCH_PROVIDER=duckduckgo` and leave
 `PANTHEON_RESEARCH_KEY` unset. [DuckDuckGo Lite](adr/0016-keyless-zeus-search.md)

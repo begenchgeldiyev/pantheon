@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,8 +12,8 @@ from hestia_state import open_store
 
 class BudgetTest(unittest.TestCase):
     def setUp(self):
-        root=Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.db=self.enterContext(closing(open_store(root)))
+        self.root=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db=self.enterContext(closing(open_store(self.root)))
         self.scope=dict(account='fixture',forum='-100111')
         access.configure(self.db,self.scope,pair=['123','456'],bot='789')
         access.observe(self.db,self.scope,dict(kind='snapshot',count=3,members=['123','456','789'],
@@ -29,6 +30,123 @@ class BudgetTest(unittest.TestCase):
 
     def totals(self,**filters):
         return budget.totals(self.db,self.scope,filters)
+
+    def purchase(self,ref):
+        return self.db.execute('SELECT revision,details FROM purchases WHERE ref=?',(ref,)).fetchone()
+
+    def test_two_tickets_later_gift_survives_restart_and_retries(self):
+        ticket=dict(self.item,amount='1200',purpose='Билет')
+        first=self.call(12,**dict(ticket,payer='123'))['data']['ref']
+        second=self.call(13,actor='456',distinct=[first],**ticket)['data']['ref']
+        paid={'123':120000,'456':120000}
+        self.assertEqual(self.totals()['contributions'],paid)
+        gift={'from':'123','amount':'1200'}
+        result=self.call(14,'correct',1,ref=second,gift=gift)
+        self.assertEqual(result['status'],'ok')
+        self.db.close()
+        self.db=self.enterContext(closing(open_store(self.root)))
+        self.src['update']='22'
+        self.assertEqual(self.call(14,'correct',1,ref=second,gift=gift),result)
+        revision,raw=self.purchase(second)
+        self.assertEqual(revision,2)
+        self.assertEqual(json.loads(raw)['input']['gift'],gift)
+        report=self.totals()
+        self.assertEqual(report['kopecks'],240000)
+        self.assertEqual(report['payers'],paid)
+        self.assertEqual(report['contributions'],{'123':240000,'456':0})
+        self.assertEqual(self.totals(payer='456')['contributions'],{'123':120000,'456':0})
+        self.assertEqual(self.totals(payer='123')['contributions'],{'123':120000})
+        self.assertEqual(self.totals(end='2026-12-09')['contributions'],{})
+        self.assertEqual(self.totals(trip=None)['contributions'],{})
+
+    def test_fixed_gift_edits_cancellation_deletion_and_old_replays(self):
+        gift={'from':'123','amount':'12.34'}
+        saved=self.call(12,**self.item,gift=gift)
+        self.assertEqual(self.call(12,**self.item,gift=gift),saved)
+        ref=saved['data']['ref']
+        self.assertEqual(self.totals()['contributions'],{'123':1234,'456':1498766})
+        self.assertEqual(self.call(13,'correct',1,ref=ref,amount='20')['status'],'ok')
+        self.assertEqual(self.totals()['contributions'],{'123':1234,'456':766})
+        change=dict(ref=ref,gift={'from':'123','amount':'5.01'})
+        changed=self.call(14,'correct',2,actor='456',**change)
+        self.assertEqual(changed['status'],'ok')
+        self.assertEqual(self.totals()['contributions'],{'123':501,'456':1499})
+        self.assertEqual(self.call(15,'correct',2,ref=ref,gift=None)['status'],'conflict')
+        self.assertEqual(self.call(16,'delete',2,ref=ref)['status'],'conflict')
+        self.assertEqual(self.call(17,'correct',3,ref=ref,gift=None)['status'],'ok')
+        cancelled=self.purchase(ref)
+        self.assertIsNone(json.loads(cancelled[1])['input'].get('gift'))
+        self.assertEqual(self.call(14,'correct',2,actor='456',**change),changed)
+        self.assertEqual(self.purchase(ref),cancelled)
+        self.assertEqual(self.totals()['contributions'],{'456':2000})
+        self.assertEqual(self.call(18,'correct',4,ref=ref,gift=gift)['status'],'ok')
+        self.assertEqual(self.call(19,'delete',5,ref=ref)['status'],'ok')
+        self.assertEqual(self.call(14,'correct',2,actor='456',**change),changed)
+        self.assertEqual(self.call(12,**self.item,gift=gift),saved)
+        self.assertIsNone(self.purchase(ref))
+        self.assertEqual(self.totals()['contributions'],{})
+        self.assertEqual(self.totals()['kopecks'],0)
+
+    def test_incompatible_edits_require_explicit_replacement_or_cancellation(self):
+        gift={'from':'123','amount':'500'}
+        ref=self.call(12,**self.item,gift=gift)['data']['ref']
+        before=self.purchase(ref)
+        for msg,edit in enumerate([dict(payer=None),dict(payer='123'),dict(currency='USD',rate='80'),
+                                   dict(amount='499.99'),dict(gift=dict(gift,amount='15001'))],13):
+            with self.subTest(edit=edit):
+                self.assertEqual(self.call(msg,'correct',1,ref=ref,**edit)['status'],'clarify')
+                self.assertEqual(self.purchase(ref),before)
+        replacement={'from':'456','amount':'2'}
+        result=self.call(18,'correct',1,ref=ref,payer='123',currency='USD',amount='3',rate='80',gift=replacement)
+        self.assertEqual(result['status'],'ok')
+        self.assertEqual(self.totals()['payers'],{'123':24000})
+        self.assertEqual(self.totals()['contributions'],{'123':8000,'456':16000})
+        self.assertEqual(self.call(19,'correct',2,ref=ref,currency='RUB',amount='1',gift=None)['status'],'ok')
+        self.assertEqual(self.totals()['contributions'],{'123':100})
+
+    def test_invalid_gifts_do_not_record_a_purchase(self):
+        gift={'from':'123','amount':'1'}
+        invalid=[None,False,[],{},dict(amount='1'),dict(gift,currency='RUB'),
+                 *[{'from':who,'amount':'1'} for who in ('456','789','999',123,None)],
+                 *[dict(gift,amount=value) for value in ('0','-1','1.001','15000.01','NaN','1e2',1,None)]]
+        for msg,value in enumerate(invalid,20):
+            with self.subTest(gift=value):
+                self.assertEqual(self.call(msg,**self.item,gift=value)['status'],'clarify')
+        self.assertEqual(self.call(50,**dict(self.item,payer=None),gift=gift)['status'],'clarify')
+        self.assertEqual(self.call(51,actor='999',**self.item,gift=gift)['status'],'denied')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM purchases').fetchone()[0],0)
+
+    def test_pending_gift_uses_purchase_currency_precision_and_later_rate(self):
+        item=dict(self.item,currency='JPY',amount='3')
+        self.assertEqual(self.call(12,**item,gift={'from':'123','amount':'1.1'})['status'],'clarify')
+        saved=self.call(13,**item,gift={'from':'123','amount':'1'})['data']
+        self.assertTrue(saved['pending'])
+        self.assertEqual(self.totals()['pending'],{'JPY':3})
+        self.assertEqual(self.totals()['contributions'],{})
+        self.assertEqual(self.call(14,'correct',1,ref=saved['ref'],rate='0.505')['status'],'ok')
+        self.assertEqual(self.totals()['pending'],{})
+        self.assertEqual(self.totals()['payers'],{'456':152})
+        self.assertEqual(self.totals()['contributions'],{'123':51,'456':101})
+
+    def test_gift_rounding_across_categories_and_zero_kopeck_lines(self):
+        quote=dict(currency='LKR',date=self.item['date'],nominal=48,amount='1',source='fixture')
+        lines=[dict(amount=amount,category=c) for c,amount in [('a','0.12'),('b','0.60'),('c','0.01')]]
+        item=dict(self.item,currency='LKR',amount='0.73',lines=lines)
+        ref=self.call(12,quote=quote,**item)['data']['ref']
+        # The gift is half a kopeck. Receipt order breaks the tie between
+        # the two lines allocated a kopeck each, before applying any filter.
+        gift={'from':'123','amount':'0.24'}
+        self.assertEqual(self.call(13,'correct',1,ref=ref,gift=gift)['status'],'ok')
+        report=self.totals()
+        self.assertEqual(report['categories'],{'a':1,'b':1,'c':0})
+        self.assertEqual(report['contributions'],{'123':1,'456':1})
+        for category,expected in [('a',{'123':1,'456':0}),('b',{'123':0,'456':1}),('c',{'123':0,'456':0})]:
+            part=self.totals(category=category)
+            self.assertEqual(part['contributions'],expected)
+            self.assertEqual(sum(expected.values()),part['kopecks'])
+        tiny=dict(self.item,currency='LKR',amount='0.01',category='tiny')
+        self.assertEqual(self.call(14,quote=quote,**tiny,gift=dict(gift,amount='0.01'))['status'],'ok')
+        self.assertEqual(self.totals(category='tiny')['contributions'],{'123':0,'456':0})
 
     def test_topic_trip_groups_both_payers_and_never_retags_corrections(self):
         item={k:v for k,v in self.item.items() if k!='trip'}
@@ -129,6 +247,7 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(self.call(12,**dict(self.item,payer=None))['status'],'clarify')
         self.assertEqual(self.totals(payer='123')['kopecks'],0)
         self.assertEqual(self.totals(payer='unknown')['kopecks'],1500000)
+        self.assertEqual(self.totals()['contributions'],{'unknown':1500000})
         access.controls(self.db,self.scope,owner_paused=True,calendar_enabled=True)
         self.assertEqual(self.call(13,**self.item)['status'],'denied')
         self.assertEqual(self.totals(),{})

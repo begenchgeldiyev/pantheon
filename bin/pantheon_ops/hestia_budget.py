@@ -69,14 +69,14 @@ def _rate(args,quote):
     return None,1,None
 
 
-def _allocate(lines,numerator,denominator,total):
-    # Rank original fractional kopecks, before rounding the purchase.
-    shares=[divmod(line['minor']*numerator,denominator) for line in lines]
+def _allocate(lines,numerator,denominator,total,*,weight='minor',target='kopecks'):
+    # Largest remainder, with receipt order breaking ties.
+    shares=[divmod(line[weight]*numerator,denominator) for line in lines]
     shares=[(int(q),r) for q,r in shares]
     remainder=total-sum(q for q,r in shares)
     winners=set(sorted(range(len(lines)),key=lambda i:-shares[i][1])[:remainder])
     for i,line in enumerate(lines):
-        line['kopecks']=shares[i][0]+int(i in winners)
+        line[target]=shares[i][0]+int(i in winners)
 
 
 def _details(args,quote,pair):
@@ -87,6 +87,15 @@ def _details(args,quote,pair):
     payer=args.get('payer')
     if payer is not None and payer not in pair:
         raise ValueError('invalid payer')
+    gift_minor=0
+    if 'gift' in args:
+        gift=args['gift']
+        state._fields(gift,'from amount')
+        if payer is None or gift['from'] not in pair or gift['from']==payer:
+            raise ValueError('invalid gift participants')
+        gift_minor=int(_decimal(gift['amount'],scale)*10**scale)
+        if gift_minor>minor:
+            raise ValueError('gift exceeds purchase')
     trip=args.get('trip')
     category=_text(args['category'])
     raw=args.get('lines',[dict(amount=args['amount'],category=category)])
@@ -110,6 +119,11 @@ def _details(args,quote,pair):
             total=int((minor*numerator/denominator).to_integral_value(rounding=ROUND_HALF_UP))
             state._integer(total)
             _allocate(lines,numerator,denominator,total)
+            if gift_minor:
+                # Convert once, then apportion against actual line kopecks so
+                # even a fully covered receipt never overdraws a rounded line.
+                covered=int((gift_minor*numerator/denominator).to_integral_value(rounding=ROUND_HALF_UP))
+                _allocate(lines,covered,total or 1,covered,weight='kopecks',target='giftKopecks')
     return dict(date=day,currency=currency,minor=minor,payer=payer or 'unknown',purpose=_text(args['purpose']),
                 category=category,trip=None if trip is None else _text(trip),lines=lines,kopecks=total,
                 rate=str(rate) if rate else None,rateSource=source)
@@ -144,7 +158,7 @@ def _apply(db,cmd,quote,key,pair):
         return memory.DENIED
     add=op=='budget.add'
     if add!=(revision==0) or set(args)-{'completed','date','currency','amount','category','purpose','payer',
-                                       'trip','lines','rate','distinct' if add else 'ref'}:
+                                       'trip','lines','rate','gift','distinct' if add else 'ref'}:
         return memory.DENIED
     if add and 'trip' not in args:
         sequence,trip=topic_trip(db,src)
@@ -159,11 +173,16 @@ def _apply(db,cmd,quote,key,pair):
             return memory.CONFLICT
         old=json.loads(row[0])
         original=old['input']
-        if args.get('currency',old['currency'])!=old['currency'] or args.get('date',old['date'])!=old['date']:
+        currency_changed=args.get('currency',old['currency'])!=old['currency']
+        if currency_changed and original.get('gift') and 'gift' not in args:
+            return dict(status='clarify',data={})
+        if currency_changed or args.get('date',old['date'])!=old['date']:
             original.pop('rate',None)
         elif old.get('quote'):
             quote=old['quote']
         args={**original,**args}
+        if args.get('gift') is None:
+            args.pop('gift',None)
     if args.get('completed') is not True:
         return memory.DENIED
     try:
@@ -222,7 +241,7 @@ def totals(db,scope:dict,filters:dict)->dict:
     limit=filters.get('limit')
     if limit is not None:
         state._integer(limit)
-    categories,pending,payers={},{},{}
+    categories,pending,payers,contributions={},{},{},{}
     with state.write(db):
         if not memory._active(db,key):
             return {}
@@ -242,5 +261,11 @@ def totals(db,scope:dict,filters:dict)->dict:
                     categories[category]=categories.get(category,0)+line['kopecks']
                     payer=item['payer']
                     payers[payer]=payers.get(payer,0)+line['kopecks']
+                    covered=line.get('giftKopecks',0)
+                    contributions[payer]=contributions.get(payer,0)+line['kopecks']-covered
+                    if item['input'].get('gift'):
+                        donor=item['input']['gift']['from']
+                        contributions[donor]=contributions.get(donor,0)+covered
     total=sum(categories.values())
-    return dict(kopecks=total,categories=categories,payers=payers,pending=pending,remaining=None if limit is None else limit-total)
+    return dict(kopecks=total,categories=categories,payers=payers,contributions=contributions,
+                pending=pending,remaining=None if limit is None else limit-total)

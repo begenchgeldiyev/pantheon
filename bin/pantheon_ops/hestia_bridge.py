@@ -98,7 +98,9 @@ def listing(db, scope, src, op, args, now):
             items = []
             for ref,rev,detail in rows:
                 item = json.loads(detail)
-                items.append(dict(ref=ref, revision=rev, amount=item['input']['amount'], **{
+                gift = item['input'].get('gift')
+                items.append(dict(ref=ref, revision=rev, amount=item['input']['amount'],
+                    gift=None if gift is None else {k:gift[k] for k in ('from','amount')}, **{
                     k:item[k] for k in ('date','purpose','category','currency','payer','trip','kopecks','rate','rateSource')}))
         return state.outcome('ok', items=items[:20], next=offset+20 if len(items)>20 else None)
 

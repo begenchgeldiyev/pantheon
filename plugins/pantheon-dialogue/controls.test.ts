@@ -61,6 +61,10 @@ test('complete names, IDs and model choices retain tracking and verified switchi
     expect(f.read().tracking.id3).toBeUndefined();
     await f.run('Верни id3');
     expect(f.read().tracking.id3).toBe('tracked');
+    f.rows[2].models[0].model='kimi';
+    expect(await f.run('Купил Kimi')).toContain('Kimi Pro');
+    expect(await f.run('Верни Kimi')).toContain('Kimi Pro: в лимитах');
+    expect(await f.run('Используй Kimi')).toContain('Уточни');
     expect(calls).toBe(0);
     await f.run('Используй id1');
     expect(f.read().profiles.main.connectionId).toBe('id1');
@@ -77,15 +81,24 @@ test('bare use clarifies configured names that also parse as effort or model cho
   let calls=0; const f=fixture(()=>calls++);
   try {
     const before=f.read();
+    const others=f.rows.splice(2);
+    f.rows[1].name='Nova High.';
+    expect(await f.run('Используй Nova High.')).toContain('Уточни');
+    f.rows.push(...others);
     f.rows[1].name='Nova High';
     expect(await f.run('Используй Nova High')).toContain('Уточни');
     f.rows[2].name='Nova';
     expect(await f.run('Используй Nova High')).toContain('Уточни');
     f.rows.reverse();
     expect(await f.run('Используй Nova High')).toContain('Уточни');
+    f.rows[2].name='Nova High.';
+    expect(await f.run('Используй Nova High.')).toContain('Уточни');
     f.rows[0].name='Astra 6.3';
     expect(await f.run('Используй Astra 6.3')).toContain('Уточни');
     expect(await f.run('Используй Astra 6.3 medium')).toContain('Уточни');
+    f.rows[0].name='gpt-6.3-astra';
+    f.rows[0].models[0].model='demo-model';
+    expect(await f.run('Используй Astra 6.3 high')).toContain('Уточни');
     expect(f.read().profiles).toEqual(before.profiles);
     expect(f.read().revision).toBe(before.revision);
     expect(calls).toBe(0);

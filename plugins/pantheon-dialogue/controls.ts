@@ -106,6 +106,8 @@ function report(s:State,rows:Connection[],raw:string) {
   return lines;
 }
 
+const normalize = (text:string) => text.trim().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
+
 function standaloneName(arg:string,inventory:()=>Connection[]) {
   const target=arg.replace(/^на /i,'');
   const quoted=target.match(/^«(.+)»$|^"(.+)"$/);
@@ -118,7 +120,7 @@ function standaloneName(arg:string,inventory:()=>Connection[]) {
   if(!plausible && !connectionName.test(name))return false;
 
   // A configured name can start with «на» or with a shorter known name.
-  const known=[...documentedConnections,...validate(inventory()).flatMap(r=>[r.name,r.id])].map(label=>label.toLowerCase());
+  const known=[...documentedConnections,...validate(inventory()).flatMap(r=>[r.name,r.id])].map(label=>normalize(label).toLowerCase());
   const candidates=[arg.toLowerCase(),name.toLowerCase()];
   if(known.some(label=>candidates.includes(label)))return true;
   if(!plausible || known.some(label=>candidates.some(value=>value.startsWith(label+' '))))return false;
@@ -126,7 +128,7 @@ function standaloneName(arg:string,inventory:()=>Connection[]) {
 }
 
 function parse(text:string) {
-  const input=text.trim().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
+  const input=normalize(text);
   const cmd=input.toLowerCase();
   if (/^(лимиты|лимиьы|лимиы|kbvbns|\/limits|покажи лимиты)$/.test(cmd)) return {op:'limits',arg:''};
   if (/^(подписки|\/subscriptions|покажи подписки)$/.test(cmd)) return {op:'subscriptions',arg:''};
@@ -160,8 +162,8 @@ function parse(text:string) {
   }
 }
 
-function named(rows:Connection[],arg:string) {
-  return rows.filter(r=>equal(r.name,arg) || equal(r.id,arg) || (arg==='kimi' && r.name==='Kimi Pro'));
+function named(rows:Connection[],arg:string,key=(label:string)=>label) {
+  return rows.filter(r=>equal(key(r.name),arg) || equal(key(r.id),arg) || (arg==='kimi' && key(r.name)==='Kimi Pro'));
 }
 
 function selection(arg:string) {
@@ -171,21 +173,30 @@ function selection(arg:string) {
   return {target,choice,effort:effort?.[1]};
 }
 
-function conflictsWithName(rows:Connection[],arg:string) {
-  const {target,choice}=selection(arg);
-  // Neither stripping an effort nor expanding a model alias may hide a connection.
-  return [arg,target].some(name=>name!==choice && named(rows,name).length>0);
+function bareTarget(op:string,arg:string,rows:Connection[]) {
+  const {target,choice}=op==='switch'?selection(arg):{target:arg,choice:arg};
+  const matches=named(rows,choice);
+  // Normalization can hide a visible name at any step. Only the exact choice
+  // may select an account, and a model alias must never select one.
+  const forms=[...new Set([arg,target,choice].map(normalize).filter(Boolean))];
+  if(matches.length>1 || (matches.length && target!==choice) ||
+    forms.some(form=>named(rows,form,normalize).some(r=>form!==choice || r!==matches[0])))return 'ambiguous';
+  if(op==='switch') {
+    const models=rows.flatMap(r=>r.models).filter(m=>forms.includes(normalize(m.model).toLowerCase()));
+    if(models.length)return !matches.length && models.every(m=>equal(m.model,choice))?'known':'ambiguous';
+  }
+  if(matches.length) {
+    const {id,generation}=matches[0];
+    return {id,generation};
+  }
+  if(!choice || documentedConnections.some(name=>equal(name,choice)))return 'known';
 }
 
-function recognized(op:string,arg:string,inventory:()=>Connection[]) {
-  const choice=op==='switch'?selection(arg).choice:arg;
-  if(!choice || documentedConnections.some(name=>equal(name,choice)))return true;
+function preflight(op:string,arg:string,inventory:()=>Connection[]) {
   try {
-    if(op==='clarify')return standaloneName(choice,inventory);
-    const rows=validate(inventory());
-    return named(rows,choice).length>0 || (op==='switch' &&
-      (conflictsWithName(rows,arg) || rows.some(r=>r.models.some(m=>equal(m.model,choice)))));
-  } catch {return false;}
+    if(op==='clarify')return !arg || documentedConnections.some(name=>equal(name,arg)) || standaloneName(arg,inventory);
+    return bareTarget(op,arg,validate(inventory()));
+  } catch {return op!=='clarify' && bareTarget(op,arg,[]);}
 }
 
 export class Controls {
@@ -215,7 +226,8 @@ export class Controls {
     const intent=parse(text);
     if (!intent) return;
     // Ordinary speech must pass through even while a profile change holds the lock.
-    if(intent.bare && !recognized(intent.op,intent.arg,()=>owner()?this.inventory():[]))return;
+    const target=intent.bare && preflight(intent.op,intent.arg,()=>owner()?this.inventory():[]);
+    if(intent.bare && !target)return;
     return this.locked(owner,async(s,rows)=>{
       const {op,arg}=intent;
       if(s.blocked && !['subscriptions','limits','catalog'].includes(op))return unavailable;
@@ -224,7 +236,7 @@ export class Controls {
       s.seen=[...s.seen.slice(-127),key];
       publish(this.file,s);
       if(op==='clarify')return 'Уточни название или ID подключения из списка «Подписки». Не отправляй ключ в чат.';
-      if(intent.bare && op==='switch' && conflictsWithName(rows,arg))return unknown;
+      if(intent.bare && (target==='ambiguous' || !isDeepStrictEqual(target,bareTarget(op,arg,rows))))return unknown;
       const label=(p:Profile)=>rows.find(r=>r.id===p.connectionId && r.generation===p.generation)?.name??'подключение недоступно';
       const describe=(p:Profile)=>`${label(p)} · ${p.model} · ${p.effort}`;
       if(op==='models') {

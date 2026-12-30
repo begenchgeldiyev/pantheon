@@ -88,6 +88,62 @@ test('all operations wired: installed helper, authenticated turns, replay, scope
   assert.equal(await b.admit('test',update(4,'гость',44)),null);
 });
 
+test('ticket gifts preserve seller payments and personal contributions for both participants after restart',async t=>{
+  const {bridge:b,load,rpc}=await fixture(t);
+  const date='2026-12-24';
+  const ticket={date,currency:'RUB',amount:'1200',purpose:'билет',category:'кино',completed:true};
+  function message(id,text,actor,day=date){
+    const input=update(id,text,actor);
+    input.message.date=Date.parse(day+'T12:00:00+07:00')/1000;
+    return input;
+  }
+  const anna=await b.admit('test',message(1,'Я купила билет за 1200 ₽',11));
+  const first=await b.invoke(anna,'budget.add',{...ticket,payer:'11'});
+  assert.equal(first.status,'ok');
+  const ivan=await b.admit('test',message(2,'Я купил второй билет за 1200 ₽',22));
+  const second=await b.invoke(ivan,'budget.add',{...ticket,payer:'22',distinct:[first.data.ref]});
+  assert.equal(second.status,'ok');
+  const {ref,revision}=second.data;
+  const clarification=message(3,'Я подарила Ивану 1200 ₽ на его билет',11);
+  const turn=await b.admit('test',clarification);
+  const gift={from:'11',amount:'1200'};
+  const correct=()=>b.invoke(turn,'budget.correct',{ref,revision,gift});
+  const saved=await correct();
+  assert.equal(saved.status,'ok');
+  assert.deepEqual(await correct(),saved);
+
+  const {Bridge}=await load('bridge');
+  const restarted=new Bridge(rpc);
+  await restarted.setup(settings);
+  assert.equal(await restarted.admit('test',clarification),null);
+  const nextDay=(id,text,actor)=>restarted.admit('test',message(id,text,actor,'2026-12-25'));
+  const report={kopecks:240000,categories:{кино:240000},payers:{'11':120000,'22':120000},
+    contributions:{'11':240000,'22':0},pending:{},remaining:null};
+  const totals=ctx=>restarted.invoke(ctx,'budget.totals',{start:date,end:date});
+  const listed={date,currency:'RUB',amount:'1200',purpose:'билет',category:'кино',trip:null,
+    kopecks:120000,rate:'1',rateSource:'RUB'};
+  const own={...listed,ref:first.data.ref,revision:1,payer:'11',gift:null};
+  const covered={...listed,ref,revision:2,payer:'22',gift};
+  for(const [id,actor] of [[4,11],[6,22]]){
+    const paid=await nextDay(id,'Кто платил продавцу?',actor);
+    assert.deepEqual(await totals(paid),{status:'ok',data:report});
+    const list=await restarted.invoke(paid,'budget.list',{});
+    assert.deepEqual(list.data.items.sort((a,b)=>a.payer.localeCompare(b.payer)),[own,covered]);
+    const shares=await nextDay(id+1,'Какой вклад каждого?',actor);
+    assert.deepEqual((await totals(shares)).data.contributions,report.contributions);
+  }
+
+  const change=await nextDay(8,'Уточняю, я подарила только 500,25 ₽',11);
+  const partial=await restarted.invoke(change,'budget.correct',{ref,revision:covered.revision,gift:{from:'11',amount:'500.25'}});
+  assert.equal(partial.status,'ok');
+  assert.deepEqual((await totals(change)).data,{...report,contributions:{'11':170025,'22':69975}});
+  const remove=await nextDay(9,'Удали мой билет',22);
+  assert.equal((await restarted.invoke(remove,'budget.delete',{ref,revision:partial.data.revision})).status,'ok');
+  assert.deepEqual((await restarted.invoke(remove,'budget.list',{})).data.items,[own]);
+  assert.deepEqual((await totals(remove)).data,{...report,kopecks:120000,categories:{кино:120000},
+    payers:{'11':120000},contributions:{'11':120000}});
+});
+
 function calendarFixture(home){
   // Keep the installed Hermes authority, mapping and conditional operations;
   // only the Google transport is replaced, in the disposable provider process.

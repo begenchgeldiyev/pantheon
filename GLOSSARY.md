@@ -49,6 +49,14 @@ _Avoid_: shared reminder, portfolio monitor
 The spending record for both participants, covering all purchases they report in the shared chat, including personal purchases. It tracks who paid and what they bought without implying that either participant owes the other money.
 _Avoid_: joint purchases only, debt ledger
 
+**Payer**:
+The participant who paid the seller, even when the other participant gave them money for that purchase.
+_Avoid_: message author, gift giver
+
+**Personal contribution**:
+The part of a purchase a participant funded. A gift explicitly made for that purchase counts towards the giver's contribution, leaving the remainder for the payer.
+_Avoid_: payment to the seller, balance owed
+
 **Active trip**:
 The trip either participant has chosen for new purchases in one topic. Both participants' reported purchases there count towards it unless they specify otherwise. Changing or ending the active trip does not move previous purchases.
 _Avoid_: planned expense, booking

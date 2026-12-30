@@ -39,6 +39,7 @@ for(const state of ['ready','locked','blocked','switching']) {
         'Купил подписку на журнал, добавь в расходы','Я купил подписку Nova и запиши в расходы',
         'Купил подписку на журнал запиши расход','Используй подписку Kimi при составлении отчёта',
         'Верни подписку Kimi после отпуска','Верни подписку Kimi завтра',
+        'Используй подписку gpt-6.3-astra завтра','Используй подписку на Astra 6.3 for work',
         'Купил подписку на «Мой новый тариф» запиши расход',
         'Купил подписку «+»','Используй подписку на "Кино + Спорт" для отчёта',
         'Верни подписку Kimi. Напомни завтра.','Используй подписку GPT Team для отчёта',
@@ -118,6 +119,7 @@ test('disconnected and explicit unknown subscriptions get guidance without selec
     const before=f.read();
     for(const text of ['Купил OpenCode Go','Верни Kimi','Я купил подписку Nova',
       'Верни подписку Nova','Используй подписку gpt-6.3-astra','Используй подписку medium',
+      'Используй подписку на Astra 6.3',
       'Купил подписку nova pro plus!','Я купил подписку Яндекс Плюс','Верни подписку',
       'Купил подписку на «Мой новый тариф»','Используй подписку 星云',
       'Купил подписку «Кино + Спорт»','Используй подписку на "Кино + Спорт"',
@@ -137,11 +139,13 @@ test('disconnected and explicit unknown subscriptions get guidance without selec
 test('explicit subscriptions accept the whole configured name even when a shorter name matches',async()=>{
   let calls=0; const f=fixture(()=>calls++);
   try {
+    f.rows[1].name='Astra 6.3 for work';
     f.rows[2].name='İstanbul + Spor';
     f.rows[3].name='GPT Team для работы';
     const before=f.read();
     expect(await f.run('Используй подписку GPT Team')).toContain('Уточни');
     expect(await f.run('Используй подписку на GPT Team для работы')).toContain('Уточни');
+    expect(await f.run('Используй подписку на Astra 6.3 for work')).toContain('Уточни');
     expect(await f.run('Купил подписку НА İSTANBUL + SPOR')).toContain('Уточни');
     const after=readFileSync(f.file,'utf8');
     expect(await f.run('Используй подписку GPT Team for work')).toBeUndefined();

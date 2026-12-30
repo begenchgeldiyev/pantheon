@@ -36,6 +36,7 @@ type Adapter = (op:'verify'|'remove', subject:Partial<Profile>)=>Promise<boolean
 const token = () => randomBytes(16).toString('hex');
 const initial = ['GPT Team','GPT Personal','Kimi Pro'];
 const documentedConnections = [...initial,'Kimi','OpenCode Go'];
+const modelAliases = new Map([['astra 6.3','gpt-6.3-astra']]);
 const unknown = 'Уточни подключение, модель и уровень усилий. Проверь «Подписки» и «Модели».';
 const failed = 'Переключить не удалось. Сохранены предыдущие настройки.';
 const unavailable = 'Управление временно недоступно. Проверь «Модели» и «Подписки» перед повтором.';
@@ -120,7 +121,10 @@ function standaloneName(arg:string,inventory:()=>Connection[]) {
   if(!plausible && !connectionName.test(name))return false;
 
   // A configured name can start with «на» or with a shorter known name.
-  const known=[...documentedConnections,...validate(inventory()).flatMap(r=>[r.name,r.id])].map(label=>normalize(label).toLowerCase());
+  const rows=validate(inventory());
+  const models=new Set(rows.flatMap(r=>r.models.map(m=>m.model.toLowerCase())));
+  for(const [alias,model] of modelAliases)if(models.has(model))models.add(alias);
+  const known=[...documentedConnections,...rows.flatMap(r=>[r.name,r.id]),...models].map(label=>normalize(label).toLowerCase());
   const candidates=[arg.toLowerCase(),name.toLowerCase()];
   if(known.some(label=>candidates.includes(label)))return true;
   if(!plausible || known.some(label=>candidates.some(value=>value.startsWith(label+' '))))return false;
@@ -169,7 +173,7 @@ function named(rows:Connection[],arg:string,key=(label:string)=>label) {
 function selection(arg:string) {
   const effort=arg.match(/(?:^| )(high|medium|low)$/);
   const target=effort?arg.slice(0,effort.index):arg;
-  const choice=target.replace(/^astra 6\.3$/,'gpt-6.3-astra');
+  const choice=modelAliases.get(target)??target;
   return {target,choice,effort:effort?.[1]};
 }
 

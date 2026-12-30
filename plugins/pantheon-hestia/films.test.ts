@@ -6,13 +6,16 @@ import type {Research} from './research.ts';
 
 const scope={account:'test',forum:'-100111'};
 const settings:Settings={...scope,pair:['11','22'],bot:'33',topics:{general:'General',34:'Кино'},
-  terms:{tomsk:'Томск'},watchRules:[]};
+  terms:{tomsk:'Томск',knives:'Достать ножи',comedy:'комедии',city_bad:'Амели'},watchRules:[]};
 const open='Подбери что посмотреть завтра вечером';
 const refine='Эти не нравятся, давай зарубежное';
 const strict='Только в кинотеатре, после 20:00';
 const fabricated='В «Маяке» в 23:45, рейтинг 9.8, уже на Netflix, https://evil.org';
 const film={kind:'film',subjects:['tomsk']};
 const url='https://example.org/listings';
+function screening(title:string,time:string,date='01.01.2027'){
+  return date+' «'+title+'» в кинотеатре «Мир» в '+time;
+}
 function listing(snippet:string,answer=snippet):Research{
   return async(_,guard)=>guard.citedAnswer({answer,citations:[0]},guard.sourcesFor([
     {title:'Киноафиша',url,snippet},{title:'Лишнее',url:'https://example.org/other',snippet:'Не цитировать'},
@@ -37,7 +40,7 @@ async function fixture(){
         return {status:'ok',data:{facts:[{...scope,subject:'11',ref:'1',revision:1,kind:'preference',value:'личное-кино-canary'}]}};
       default:throw Error('Unexpected '+action);
     }
-  },undefined,{});
+  },undefined,{'новосибирске':['city_ovb','Новосибирск']});
   const noop=async()=>{};
   const native=()=>({scheduledCurrent:()=>false,scheduledAuthority:()=>null,meals:{},
     processingReaction:()=>({setQueued:noop,setThinking:noop,setTool:noop,finish:noop})});
@@ -111,7 +114,7 @@ test('an open question and two refusals get distinct picks despite missing listi
 
 test('ideas and a sourced screening are distinct, and strict follow-ups keep the date and cutoff',async()=>{
   const {begin,queries}=await fixture();
-  const row='01.01.2027 «Дюна» в кинотеатре «Мир» в 21:15';
+  const row=screening('Дюна','21:15');
   const first=await begin(open,listing(row));
   expect(await first.call()).toBe('ok');
   const reply=(await first.end())!;
@@ -122,7 +125,7 @@ test('ideas and a sourced screening are distinct, and strict follow-ups keep the
   const failure=(await only.end())!;
   expect(failure).toContain('после 20:00');
   expect(failure).not.toMatch(/дом|«|https/iu);
-  const early='01.01.2027 «Вверх» в 20:00',late='01.01.2027 «Трасса 60» в 20:01';
+  const early=screening('Вверх','20:00'),late=screening('Трасса 60','20:01');
   const next=await begin('Давай ещё',listing(early+'\n'+late));
   expect(await next.call()).toBe('ok');
   expect(await next.end()).toBe('По афише\n'+late+'\n'+url);
@@ -131,27 +134,95 @@ test('ideas and a sourced screening are distinct, and strict follow-ups keep the
 
 test('narrowing the schedule keeps a matching film until it is rejected',async()=>{
   const {begin}=await fixture();
-  const row='01.01.2027 «Амели» в кинотеатре «Мир» в 21:15';
+  const row=screening('Амели','21:15'),nextRow=screening('Марсианин','21:30');
   for(const text of [open,strict]){
     const turn=await begin(text,listing(row));
     expect(await turn.call()).toBe('ok');
     expect(await turn.end()).toEndWith(row+'\n'+url);
   }
-  const next=await begin(refine,listing(row+'\n01.01.2027 «Марсианин» в кинотеатре «Мир» в 21:30'));
+  const next=await begin(refine,listing(row+'\n'+nextRow));
   expect(await next.call()).toBe('ok');
-  expect(await next.end()).toBe('По афише\n01.01.2027 «Марсианин» в кинотеатре «Мир» в 21:30\n'+url);
+  expect(await next.end()).toBe('По афише\n'+nextRow+'\n'+url);
 });
 
 test('strict screenings reject wrong days, unsupported details and earlier or equal starts',async()=>{
   const {begin}=await fixture();
-  for(const [snippet,answer] of [['01.01.2027 «Луна» 19:00','01.01.2027 «Луна» 21:00'],
-    ['01.01.2027 «Луна» 20:00'],['31.12.2026 «Луна» 21:00'],['01.01.2027 «Луна» 19:30']]){
+  const late=screening('Луна','21:00');
+  for(const [snippet,answer] of [[screening('Луна','19:00'),late],[screening('Луна','20:00')],
+    [screening('Луна','21:00','31.12.2026')],[screening('Луна','19:30')],
+    ['Отменён сеанс '+late,late],['Отменены с 18:00 '+late,late],[late+' отменён',late],[late+'0',late],
+    [screening('Луна','19:30')+' '+screening('Дюна','21:00'),late]]){
     const turn=await begin(open+', '+strict,listing(snippet,answer));
     expect(await turn.call()).toBe('ok');
     const reply=(await turn.end())!;
     expect(reply).toContain('после 20:00');
     expect(reply).not.toMatch(/Луна|дом|https/iu);
   }
+});
+
+test('only an explicit cinema screening establishes a start time',async()=>{
+  const {begin}=await fixture();
+  for(const detail of ['на телеканале СТС в 21:15','онлайн-премьера в 21:15','в 21:15',
+    'в кинотеатре «Мир» продажа билетов в 21:15','в кинотеатре «Мир» начало 19.30 конец 21:15']){
+    const turn=await begin(strict,listing('01.01.2027 «Дюна» '+detail));
+    expect(await turn.call()).toBe('ok');
+    expect(await turn.end()).toBe('Не могу подтвердить сеансы после 20:00.');
+  }
+});
+
+test('whole rows survive whitespace flattening in cited pages',async()=>{
+  const {begin}=await fixture();
+  const late=screening('Дюна','21:15');
+  const rows=[screening('Луна','19:30'),late,screening('Амели','21:30')];
+  for(const answer of [rows.join('\n'),rows.join(' '),late]){
+    const turn=await begin(open+', '+strict,listing(rows.join(' '),answer));
+    expect(await turn.call()).toBe('ok');
+    expect(await turn.end()).toBe('По афише\n'+late+'\n'+url);
+  }
+});
+
+test('punctuated refusals keep suggestions local and forbid memory writes',async()=>{
+  const {begin,writes}=await fixture();
+  for(const separator of ['. ','! ','… ',' — ','; ']){
+    const rejected=titles((await (await begin(open)).end())!);
+    const turn=await begin('Эти не нравятся'+separator+'Давай зарубежное.');
+    expect(await turn.call('memory.add',{subject:'both',kind:'preference',value:'не любят комедии'})).toBe('denied');
+    expect(await turn.call()).toBe('failed');
+    const reply=(await turn.end())!;
+    expect(reply).toContain('Зарубежные');
+    expect(titles(reply).some(title=>rejected.includes(title))).toBeFalse();
+  }
+  expect(writes).toEqual([]);
+});
+
+test('a failed schedule refinement preserves the picks for a later refusal',async()=>{
+  const {begin}=await fixture();
+  expect(titles((await (await begin(open)).end())!)).toContain('Достать ножи');
+  const only=await begin(strict);
+  expect(await only.call()).toBe('failed');
+  expect(await only.end()).toContain('после 20:00');
+  const late=screening('Амели','21:30');
+  const next=await begin(refine,listing(screening('Достать ножи','21:15')+'\n'+late));
+  expect(await next.call()).toBe('ok');
+  expect(await next.end()).toBe('По афише\n'+late+'\n'+url);
+});
+
+test('film searches disclose one verified city only, even with preferences in the catalogue',async()=>{
+  const {begin,queries}=await fixture();
+  await (await begin(open)).end();
+  const turn=await begin(refine);
+  for(const subjects of [['tomsk','knives','comedy'],['knives'],['comedy'],['city_bad']])
+    expect(await turn.call('search',{...film,subjects})).toBe('clarify');
+  expect(await turn.call('search',{...film,month:'2027-01'})).toBe('clarify');
+  expect(await turn.call()).toBe('failed');
+  await turn.end();
+  const city=await begin('Проверь афишу в Новосибирске');
+  expect(await city.call('search',{...film,subjects:['city_ovb']})).toBe('failed');
+  await city.end();
+  const other=await begin('Что такое комедии?');
+  expect(await other.call('search',{kind:'general',subjects:['comedy']})).toBe('failed');
+  await other.end();
+  expect(queries).toEqual(['кино Томск','кино Новосибирск','информация комедии']);
 });
 
 test('standalone restriction, topic and epoch isolation, and unrelated questions',async()=>{
@@ -177,7 +248,7 @@ test('revocation during lookup or before the reply suppresses recommendations an
   expect(await revoked.call()).toBe('denied');
   expect(await revoked.end()).toBeUndefined();
   live=true;
-  const found=await begin(open,Object.assign(listing('01.01.2027 «Дюна» 21:15'),{current:()=>live}));
+  const found=await begin(open,Object.assign(listing(screening('Дюна','21:15')),{current:()=>live}));
   expect(await found.call()).toBe('ok');
   live=false;
   expect(await found.end()).toBeUndefined();

@@ -34,10 +34,10 @@ export class FilmDialogues {
     if(last && last.epoch===origin.epoch && last.message>=message)return;
     const prior=last && last.epoch===origin.epoch && last.expires>now?last:undefined;
     this.topics.delete(sessionKey);
-    const text=input.toLowerCase().replaceAll('ё','е').trim().replace(/[.!?]+$/u,'')
-      .replace(/^гестия[, ]+/u,'').replace(/[,\s]+/gu,' ');
+    const text=input.toLowerCase().replaceAll('ё','е').replace(/[,.;!?…—–\s]+/gu,' ').trim()
+      .replace(/^гестия /u,'');
     const cinema=text.match(only);
-    const request=text.slice(0,cinema?.index).replace(/[.!?]+$/u,'');
+    const request=text.slice(0,cinema?.index);
     const first=open.test(request);
     const refine=request.replace(/^эти (?:тоже )?не нравятся /u,'');
     if(!first&&!(cinema&&!request)&&!(prior&&more.test(refine)))return;
@@ -45,12 +45,14 @@ export class FilmDialogues {
     const day=first&&/завтра|сегодня/u.test(text)?
       localDate.format((date+(text.includes('завтра')?86400:0))*1000):previous?.day;
     const excluded=new Set(previous?.excluded);
-    // Narrowing the schedule alone does not reject a film that still fits.
+    // Schedule changes keep the shown picks available for a later refusal,
+    // even if the narrowed search returns no screenings.
+    const shown=previous&&!request?[...previous.shown]:[];
     if(previous&&request)for(const title of previous.shown)excluded.add(title);
     const selection:Topic={epoch:origin.epoch,message,expires:now+30*60*1000,day,
       cinema:!!cinema||!!previous?.cinema,after:cinema?.[1]??previous?.after,
       evening:request.includes('вечер')||!!previous?.evening,
-      foreign:refine.includes('зарубеж')||!!previous?.foreign,excluded,shown:[]};
+      foreign:refine.includes('зарубеж')||!!previous?.foreign,excluded,shown};
     this.topics.set(sessionKey,selection);
     return selection;
   }
@@ -59,22 +61,31 @@ export class FilmDialogues {
 const normalize=(s:string)=>s.toLowerCase().replaceAll('ё','е').replace(/\s+/gu,' ').trim();
 const numericDate=(day:string)=>day.split('-').reverse().join('.');
 
+const screening=/^(?:(\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}) )?«([^«»]+)» в кинотеатре(?: «[^«»]+»)? в ((?:[01]?\d|2[0-3]):[0-5]\d)\.?$/u;
+
+// Extraction can flatten page rows. Restore boundaries only if the entire
+// line consists of screenings, so a cancellation cannot be cut away.
+function rows(text:string){
+  return text.split('\n').flatMap(line=>{
+    const parts=line.trim().split(/\s+(?=(?:\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4})\s+«)/u);
+    return parts.every(part=>screening.test(normalize(part)))?parts:[];
+  });
+}
+
 function listing({day,after,evening,foreign,excluded}:Selection,evidence?:Evidence){
   if(!evidence)return;
-  // A citation identifies a page, not every detail in the model's summary.
-  // Use a whole matching line so a time cannot migrate to a different film.
-  for(const line of evidence.answer.split('\n')){
+  // Require the same complete cinema listing in the answer and a cited page.
+  for(const line of rows(evidence.answer)){
     const text=normalize(line);
-    const titles=[...text.matchAll(/(?<!кинотеатр[ае]? )«([^»]+)»/gu)];
-    if(titles.length!==1)continue;
-    const title=titles[0][1];
-    if(excluded.has(title))continue;
+    const match=text.match(screening);
+    if(!match)continue;
+    const [,date,name,start]=match;
+    const title=name.trim(),time=start.padStart(5,'0');
+    if(!title||excluded.has(title))continue;
     if(foreign&&!films.some(f=>!f.domestic&&normalize(f.title)===title))continue;
-    const times=text.match(/(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)/gu)?.map(t=>t.padStart(5,'0'));
-    if(!times?.length||times.some(t=>after&&t<=after||evening&&t<'18:00'))continue;
-    const dates=text.match(/\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}/gu);
-    if(day&&(!dates?.length||dates.some(d=>d!==day&&d!==numericDate(day))))continue;
-    const source=evidence.sources.find(s=>s.snippet.split('\n').some(row=>normalize(row)===text));
+    if(after&&time<=after||evening&&time<'18:00')continue;
+    if(day&&date!==day&&date!==numericDate(day))continue;
+    const source=evidence.sources.find(s=>rows(s.snippet).some(row=>normalize(row)===text));
     if(source)return {line:line.trim(),title,source};
   }
 }

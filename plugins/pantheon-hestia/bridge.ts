@@ -9,7 +9,7 @@ import {calendarIntent,Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
-import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
+import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,matchedNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
 import {FlightDrafts} from './flight-drafts.ts';
 import type {Providers,Rule} from './providers.ts';
@@ -319,11 +319,22 @@ export class Bridge {
     if(ending)this.flights.deferReply(turn);
     return this.flights.flight(turn);
   }
+  private filmCity(turn:TrustedTurn,term:string){
+    // Catalogue keys can also name genres and rejected films. Apart from
+    // the local city, require a verified place in the participant's question.
+    if(term==='Томск')return true;
+    for(const city of matchedNames(this.names,this.participantText(turn)))
+      if(/^city_[a-z]{3}$/.test(city.key)&&city.term===term&&['в','во'].includes(city.previous))return true;
+    return false;
+  }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
     const flight=this.flights.flight(turn,!signal.aborted);
-    const query=flight?flight.query:publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
+    const terms=new Map(Object.entries(this.searchTerms(turn)));
+    const query=flight?flight.query:publicQuery(criteria,terms);
     if(!query)return {status:'clarify',data:{}};
+    if(!flight&&criteria.kind==='film'&&(criteria.subjects.length!==1||criteria.month!==undefined||
+      !this.filmCity(turn,terms.get(criteria.subjects[0])!)))return {status:'clarify',data:{}};
     if(signal.aborted)return {status:'failed',data:{}};
     const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted&&this.flights.current(turn);
     let evidence=null;

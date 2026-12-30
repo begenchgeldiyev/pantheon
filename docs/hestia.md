@@ -162,7 +162,10 @@ several titles with a short reason for each before asking about tastes. On
 all current constraints and exclude rejected titles as the dialogue continues
 in that topic. One rejection establishes no lasting preference for
 either participant. Keep tastes, rejections and conversation history local.
-Only approved public criteria may enter a `film` query.
+A `film` query accepts one city key and no month. Its catalogue value must
+be the local city `Томск` or a city verified by the public dictionary after
+«в» or «во» in the current question. Titles and genres stay local even if
+they are catalogue entries.
 
 Keep home ideas separate from verified screenings. Report showtimes,
 venues, ratings or streaming availability only when the opened pages cited

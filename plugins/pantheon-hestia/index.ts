@@ -28,7 +28,7 @@ type Message=Record<string,any>;
 type Entry={turn:TrustedTurn;msg:Message;research?:Research};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
-  lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];generated?:boolean;
+  lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;dishSelection?:boolean;
   timedOut?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
@@ -54,6 +54,7 @@ budget.cashback {ref,revision,recipient:ID,expected?,received?,expectedDate?,rec
 Для отчёта о кешбэке вызови budget.totals и покажи отдельно уплаченное (kopecks), полученный кешбэк (cashback.received), фактические расходы (cashback.net), сколько ещё ждём (cashback.expected) и прогноз расходов (cashback.forecast). Только полученное уменьшает фактические расходы, остаток уменьшает лишь прогноз. Поездку, плательщика и дату определяет покупка. Для pending и при фильтре category кешбэк не учитывается.
 Для просьбы вести расходы поездки в этой теме вызови budget.trip {trip:название поездки} до поиска, для остановки — {trip:null}. Если название неясно, уточни. Успех только при status:ok. Сбой учёта не отменяет поиск. Учитывай только совершённые покупки, не цены из поиска. В budget.add без trip применяется поездка темы (activeTrip), trip:null исключает покупку из поездки. Для итога путешествия вызови budget.totals с trip, укажи категории и плательщиков (payers) в копейках, pending отдельно в исходных валютах. В ответе переведи копейки в рубли.
 search {kind:flights/concert/hotel/series/film/food/travel/general,subjects:ключи каталога[],month?:YYYY-MM}. watch.start {criteria:как search,threshold:число или null,once:boolean,deadline,cadence?}, change {ref,revision,cadence}, stop {ref,revision}.
+На «Дай фотографии» возьми предыдущий список блюд из переписки в этой теме. Вызови photo {subjects:[ключи]} один раз, без search, ссылок, count и generate. Передай 1–6 разных ключей в исходном порядке. Для 1–3 будет по одному фото, для 4–6 инструмент сам задаст вопрос из data.question (clarify), заверши NO_REPLY. На ответ «2 и 5» или названия возьми именно выбранные блюда из этого вопроса в истории текущей темы, вызови photo с их ключами в порядке выбора. Если блюд больше шести или не все есть в каталоге, перечисли варианты из переписки и спроси, какие 1–3 показать по названию или номеру. Не подменяй блюда похожими.
 photo {subject:ключ каталога,count?:1–3,generate?:true} — приложить к ответу фото из интернета, в том числе по своей инициативе, если полезно. Для «Скинь фотографию ужина» выбери предложенное в этой теме блюдо, например fried_rice. Это пример, а не снимок вашего ужина. Если неясно, уточни. generate:true — только по прямой просьбе нарисовать, один рисунок. Подпись и источник добавятся автоматически. Если нужен только снимок, заверши NO_REPLY. Не заявляй о доставке.
 Для разовой проверки вызови search. В ответе опирайся только на полученные факты. Ссылки добавятся автоматически. После получения источников не вызывай инструменты.
 Каталог включает распознанные в этом вопросе страны, города и компании только для разового поиска. Выбирай по смыслу до шести ключей, не передавай личные данные. Если названия нет или оно неоднозначно, уточни город, страну или написание. Для билетов через конкретный сервис проверь открытые источники через search с направлением и ключом сервиса, даже без доступа к его форме. Не выдавай общие цены за доступный тариф сервиса. Если тариф не подтверждён, предложи сравнить на сайте авиакомпании или через Авиасейлс.
@@ -115,6 +116,13 @@ function answer(messages:Message[]) {
   return typeof text==='string'?text.trim():'';
 }
 
+// Keep ordinary research intact. A bare photo follow-up must never become
+// a search response, even if the model skips photo or supplies invalid keys.
+function asksForPhotos(msg:Message){
+  const text=(msg.text??msg.caption??'').trim().replace(/\s+/gu,' ');
+  return /^(?:пожалуйста[, ]+)?(?:(?:дай|покажи|пришли|скинь|отправь|можно)[, ]+)?(?:пожалуйста[, ]+)?(?:фото|фотографии|фотографию|фотки|фотку|снимки|снимок)(?: (?:ужина|этих блюд|блюд))?(?:[, ]+пожалуйста)?[.!?…]*$/iu.test(text);
+}
+
 function validate(settings:Settings,cfg:any) {
   const bindings=cfg.bindings?.filter((b:any)=>b.agentId==='hestia');
   const match=bindings?.[0]?.match;
@@ -137,7 +145,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   // OpenClaw rewrites plugin imports through its TS loader. Use Node's native
   // module cache so scheduled checks see the gateway's live config and revocations.
   const {scheduledResearch,scheduledCurrent,scheduledAuthority,forumQuotaSource}=createRequire(boundary)(boundary);
-  const {imageRequest,illustrate,meals}=createRequire(boundary)('./pantheon-image-reply.mjs');
+  const {photoRequests,illustrate,meals}=createRequire(boundary)('./pantheon-image-reply.mjs');
+  const photoTerms={...meals,...settings.terms};
   const {processingReaction}=createRequire(boundary)('./pantheon-telegram-reactions.mjs');
   if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
@@ -210,7 +219,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       runs.set(id,{entry,media,timer,ready:false,status});
       const input={actor:turn.origin.actor,date:msg.date,text:msg.text??msg.caption??'',attachment:!!media,originalVoice};
       const result=await agent.run({sessionKey:turn.sessionKey,message:JSON.stringify(input),deliver:false,idempotencyKey:id,
-        extraSystemPrompt:guidance+`\nУчастники: ${settings.pair.join(', ')}. Каталог: ${JSON.stringify(bridge.searchTerms(turn))}. Дополнительно для photo: ${JSON.stringify(meals)}`});
+        extraSystemPrompt:guidance+`\nУчастники: ${settings.pair.join(', ')}. Каталог: ${JSON.stringify(bridge.searchTerms(turn))}. Дополнительно для photo: ${JSON.stringify(photoTerms)}`});
       if(result.runId!==id || result.sessionKey!==turn.sessionKey){await status.finish('cancelled');finish(id)}
     } catch {await status.finish('failed');finish(id)}
     finally {for(const e of entries)if(e!==entry||!runs.has(id))bridge.close(e.turn)}
@@ -265,9 +274,11 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   async function act(ctx:Context,run:Run,input:any):Promise<Result>{
     const {turn,msg}=run.entry;
     if(!run.ready||!input||Object.keys(input).some(k=>!['op','args'].includes(k))||!ops.includes(input.op)||
-        !input.args||Object.getPrototypeOf(input.args)!==Object.prototype||!await bridge.current(turn,run.entry.research)||
-        find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
+        !input.args||Object.getPrototypeOf(input.args)!==Object.prototype)return denied;
     const {op,args}=input;
+    const requests=op==='photo'?photoRequests(args,msg,settings.terms):undefined;
+    if(op==='photo'&&!requests||op==='search'&&asksForPhotos(msg)||!await bridge.current(turn,run.entry.research)||
+        find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
     if(op==='reaction'){
       if(bridge.blocksReaction(turn))return denied;
       await run.status.idle();
@@ -278,16 +289,32 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     }
     void run.status.setTool();
     if(op==='shopping.list')return shoppingList(args);
-    if(op==='photo'){
-      const input=imageRequest(args,msg,settings.terms);
-      if(!input)return denied;
+    if(requests){
+      run.dishSelection=Object.hasOwn(args,'subjects');
+      if(requests.length>3){
+        const choices=requests.map(({name}:{name:string},i:number)=>`${i+1}. ${name}`);
+        const question='Какие 1–3 блюда показать на фото? Укажите названия или номера.\n'+choices.join('\n');
+        run.photos=[];
+        run.photoNote=question;
+        return {status:'clarify',data:{question}};
+      }
       const lookup=run.lookup=new AbortController();
       const current=async()=>!lookup.signal.aborted&&await bridge.current(turn,run.entry.research)&&find(ctx)===run;
       try{
-        run.generated=input.generate;
-        run.photos=await illustrate(input,current);
-        if(!await current())return denied;
-        return run.photos?.length?{status:'ok',data:{attached:run.photos.length}}:{status:'failed',data:{}};
+        const photos:Photo[]=[],missing:string[]=[];
+        for(const request of requests){
+          const found=await illustrate(request,current);
+          if(!await current())return denied;
+          if(found.length)photos.push(...found);
+          else missing.push(request.name);
+        }
+        run.photos=photos;
+        if(!photos.length){
+          run.photoNote=requests[0].generate?'Не удалось создать изображение.':'Не нашла подходящего фото.';
+          return {status:'failed',data:{}};
+        }
+        if(missing.length)run.photoNote='Не нашла фото для '+(missing.length===1?'блюда':'блюд')+' «'+missing.join('», «')+'».';
+        return {status:'ok',data:{attached:photos.length,...missing.length&&{missing}}};
       }finally{delete run.lookup}
     }
     if(op==='search'){
@@ -344,18 +371,29 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         return;
       }
       if(!event.success&&!run.failed&&!run.photos)return;
-      const flight=run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
+      const bare=asksForPhotos(msg);
+      const flight=bare||run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
       if(flight?.query&&!run.evidence&&!run.failed){
         const result=await act(ctx,run,{op:'search',args:{kind:'flights'}});
         if(result.status!=='ok'&&result.status!=='failed')return;
         if(result.status==='failed')outcome=run.timedOut?'cancelled':'failed';
       }
       let text=flight?flightReply(flight,run.evidence?.answer):run.failed??answer(event.messages);
-      if(run.photos&&!run.photos.length)text=run.generated?'Не удалось создать изображение.':'Не нашла подходящего фото.';
       if(!flight&&run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
       if(run.tripResult&&(flight||run.failed))text=run.tripResult+'\n\n'+text;
+      // A link fallback can include a false failure claim and orphan dish names.
+      // Keep independent advice when a legacy photo illustrates a longer answer.
+      if((bare||run.dishSelection)&&containsLink(text))text='';
+      else if(run.photos)text=text.split('\n').filter(line=>!containsLink(line)).join('\n').trim();
       if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
+      if(run.photos){
+        // Keep the prepared reply valid even if the model adds too much prose.
+        if(!run.photos.length||text.length+(run.photoNote?.length??0)+1>4096)text='';
+        if(run.photoNote)text=[text,run.photoNote].filter(Boolean).join('\n');
+      }else if(bare&&(!text.includes('?')||text.length>4096)){
+        text='Какие 1–3 блюда показать на фото? Укажите названия или номера из списка.';
+      }
       if(!text&&!run.photos?.length){
         if(outcome==='done')outcome='silent';
         return;
@@ -367,7 +405,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         audio=await provider.synthesize(value);return randomUUID();
       }):[];
       if(run.photos?.length)parts.unshift({kind:'photo',ref:randomUUID()});
-      for(const {url} of run.evidence?.sources??[]){
+      for(const {url} of bare||run.photos?[]:run.evidence?.sources??[]){
         const last=parts.at(-1);
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
         else parts.push({kind:'text',text:url});

@@ -3,10 +3,16 @@ import {isDeepStrictEqual} from 'node:util';
 
 // Only reviewed public labels may leave the shared forum. The model picks a
 // key, never a URL, a filename, a transcript excerpt or a Telegram recipient.
-export const meals={fried_rice:'egg fried rice',pasta:'pasta',carbonara:'spaghetti carbonara',
-  chicken_rice:'chicken with rice',baked_chicken:'roast chicken',salmon:'grilled salmon',
-  omelette:'omelette',pizza:'pizza',pilaf:'pilaf',borsch:'borscht',soup:'soup',
-  buckwheat:'buckwheat porridge',salad:'vegetable salad',pancakes:'pancakes',dumplings:'pelmeni'};
+const dishes={
+  fried_rice:['egg fried rice','жареный рис с яйцом'],pasta:['pasta','паста'],
+  carbonara:['spaghetti carbonara','паста карбонара'],chicken_rice:['chicken with rice','курица с рисом'],
+  baked_chicken:['roast chicken','запечённая курица'],salmon:['grilled salmon','лосось на гриле'],
+  omelette:['omelette','омлет'],pizza:['pizza','пицца'],pilaf:['pilaf','плов'],borsch:['borscht','борщ'],
+  soup:['soup','суп'],buckwheat:['buckwheat porridge','гречневая каша'],salad:['vegetable salad','овощной салат'],
+  pancakes:['pancakes','блины'],dumplings:['pelmeni','пельмени'],shrimp_pasta:['shrimp pasta','паста с креветками'],
+  chicken_teriyaki:['chicken teriyaki with rice','курица терияки с рисом'],shawarma:['shawarma','домашняя шаурма'],
+};
+export const meals=Object.fromEntries(Object.entries(dishes).map(([key,[,name]])=>[key,name]));
 
 function requested(message){
   if(message.forward_origin||message.forward_from||message.forward_date||message.is_automatic_forward||
@@ -22,9 +28,30 @@ export function imageRequest(args,message,terms){
   const {subject,count=1,generate=false}=args;
   if(typeof subject!=='string'||![1,2,3].includes(count)||typeof generate!=='boolean'||
      generate&&(count!==1||!requested(message)))return;
-  const label=terms===undefined?subject:Object.hasOwn(terms,subject)?terms[subject]:Object.hasOwn(meals,subject)?meals[subject]:null;
+  let label=subject,name;
+  if(terms!==undefined){
+    if(Object.hasOwn(terms,subject))label=name=terms[subject];
+    else if(Object.hasOwn(dishes,subject))[label,name]=dishes[subject];
+    else return;
+  }
   if(typeof label!=='string'||!/^\p{L}[\p{L}\p{M}0-9 '-]{0,79}$/u.test(label))return;
-  return {label,count,generate};
+  return {label,count,generate,...name&&{name}};
+}
+
+// Only Hestia supplies a public catalogue. Resolve the entire selection before
+// allowing the first lookup, even when the result will be a clarification.
+export function photoRequests(args,message,terms){
+  if(!terms||!args||Object.getPrototypeOf(args)!==Object.prototype)return;
+  if(!Object.hasOwn(args,'subjects')){
+    const single=imageRequest(args,message,terms);
+    if(single)return [single];
+    return;
+  }
+  const {subjects}=args;
+  if(Object.keys(args).length!==1||!Array.isArray(subjects)||subjects.length<1||subjects.length>6||
+     new Set(subjects).size!==subjects.length)return;
+  const requests=Array.from(subjects,subject=>imageRequest({subject},message,terms));
+  if(requests.every(Boolean))return requests;
 }
 
 const maxBytes=5*1024**2;
@@ -48,7 +75,7 @@ function jpeg(data){
   return data.length<=maxBytes&&data[0]===255&&data[1]===216&&data[2]===255&&data.at(-2)===255&&data.at(-1)===217;
 }
 
-function candidate({title,imageinfo}){
+function candidate({title,imageinfo},subject){
   const info=imageinfo?.[0];
   const url=typeof info?.thumburl==='string'?info.thumburl.split('?')[0]:'';
   if(info?.mime!=='image/jpeg'||typeof title!=='string'||!/^File:[^\x00-\x1f/\\]{1,220}\.jpe?g$/iu.test(title)||
@@ -56,11 +83,11 @@ function candidate({title,imageinfo}){
      !/^https:\/\/(?:upload|thumb)\.wikimedia\.org\/wikipedia\/commons\/thumb\/[a-f0-9]\/[a-f0-9]{2}\/[^/?#\\]+\/\d+px-[^/?#\\]+\.jpe?g$/i.test(url))return;
   const name=title.slice(5).replaceAll(' ','_');
   if(decodeURIComponent(url.split('/').at(-2))!==name)return;
-  const caption='Пример · Wikimedia Commons\nhttps://commons.wikimedia.org/wiki/File:'+encodeURIComponent(name);
+  const caption=(subject?subject+' · ':'')+'Пример · Wikimedia Commons\nhttps://commons.wikimedia.org/wiki/File:'+encodeURIComponent(name);
   if(caption.length<=1024)return {url,caption};
 }
 
-export async function illustrate({label,count,generate},current,request=fetch,key=process.env.PANTHEON_IMAGE_API_KEY){
+export async function illustrate({label,name,count,generate},current,request=fetch,key=process.env.PANTHEON_IMAGE_API_KEY){
   const signal=AbortSignal.timeout(generate?90000:20000);
   async function get(url,limit,init){
     if(!await current())throw Error('Expired image request');
@@ -85,7 +112,7 @@ export async function illustrate({label,count,generate},current,request=fetch,ke
       if(!await current())return [];
       if(seen.size>=5||photos.length===count)break;
       try{
-        const item=candidate(page);
+        const item=candidate(page,name);
         if(!item||seen.has(item.url))continue;
         seen.add(item.url);
         const data=await get(item.url,maxBytes);

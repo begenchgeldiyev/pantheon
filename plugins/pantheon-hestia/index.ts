@@ -12,6 +12,7 @@ import type {Data,Result,TrustedTurn} from './contracts.ts';
 import {containsLink,type Evidence,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer} from './offers.ts';
 import {flightReply} from './flights.ts';
+import {shoppingList} from './context.ts';
 
 const admission=Symbol.for('pantheon.telegram.admission');
 const outbound=Symbol.for('pantheon.telegram.outbound');
@@ -30,13 +31,15 @@ type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;re
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
-const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest'];
+const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest','shopping.list'];
 const guidance=`Действуй только в текущей теме. Время — секунды Unix. Местное время переводи через clock {local:YYYY-MM-DDTHH:mm:ss,zone:Asia/Tomsk или зона места}.
 Вызывай hestia с op и args. При изменении укажи ref и revision из результата. context {} — общие факты.
 calendar.list, budget.list и watch.list {offset?:число} — общие записи, next — следующая страница. Для подтверждения повтори точные op и args из proposal.
 memory.add {subject: ID участника или both,kind: preference/date/place/film/plan/expense/joke,value}, correct {ref,revision,value}, forget {ref,revision}.
 calendar.busy {start,end}, create {start,end,zone,title,kind:cinema/restaurant/birthday/flight/task/other}, move {ref,revision,start,end,zone}, cancel {ref,revision}. При согласии повтори ровно тот же план. О результате суди только по status:ok.
 reminder.create {at,text}, list {}, change {ref,revision,at,text}, cancel {ref,revision}, rules {ref,revision,offsets:секунды до события[]}. Не ставь напоминание по брони до подтверждения.
+По просьбе любого участника о списке покупок к выбранному ужину вызови shopping.list {ingredients:[{name,quantity?:строка,optional?:boolean}],updates?:[{name,quantity?,replaceWith?,covered?,conflict?}]}. Каждый раз бери рецепт этого ужина и уточнения обоих из переписки в текущей теме. Не переноси прошлые блюда и запасы. Объедини одинаковые продукты. После «возьми только» оставь лишь указанные продукты. Пересчитай известные количества на согласованные порции. Сохрани «маленькая упаковка», неизвестный вес не придумывай.
+В updates по порядку указывай исходное name и изменения. replaceWith — название согласованной замены, quantity — уточнённое количество, covered:true — явно сообщили, что продукт уже есть или куплен, даже без цены. При нерешённом противоречии передай {name,conflict:true} и задай только один вопрос из data.question. Покажи required отдельно от предложенных дополнений optional. Обычное обсуждение покупок к этому ужину без запроса — NO_REPLY. Список и намерение купить не создают расход, заказ или напоминание. Состоявшуюся покупку учитывай отдельно по правилам бюджета.
 budget.add {completed:true,date:YYYY-MM-DD,currency:ISO,amount:строка,category,purpose,payer:ID или null,trip?,lines?:[{amount,category}],rate?:фактический курс строкой,distinct?:подтверждённые ref[]}. correct — поля и ref,revision; delete — ref,revision. totals {start?,end?,category?,payer?,trip?,limit?:копейки}.
 Для просьбы вести расходы поездки в этой теме вызови budget.trip {trip:название поездки} до поиска, для остановки — {trip:null}. Если название неясно, уточни. Успех только при status:ok. Сбой учёта не отменяет поиск. Учитывай только совершённые покупки, не цены из поиска. В budget.add без trip применяется поездка темы (activeTrip), trip:null исключает покупку из поездки. Для итога путешествия вызови budget.totals с trip, укажи категории и плательщиков (payers) в копейках, pending отдельно в исходных валютах. В ответе переведи копейки в рубли.
 search {kind:flights/concert/hotel/series/film/food/travel/general,subjects:ключи каталога[],month?:YYYY-MM}. watch.start {criteria:как search,threshold:число или null,once:boolean,deadline,cadence?}, change {ref,revision,cadence}, stop {ref,revision}.
@@ -223,6 +226,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       return result;
     }
     void run.status.setTool();
+    if(op==='shopping.list')return shoppingList(args);
     if(op==='photo'){
       const input=imageRequest(args,msg,settings.terms);
       if(!input)return denied;

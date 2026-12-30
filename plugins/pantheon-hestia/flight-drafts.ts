@@ -35,6 +35,9 @@ const modifier=/^(?:\d|(?:на|в|из|до|через|для|с|без|по|т�
 const payment=/(?:^| )(?:заплатил|оплатил|потратил|купил|подарил)[аи]?(?: |$)/u;
 const amount=/\d *(?:₽|руб(?:ля|лей|ль)?|rub)(?!\p{L})/u;
 const shopping=/(?<!\p{L})(?:что (?:в итоге |нужно |надо )?купить|(?:покажи )?список покупок)(?!\p{L})/u;
+const shoppingUpdate=/^(?:возьми|купи) только /u;
+const removeTicket=/^удали (?:мой |мои |(?:мой )?расходы? (?:за |на )(?:мой )?)билеты?(?!\p{L})/u;
+const schedule=/^(?:запланируй|поставь|создай|перенеси|передвинь|сдвинь|отмени|удали) (?:.* )?(?:прогулк|встреч|напоминани|событи|кино|календар)/u;
 
 function startsWithCity(words:string,names:PublicNames){
   const first=matchedNames(names,words).next().value;
@@ -55,24 +58,36 @@ function attemptedConfirmation(words:string){
   return approval.test(words)&&/^(?:код )?[a-z0-9]{8}$/u.test(words.replace(assent,'').replace(approval,'').trim());
 }
 
-// A purchase date, a ticket paid for and a recipe substitution are not
-// draft fields. Keep mixed instructions on the guarded flight path.
-function purchaseOrShopping(text:string,words:string,names:PublicNames){
+// Scope weak signals (a qualifier, ticket or time) to the command that
+// owns them. Still check every clause for a mixed flight instruction.
+function independentTask(text:string,words:string,names:PublicNames,fields:Fields){
   const list=shopping.test(words);
-  if(!list&&!(payment.test(words)&&amount.test(text)))return;
-  if(objection.test(words)||constraint.test(words)||/(?:^| )на \d/u.test(words))return 'reject';
+  if(!list&&!(payment.test(words)&&amount.test(text))&&!shoppingUpdate.test(words)&&
+    !removeTicket.test(words)&&!schedule.test(words))return;
+  if(objection.test(words))return 'reject';
   let possibleApproval=approval.test(words)||version.test(words)||seller.test(words);
-  // Only the clause reporting a payment can have its own date and ticket.
   for(const part of text.split(/[!?;]|[.,](?!\d)/u)){
     let clause=replyWords(part);
+    if(!clause)continue;
+    if(schedule.test(clause))clause=replyWords(part.replace(/(?<!\d)\d{1,2}:\d\d(?!\d)/gu,' '))
+      .replace(/(?<!\p{L})(?:завтра|послезавтра)(?!\p{L})/gu,'');
+    if(constraint.test(clause)||/(?:^| )на \d/u.test(clause))return 'reject';
+    if(shoppingUpdate.test(clause)){
+      clause=clause.replace(shoppingUpdate,'');
+      if(flightSubject.test(clause)||modifier.test(clause)&&!/^\d+ /u.test(clause))return 'reject';
+    }
     if(payment.test(clause)&&amount.test(part)){
       clause=clause.replace(/(?<!\p{L})билет(?:а|ы|ов)?(?!\p{L})/gu,'').replace(/(?<!\p{L})только (?=\d)/u,'');
-    }else if(dateHint.test(clause))return 'reject';
+    }else{
+      // A short answer like "на двоих" can itself be an edit. Only
+      // veto a mixed turn here, never apply part of one.
+      if(dateHint.test(clause)||reviseFlight(fields,clause,names))return 'reject';
+    }
     if(list)clause=clause.replace(shopping,'').replace(/^вместо /u,'');
     if(qualification.test(clause)||[...matchedNames(names,clause)].some(m=>m.key.startsWith('city_')))return 'reject';
     const tokens=clause.split(' ');
     if(tokens.some(word=>field.test(word)||cancelReply.test(word)))return 'reject';
-    possibleApproval||=flightSubject.test(clause)||tokens.some(word=>assent.test(word)||lookup.test(word));
+    possibleApproval||=flightSubject.test(clause.replace(removeTicket,''))||tokens.some(word=>assent.test(word)||lookup.test(word));
   }
   return possibleApproval?'assent':'independent';
 }
@@ -135,7 +150,7 @@ export class FlightDrafts {
     const record=(flight:Flight=silent,draft?:Draft,trip=false)=>this.decisions.set(turn,{flight,draft,trip});
 
     const active=saved??[...this.drafts.values()].find(d=>d.topic===topicKey(turn));
-    const task=active&&!initial&&!attempted&&purchaseOrShopping(text,words,names);
+    const task=active&&!initial&&!attempted&&independentTask(text,words,names,active.fields);
     const reply=task||active&&draftReply(words,names);
     const code=text.match(confirmation)?.[1];
     // Even a malformed attempt in a topic with no draft must stay out of

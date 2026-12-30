@@ -505,7 +505,7 @@ test('concurrent confirmations have one winner while an independent topic remain
   expect(queries).toEqual([expected.replace('05-19','05-18'),expected.replace('05-19','05-18').replace('Казань Сочи','Томск Москва')]);
 });
 
-test('purchases and shopping from either participant preserve an already admitted confirmation',async()=>{
+test('independent commands from either participant preserve an already admitted confirmation',async()=>{
   const {bridge,open,reply,search,queries}=await fixture();
   await reply(start);
   const pending=await open(approval(await reply('В Сочи')));
@@ -518,6 +518,15 @@ test('purchases and shopping from either participant preserve an already admitte
       ['Вместо супа салат. Что в итоге купить?','shopping.list'],
       ['Вместо риса гречка. Составь список покупок','shopping.list'],
       ['Покажи список покупок','shopping.list'],
+      ['Возьми только томаты и маленькую упаковку сыра','shopping.list'],
+      ['Возьми только 2 упаковки сыра','shopping.list'],
+      ['Удали расход за билет','budget.delete'],
+      ['Удали мой билет','budget.delete'],
+      ['Удали мой билет в кино','budget.delete'],
+      ['Запланируй прогулку завтра с 18:00 до 19:00 и напомни здесь за час','calendar.create'],
+      ['Перенеси прогулку на завтра с 18:00 до 19:00','calendar.move'],
+      ['Поставь на завтра в 17:00 напоминание о прогулке','reminder.create'],
+      ['Перенеси на 17:30 напоминание о прогулке','reminder.change'],
     ]){
       const other=await open(text,{from});
       expect(bridge.flight(other)).toBeUndefined();
@@ -528,7 +537,7 @@ test('purchases and shopping from either participant preserve an already admitte
   expect(queries).toEqual([expected.replace('05-19','05-18')]);
 });
 
-test('a shopping or payment clause cannot disguise a flight reply',async()=>{
+test('an independent command cannot disguise a flight reply',async()=>{
   const {bridge,open,reply,blocked,search,queries}=await fixture();
   await reply(start);
   const code=approval(await reply('В Сочи'));
@@ -536,7 +545,9 @@ test('a shopping or payment clause cannot disguise a flight reply',async()=>{
   for(const text of [code+'. Что купить?', 'Да, ищи в Сочи. Что купить?', 'Отмени поиск. Что купить?',
     'Вместо Сочи в Москву. Что купить?', 'На 19 мая. Заплатил 200 ₽ за обед',
     'Подарил 800 ₽ на билет, подтверждаю маршрут', 'Подарил 800 ₽ на билет. Нет, с багажом',
-    'Что купить? Да, ищи в Сочи', 'Купил билет за 100 ₽, подтверждаю']){
+    'Что купить? Да, ищи в Сочи', 'Купил билет за 100 ₽, подтверждаю',
+    'Возьми только билеты в Сочи', 'Возьми только сыр. Да, ищи', 'Удали мой билет, подтверждаю маршрут',
+    'Удали расход за билет. Отмени поиск', 'Запланируй прогулку завтра. Да, ищи в Сочи']){
     const mixed=await open(text,other);
     await blocked(mixed);
     expect(bridge.allowed(mixed,'budget.add')).toBeFalse();
@@ -544,7 +555,9 @@ test('a shopping or payment clause cannot disguise a flight reply',async()=>{
   await blocked(await open('«На 19 мая». Что купить?'));
   expect((await search(await open(code))).status).toBe('ok');
   expect(queries).toEqual([expected.replace('05-19','05-18')]);
-  for(const text of ['Что купить? Нет, на 19 мая','Да, но трое взрослых. Подарил 700 ₽ на билет']){
+  for(const text of ['Что купить? Нет, на 19 мая','Да, но трое взрослых. Подарил 700 ₽ на билет',
+    'Возьми только с багажом','Возьми только на двоих','Возьми только троих','Возьми только сыр. На двоих',
+    'Удали мой билет. Нет, на 19 мая','Удали мой билет. Трое','Перенеси прогулку на завтра. Лучше с багажом']){
     await reply(start);
     const pending=await open(approval(await reply('В Сочи')));
     await blocked(await open(text));

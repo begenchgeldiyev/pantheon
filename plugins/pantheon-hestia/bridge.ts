@@ -121,7 +121,7 @@ export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
 export class Bridge {
   private rpc:RPC;
   private settings!:Settings;
-  private turns=new WeakMap<TrustedTurn,Message>();
+  private turns=new WeakMap<TrustedTurn,Message & {entities?:unknown}>();
   private plans=new Plans();
   private decisions=new WeakMap<TrustedTurn,{op:string;args:Data;result:Promise<Result>}>();
   private flights=new FlightDrafts();
@@ -252,8 +252,12 @@ export class Bridge {
     } catch {return {status:'unknown',data:{}}}
   }
   calendarReply(turn:TrustedTurn){
-    return this.plans.reply(turn.origin)??(this.decisions.has(turn)?
+    const reply=this.plans.reply(turn.origin)??(this.decisions.has(turn)?
       'Не удалось проверить результат записи события и напоминания.':undefined);
+    // A flight edit can also withdraw a calendar offer. The calendar reply
+    // owns the output, so include the revised summary and confirmation here.
+    const clarification=reply&&this.flight(turn)?.clarify;
+    return clarification?reply+'\n\n'+clarification:reply;
   }
   blocksReaction(turn:TrustedTurn):boolean{
     const msg=this.turns.get(turn);
@@ -261,7 +265,7 @@ export class Bridge {
   }
   async plan(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
     const msg=this.turns.get(turn);
-    if(!writes.includes(op)||!msg||!this.allowed(turn,op)||!args||Object.getPrototypeOf(args)!==Object.prototype)return denied;
+    if(!writes.includes(op)||!msg||!args||Object.getPrototypeOf(args)!==Object.prototype||!this.allowed(turn,op,args))return denied;
     // A discarded proposal must not claim the reminder's decision or reply.
     if(calendarIntent(msg)==='reminder')return denied;
     const previous=this.decisions.get(turn);
@@ -287,7 +291,19 @@ export class Bridge {
     const msg=this.turns.get(turn);
     return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
   }
-  allowed(turn:TrustedTurn,op:string){return this.flights.allows(turn,op)}
+  allowed(turn:TrustedTurn,op:string,args?:Data){
+    if(this.flights.allows(turn,op))return true;
+    if(op!=='reminder.list'&&!writes.some(write=>write===op))return false;
+    const msg=this.turns.get(turn);
+    if(!msg?.text||msg.quote||msg.reply_to_message||msg.caption||msg.document||msg.photo||msg.video||msg.media_group_id||
+       participantText(msg)!==msg.text||Array.isArray(msg.entities)&&msg.entities.some(e=>e?.type==='code'||e?.type==='pre')||
+       !this.plans.current(turn.origin))return false;
+    // Plans retains a proposal only for assent. Once consumed, its decision
+    // still needs the reminder read and may answer the same call again.
+    const proposal=this.decisions.get(turn)??this.plans.context(turn.origin).proposal;
+    return !!proposal&&typeof proposal==='object'&&'op' in proposal&&
+      (op==='reminder.list'||op===proposal.op&&(!args||isDeepStrictEqual(args,proposal.args)));
+  }
   flight(turn:TrustedTurn){return this.turns.has(turn)?this.flights.flight(turn):undefined}
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;

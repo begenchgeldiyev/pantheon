@@ -7,7 +7,7 @@ _Learn about the one whose work you keep. Update this as you go._
 - **Telegram chat id:** {{CHAT_ID}}
 - **What to call them:** {{NAME}} (Бегенч in Russian letters)
 - **Pronouns:** _(unknown)_
-- **Timezone:** Asia/Novosibirsk (UTC+7)
+- **Timezone:** Asia/Tomsk (UTC+7)
 
 ## The work
 

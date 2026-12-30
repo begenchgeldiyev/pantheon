@@ -111,6 +111,7 @@ def request(db, item, now):
         if action == 'context':
             rows = db.execute('''SELECT request, item, status, plan FROM operations
                                 WHERE owner=? AND calendar=? AND touched>? AND touched<=?
+                                  AND status != 'cancelled'
                                 ORDER BY touched DESC, rowid DESC''', (*scope, now - TTL, now)).fetchall()
             if not rows:
                 return {'ask': 'target'}
@@ -143,10 +144,15 @@ def request(db, item, now):
         plan = json.loads(encoded)
         fields = plan['fields']
         fresh = 0 <= now - touched < TTL
-        if action == 'confirm' and status == 'confirm' and fresh:
-            if item.get('revision', 0) != plan.get('revision', 0):
+        revision = item.get('revision', 0)
+        revision_matches = type(revision) is int and revision == plan.get('revision', 0)
+        if action in ('confirm', 'cancel') and status == 'confirm' and fresh:
+            if not revision_matches:
                 return {'ask': 'confirmation'}
-            db.execute(f"UPDATE operations SET status='unknown', touched=? WHERE {KEY}", (now, *key))
+            status = 'cancelled' if action == 'cancel' else 'unknown'
+            db.execute(f'UPDATE operations SET status=?, touched=? WHERE {KEY}', (status, now, *key))
+            if status == 'cancelled':
+                return {'status': status}
             return {'status': 'ready', 'fields': fields}
         if action == 'resolve' and status == 'unknown':
             if item.get('rejected') is True and not item.get('event') and not item.get('error'):
@@ -159,7 +165,7 @@ def request(db, item, now):
                            (status, json.dumps(plan), now, *key))
         if action == 'followup':
             if fresh and status == 'confirm' and plan['operation'] == 'update' and item.get('correction') is True:
-                if item['change'] == 'after' or item.get('revision', 0) != plan.get('revision', 0):
+                if item['change'] == 'after' or not revision_matches:
                     return {'ask': 'confirmation'}
                 fields.update(change_window(plan['original'], item))
                 plan['revision'] = plan.get('revision', 0) + 1
@@ -173,7 +179,7 @@ def request(db, item, now):
             if item['change'] != 'after':
                 proposed['eventId'] = fields['eventId']
             return proposed
-        if action not in ('prepare', 'status', 'resolve', 'confirm'):
+        if action not in ('prepare', 'status', 'resolve', 'confirm', 'cancel'):
             raise ValueError('unknown action')
         if status == 'confirm' and not fresh:
             return {'status': 'expired'}

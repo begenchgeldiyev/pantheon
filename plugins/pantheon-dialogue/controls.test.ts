@@ -37,6 +37,9 @@ for(const state of ['ready','locked','blocked','switching']) {
         'Я купил кофе','Верни Kimi в список гостей','Купил OpenCode Go и билеты',
         'Используй GPT Personal для письма','Используй Astra 6.3 medium для отчёта',
         'Купил подписку на журнал, добавь в расходы','Я купил подписку Nova и запиши в расходы',
+        'Купил подписку на журнал запиши расход','Используй подписку Kimi при составлении отчёта',
+        'Верни подписку Kimi после отпуска','Верни подписку Kimi завтра',
+        'Купил подписку на «Мой новый тариф» запиши расход',
         'Верни подписку Kimi. Напомни завтра.','Используй подписку GPT Team для отчёта',
         'КУПИЛ ПОДПИСКУ NOVA И БИЛЕТЫ','Купил подписку Nova\nНапомни',
         'Купил подписку на яндекс плюс и ещё одну','Верни подписку Nova в список',
@@ -77,11 +80,30 @@ test('disconnected and explicit unknown subscriptions get guidance without selec
     for(const text of ['Купил OpenCode Go','Верни Kimi','Я купил подписку Nova',
       'Верни подписку Nova','Используй подписку gpt-6.3-astra','Используй подписку medium',
       'Купил подписку nova pro plus!','Я купил подписку Яндекс Плюс','Верни подписку',
+      'Купил подписку на «Мой новый тариф»','Используй подписку 星云',
       'купил подписку яндекс плюс','Купил подписку на Nova','я купил подписку на яндекс плюс']) {
       const reply=await f.run(text);
       expect(reply,text).toMatch(/подключ|подписк|авторизац/i);
       expect(reply).not.toMatch(/(?:пришли|введи|укажи) (?:ключ|токен|пароль)/i);
     }
+    expect(f.read().profiles).toEqual(before.profiles);
+    expect(f.read().revision).toBe(before.revision);
+    expect(f.prompts).toEqual([]);
+    expect(calls).toBe(0);
+  } finally {f.cleanup();}
+});
+
+test('explicit subscriptions accept the whole configured name even when a shorter name matches',async()=>{
+  let calls=0; const f=fixture(()=>calls++);
+  try {
+    f.rows[3].name='GPT Team для работы';
+    const before=f.read();
+    expect(await f.run('Используй подписку GPT Team')).toContain('Уточни');
+    expect(await f.run('Используй подписку на GPT Team для работы')).toContain('Уточни');
+    const after=readFileSync(f.file,'utf8');
+    expect(await f.run('Используй подписку GPT Team for work')).toBeUndefined();
+    expect(await f.run('Используй подписку на GPT Team для работы завтра')).toBeUndefined();
+    expect(readFileSync(f.file,'utf8')).toBe(after);
     expect(f.read().profiles).toEqual(before.profiles);
     expect(f.read().revision).toBe(before.revision);
     expect(f.prompts).toEqual([]);

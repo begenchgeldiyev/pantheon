@@ -106,11 +106,20 @@ function report(s:State,rows:Connection[],raw:string) {
   return lines;
 }
 
-function standaloneName(name:string) {
-  if(!connectionName.test(name))return false;
-  // Allow punctuation inside a label, but leave extra clauses to the conversation.
-  return name.split(' ').every(word=>/^[\p{L}\d]+(?:[._+-][\p{L}\d]+)*\+*$/u.test(word) &&
-    !/^(и|а|но|или|чтобы|для|на|в|во|из|с|со|к|по|потом|затем)$/.test(word));
+function standaloneName(arg:string,inventory:()=>Connection[]) {
+  const quoted=arg.match(/^«(.+)»$|^"(.+)"$/);
+  const name=quoted?.[1]??quoted?.[2]??arg;
+  if(!/^.{1,48}$/u.test(name))return false;
+  const words=name.split(' ');
+  const plausible=words.every(word=>/^[\p{L}\p{Nd}][\p{L}\p{M}\p{Nd}]*(?:[._+-][\p{L}\p{M}\p{Nd}]+)*\+*$/u.test(word));
+  if(plausible && (quoted || words.length===1))return true;
+  if(!plausible && !connectionName.test(name))return false;
+
+  // A longer configured name can itself start with a known name or alias.
+  const known=[...documentedConnections,...validate(inventory()).flatMap(r=>[r.name,r.id])];
+  if(known.some(label=>equal(label,name)))return true;
+  if(!plausible || known.some(label=>name.startsWith(label.toLowerCase()+' ')))return false;
+  return words.length===2 || /^[\p{Script=Latin}\p{M}\d ._+-]+$/u.test(name);
 }
 
 function parse(text:string) {
@@ -125,8 +134,8 @@ function parse(text:string) {
     const [,verb,arg]=bare;
     const subscription=arg.match(/^подписку(?: (?:на )?(.+))?$/);
     if(subscription) {
-      if(/[\r\n\u2028\u2029]/.test(text.trim()) || (subscription[1] && !standaloneName(subscription[1])))return;
-      return {op:'clarify',arg};
+      if(/[\r\n\u2028\u2029]/.test(text.trim()))return;
+      return {op:'clarify',arg:subscription[1]??'',bare:true};
     }
     const op=verb==='верни'?'track':verb==='используй'?'switch':'buy';
     return {op,arg,cmd,bare:true};
@@ -160,6 +169,7 @@ function recognized(op:string,arg:string,inventory:()=>Connection[]) {
   const choice=op==='switch'?selection(arg).choice:arg;
   if(!choice || documentedConnections.some(name=>equal(name,choice)))return true;
   try {
+    if(op==='clarify')return standaloneName(choice,inventory);
     const rows=validate(inventory());
     return named(rows,choice).length>0 || (op==='switch' && rows.some(r=>r.models.some(m=>equal(m.model,choice))));
   } catch {return false;}

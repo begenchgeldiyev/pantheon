@@ -204,6 +204,30 @@ by who paid the seller. If Anna and Ivan each pay ₽1,200 for a ticket and
 Anna gives Ivan ₽1,200 for his ticket, spending stays at ₽2,400 across two
 purchases. Each paid the seller ₽1,200. Anna contributed ₽2,400 and Ivan ₽0.
 
+**Cashback.** Record the price paid after checkout discounts. Match the
+purchase, trip and recipient in `budget.list`. Ask if the match or a repeated
+report is unclear. Each purchase's `cashback` is keyed by participant ID.
+Use `budget.cashback` with its `ref`, current purchase `revision`, `recipient`
+and only the fields that changed. Amounts are decimal RUB strings on input
+and kopecks on readback. `expected` is the original promise and `received`
+is the cumulative amount, even without a promise. Correct either down to
+zero. Set `final:true` to close the balance without losing receipts or
+`final:false` to reopen it. Use the returned revision for the next edit.
+Recheck the list before retrying. Purchase edits retain cashback and deletion
+removes it.
+
+`expectedDate` and the latest `receivedDate` take `YYYY-MM-DD` or `null` to
+clear. Dates never confirm a credit. Use participant reports only. Never
+access the bank or collect banking details. Set reminders only on request.
+
+In `budget.totals`, `cashback.expected` sums outstanding cashback on converted
+purchases by purchase date, payer and trip. Category-filtered reports omit
+`cashback`. Gross spending, limits and breakdowns stay unchanged. For two
+₽1,500 purchases with ₽200 promised to each participant, gross and `net` are
+₽3,000, ₽400 is outstanding and `forecast` is ₽2,600. After one reports a
+final ₽150 credit, gross stays ₽3,000, `received` is ₽150, `net` is ₽2,850,
+₽200 remains outstanding and `forecast` is ₽2,650.
+
 For the first release set `PANTHEON_RESEARCH_PROVIDER=duckduckgo` and leave
 `PANTHEON_RESEARCH_KEY` unset. [DuckDuckGo Lite](adr/0016-keyless-zeus-search.md)
 receives one public query. Open at most three distinct public HTTPS result URLs

@@ -96,10 +96,14 @@ def listing(db, scope, src, op, args, now):
             rows = db.execute('SELECT ref,revision,details FROM purchases WHERE '+access.KEY+
                               ' ORDER BY day DESC,ref LIMIT 21 OFFSET ?', page)
             items = []
+            cashback_fields = ('expected','received','expectedDate','receivedDate','final')
             for ref,rev,detail in rows:
                 item = json.loads(detail)
                 gift = item['input'].get('gift')
+                cashback = {recipient:{k:entry[k] for k in cashback_fields}
+                            for recipient,entry in item.get('cashback',{}).items()}
                 items.append(dict(ref=ref, revision=rev, amount=item['input']['amount'],
+                    cashback=cashback,
                     gift=None if gift is None else {k:gift[k] for k in ('from','amount')}, **{
                     k:item[k] for k in ('date','purpose','category','currency','payer','trip','kopecks','rate','rateSource')}))
         return state.outcome('ok', items=items[:20], next=offset+20 if len(items)>20 else None)

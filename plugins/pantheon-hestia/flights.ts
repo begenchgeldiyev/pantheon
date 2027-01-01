@@ -45,7 +45,7 @@ function flightInput(input:string){
 function flightText(text:string){
   return text.replace(/ ?\( *((?:или|либо) [^()]+?) *\)/gu,' $1')
     .replace(/((?:или|либо) )\( *([^()]+?) *\)/gu,'$1$2')
-    .replace(/(^|[,;] ?)(?:дат[ау](?: вылета)?|вылет)(?: ?[:\p{Pd}] ?| )(не |на |(?=\d))/gu,
+    .replace(/(^|[,;] ?)(?:дат[ау](?: вылета)?|вылет)(?: ?[:\p{Pd}] ?| )(не |на |(?=[\d|]))/gu,
       (_,start,prefix)=>start+(prefix||'на '));
 }
 
@@ -118,7 +118,7 @@ function details(fields:Fields,text:string,initial=false){
   const options=text.split(alternative);
   for(let i=1;i<options.length;i++){
     const field=choiceField(options[i-1],options[i]);
-    if(field)delete fields[field];
+    if(field)fields[field]=undefined;
     else fields.unclear=true;
   }
 }
@@ -236,7 +236,8 @@ export function flightFields(input:string,names:PublicNames,masked=false):Fields
     const clause=part.trim();
     if(clause==='пожалуйста')continue;
     const shape=dateShape(clause),choice=clause.search(alternative);
-    const dateOnly=/^(?:на|вылет) [#~](?: или (?:[#~]|20\d\d))*(?: года)?$/u.test(shape)||
+    const dateOnly=masked&&/^(?:на|вылет) \|+$/u.test(clause)||
+      /^(?:на|вылет) [#~](?: или (?:[#~]|20\d\d))*(?: года)?$/u.test(shape)||
       /^или [#~](?: года)?$/u.test(shape)&&/[#~](?: года)?$/u.test(dateShape(sentence));
     if(!dateOnly&&(choice===0||!fareDetails(clause,masked))&&!/^через альфа[\p{Pd} ]?тр[аеэ]вел$/u.test(clause)){
       // An unsupported alternative may veto a field, never contribute names
@@ -282,9 +283,56 @@ export function flightFields(input:string,names:PublicNames,masked=false):Fields
   return fields;
 }
 
+// Keep dates, clocks, numeric ranges and hyphenated names intact. A
+// separator in a correction prefix or departure label belongs to it.
+export function replySentences(text:string){
+  return text.split(/[!?;…]|\.(?!\d)/u).flatMap(sentence=>{
+    const start=sentence.length-revision(sentence).body.length;
+    return sentence.replace(/(?<!\b\d{1,2}):|:(?!\d)| \p{Pd} |[–—](?![\p{L}\d])/gu,(separator,index)=>{
+      const before=sentence.slice(0,index).trimEnd();
+      if(index<=start||/(?:^| )(?:дат[ау]|вылет[а]?)$/u.test(before))return separator;
+      if(/\b\d{1,4}$/u.test(before)&&/^ ?\d{1,4}\b/u.test(sentence.slice(index+separator.length)))return separator;
+      return ';';
+    }).split(';');
+  }).map(part=>part.trim()).filter(Boolean);
+}
+
+// Parse only whole edits, independently of the order of the sentences.
+// An explicit undefined means a field was questioned, not omitted. A
+// later mention cannot silently choose between conflicting alternatives.
+function combinedEdit(saved:Fields,parts:string[],names:PublicNames){
+  const fields={...saved};
+  delete fields.unclear;
+  const seen=new Set<keyof Fields>();
+  for(const part of parts){
+    const {body,choice}=revision(flightInput(part).replace(/[, \p{Pd}]+пожалуйста$/u,''));
+    if(choice)return;
+    let clause=flightText(body);
+    if(endpointName(names,clause,false)!==undefined){
+      if(!!saved.from===!!saved.to)return;
+      clause=(saved.from?'в ':'из ')+clause;
+    }
+    const edit=parseEdit({seller:saved.seller},clause,names,saved.day);
+    if(!edit)return;
+    const keys=(['from','to','year','day','count','economy','baggage','returnTrip','children'] as const)
+      .filter(key=>Object.hasOwn(edit,key));
+    if(!keys.length)return;
+    for(const key of keys){
+      const same=key==='from'||key==='to'?edit[key]?.key===fields[key]?.key:edit[key]===fields[key];
+      if(seen.has(key)&&!same)fields[key]=undefined;
+      else Object.assign(fields,{[key]:edit[key]});
+      seen.add(key);
+    }
+  }
+  if(fields.from&&fields.from.key===fields.to?.key)return;
+  return fields;
+}
+
 // Continuations must consist entirely of route, departure and fare details.
 // A city mentioned in an unrelated request is never an edit.
 export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields|undefined {
+  const parts=replySentences(normalize(input));
+  if(parts.length>1)return combinedEdit(saved,parts,names);
   const reply=flightInput(input).replace(/[.!?;]+$/u,'').replace(/^\( *([^()]+?) *\)$/u,'$1');
   const {body,choice}=revision(reply.replace(/[, \p{Pd}]+пожалуйста$/u,''));
   if(choice)return questionOption(saved,body,names);
@@ -316,14 +364,14 @@ export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields
 
 // A city supplies a validated endpoint. A country or a single unknown
 // name (null) can only clear it. Other prose falls outside the grammar.
-function endpointName(names:PublicNames,text:string):City|null|undefined {
+function endpointName(names:PublicNames,text:string,explicit=true):City|null|undefined {
   const alias=text.replace(/[\p{Pd}'’]+/gu,' ');
   if(Object.hasOwn(names,alias)){
     const [key,term]=names[alias];
     if(/^city_[a-z]{3}$/.test(key))return {key,term};
     if(/^country_[a-z]{2}$/.test(key))return null;
   }
-  if(/^[\p{L}\p{Pd}]+$/u.test(text))return null;
+  if(explicit&&/^[\p{L}\p{Pd}]+$/u.test(text))return null;
 }
 
 function editField(saved:Fields,left:string,names:PublicNames,right=''){
@@ -381,6 +429,11 @@ function routeOption(text:string,names:PublicNames):Pick<Fields,'from'|'to'>|und
 function routeChoice(text:string,names:PublicNames){
   const options=text.split(alternative).map(value=>value.trim());
   if(options.length<2)return;
+  // In "из А или Б в В" the first preposition governs both alternatives.
+  // Restore it only for a list headed by a single explicit endpoint.
+  const first=options[0].match(/^(из|в|до) (.+)$/u);
+  if(first&&endpointName(names,first[2])!==undefined&&!/^(?:из|в|до) /u.test(options.at(-1)!))
+    options[options.length-1]=first[1]+' '+options.at(-1);
   const routes=options.map(value=>routeOption(value,names));
   const result:Pick<Fields,'from'|'to'>={from:undefined,to:undefined};
   if(routes.every(route=>route!==undefined)){
@@ -397,8 +450,9 @@ function routeChoice(text:string,names:PublicNames){
   const shared=prefix===startsFrom?'from':'to';
   for(const value of prefix?options.slice(1):options.slice(0,-1)){
     const side=value.match(/^(из|в|до) (.+)$/u);
-    if(!side||(side[1]==='из')===(shared==='from'))return;
-    if(endpointName(names,side[2])===undefined)return result;
+    if(side&&(side[1]==='из')===(shared==='from'))return;
+    if(!side&&choiceField('',value))return;
+    if(endpointName(names,side?.[2]??value)===undefined)return side?result:undefined;
   }
   result[shared]=pair[shared];
   return result;
@@ -434,7 +488,7 @@ function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:str
     others.every(value=>endpointName(names,value.trim().replace(field==='from'?/^из /u:/^(?:в|до) /u,'')));
   const fields=(years||cities?parseOption(saved,left,names,previousDay):undefined)??{...saved};
   if(field==='day'&&/^(?:на )?[#~](?: или [#~])+(?: года)?$/u.test(dateShape(text)))details(fields,text);
-  else delete fields[field];
+  else fields[field]=undefined;
   return fields;
 }
 
@@ -447,6 +501,9 @@ function parseOption(saved:Fields,text:string,names:PublicNames,previousDay=save
   if(year)return {...fields,year:year[1]};
   const people=shortCount(text);
   if(people)return {...fields,...people};
+  // Only a catalogue country, never arbitrary prose, can answer an open
+  // city question without a preposition. It leaves that question open.
+  if((!fields.from||!fields.to)&&endpointName(names,text,false)===null)return fields;
   const stripped=withoutFare(text).replace(dates,' ')
     .replace(/(?<!\p{L})(?:туда и обратно|в одну сторону|только взрослые)(?!\p{L})/gu,' ');
   const remaining=stripped.replace(/[,;\s]+/gu,' ').trim();
@@ -468,7 +525,7 @@ function parseOption(saved:Fields,text:string,names:PublicNames,previousDay=save
       if(!match[1]||city===undefined)return unresolved.size?fields:undefined;
       const side=endpoint(match[1]);
       unresolved.add(side);
-      delete fields[side];
+      fields[side]=undefined;
       continue;
     }
     cities.push({...city,previous:match[1]});

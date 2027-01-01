@@ -2,7 +2,7 @@ import {randomBytes} from 'node:crypto';
 import type {TrustedTurn} from './contracts.ts';
 import type {Message} from './plans.ts';
 import {matchedNames,type PublicNames} from './research.ts';
-import {cancelled,flightFields,flightQuestion,flightResult,flightSummary,normalize,reviseFlight,type Fields,type Flight} from './flights.ts';
+import {cancelled,flightFields,flightQuestion,flightResult,flightSummary,normalize,replySentences,reviseFlight,type Fields,type Flight} from './flights.ts';
 
 type Draft={topic:string;fields:Fields;after:number;issued:number;expires:number;code?:string;claimed?:boolean};
 type Decision={flight:Flight;draft?:Draft;trip?:boolean;consumed?:boolean};
@@ -74,12 +74,11 @@ function isCancellation(words:string){
 // Scope weak signals (a qualifier, ticket or time) to the command that
 // owns them. Still check every clause for a mixed flight instruction.
 function independentTask(text:string,words:string,names:PublicNames,fields:Fields){
-  // Keep numeric ranges (including 17:30 — 18:00) and hyphenated names
-  // together. A colon after an eight-digit version still starts a clause.
+  // Keep the object of "отмени, пожалуйста, прогулку" with its verb.
   const grouped=text.replace(/(?<=\b\d{1,4}) ?\p{Pd} ?(?=\d{1,4}\b)/gu,'-')
-    // Keep the object of "отмени, пожалуйста, прогулку" with its verb.
     .replace(/(?<!\p{L})отмени, ?пожалуйста,? /gu,'отмени ');
-  const clauses=grouped.split(/[!?;…–—]|[.,](?!\d)|(?<!\b\d{1,2}):|:(?!\d)| \p{Pd}|\p{Pd} | (?:и|а) /u)
+  const sentences=replySentences(grouped);
+  const clauses=sentences.flatMap(sentence=>sentence.split(/[–—]|,(?!\d)| \p{Pd}|\p{Pd} | (?:и|а) /u))
     .map(part=>{
       const body=replyWords(part);
       const financial=payment.test(body)&&amount.test(part)||credited.test(body)||noCredit.test(body)||cashbackReport.test(body);
@@ -93,7 +92,7 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
     shoppingUpdate.test(body)||removeTicket.test(body)||schedule.test(body))){
     // A command or assent cannot hide a separate edit in either order.
     // Only veto here. A numeric version is never a passenger count.
-    if(clauses.length>1&&clauses.some(({body})=>independent.test(body)||lookup.test(body)||isAssent(body))&&
+    if(clauses.length>1&&(sentences.length>1||clauses.some(({body})=>independent.test(body)||lookup.test(body)||isAssent(body)))&&
       clauses.some(({part,body})=>!body.match(version)&&reviseFlight(fields,part,names)))return 'reject';
     return;
   }

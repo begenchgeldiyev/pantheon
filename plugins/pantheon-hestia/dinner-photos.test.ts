@@ -438,6 +438,31 @@ for(const format of ['messages','responses'] as const){
     });
   }
 
+  test(`${format} keeps compact Russian recipe steps and measures alongside a photo without link lines`,async()=>{
+    const f=await fixture([],format);
+    const advice='1.Нарежь овощи.\n2.Смешай йогурт с чесноком.\n3.Заверни начинку в лаваш.\nДобавь 2 ст.ложки соуса.';
+    const reply=[advice,'https://yandex.ru/images/search?text=shawarma','1.Яндекс.рф/images/search',
+      '1.yandex.ru/images/search','1.рф/фото','ст.ложки.рф','1.Нарежь овощи. https://yandex.ru/images/search'].join('\n');
+    await f.turn('Дай рецепт шаурмы с фото',reply,{op:'photo',args:{subject:'shawarma'}});
+    expect(f.sent.map(x=>x.method)).toEqual(['sendPhoto','sendMessage']);
+    expect(f.sent[1].body.text).toBe(advice);
+  });
+
+  test(`${format} keeps compact Russian options in a photo clarification only when the whole reply is link-free`,async()=>{
+    const f=await fixture([],format);
+    const menu='1.Пицца\n2.Плов\n3.Омлет\n4.Равиоли';
+    const question='Какие блюда показать на фото?\n'+menu;
+    await f.turn('Что на ужин?',menu);
+    await f.turn(bare,question);
+    expect(f.sent.map(x=>x.body.text)).toEqual([question]);
+    for(const link of ['1.Яндекс.рф/images/search','1.yandex.ru/images/search','1.рф/фото','ст.ложки.рф',
+        '1.Пицца tg://resolve','1.Москва','1.Онлайн']){
+      await f.turn(bare,question+'\n'+link);
+      expect(f.sent.map(x=>x.body.text)).toEqual(['Какие 1–3 блюда показать на фото? Укажите названия или номера.']);
+    }
+    expect(f.queries).toEqual([]);
+  });
+
   test(`${format} keeps legacy advice for an off-menu album and an explicit drawing`,async()=>{
     const f=await fixture([],format);
     const advice='Добавьте соус перед подачей.';

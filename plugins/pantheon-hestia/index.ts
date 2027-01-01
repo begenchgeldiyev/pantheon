@@ -124,6 +124,15 @@ function asksForPhotos(text:string){
 
 const photoQuestion='Какие 1–3 блюда показать на фото? Укажите названия или номера.';
 
+function containsPhotoLink(text:string){
+  // Even a capitalized word after a number can be a bare domain (e.g. 1.Москва).
+  if(/^[ \t]*\d{1,2}\.(?:москва|онлайн|сайт|рус|дети|орг|ком|нет|католик|бел|мон|срб|мкд|укр)(?:\s|$)/imu.test(text))return true;
+  // Insert spaces only for detection. Keep the original prose and check the rest of each line.
+  return containsLink(text
+    .replace(/^([ \t]*\d{1,2})\.(?=[А-ЯЁ][а-яё]{2,}(?:\s|$))/gmu,'$1. ')
+    .replace(/(^|\s)(ст|ч)\.(?=лож(?:к[аиу]|ек)(?:\s|$))/giu,'$1$2. '));
+}
+
 function renderPhotoQuestion(requests:{name:string}[]){
   return photoQuestion+'\n'+requests.map(({name},i)=>`${i+1}. ${name}`).join('\n');
 }
@@ -546,10 +555,10 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       if(run.photos){
         if(run.photoOnly||!run.photos.length)text=run.photoNote??'';
         else{
-          text=text.split('\n').filter(line=>!containsLink(line)).join('\n').trim();
+          text=text.split('\n').filter(line=>!containsPhotoLink(line)).join('\n').trim();
           if(text.length>4096)text='';
         }
-      }else if(run.photoOnly&&(containsLink(text)||!text.includes('?')||text.length>4096)){
+      }else if(run.photoOnly&&(containsPhotoLink(text)||!text.includes('?')||text.length>4096)){
         text=photoQuestion;
       }
       if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';

@@ -275,6 +275,57 @@ class CalendarTest(unittest.TestCase):
         again = self.prepare(request='again', event=moved, scope='occurrence')
         self.classified_fields(again, self.personal, 'Чтение')
 
+    def test_original_occurrence_must_match_before_saving_choice_or_releasing_slot(self):
+        start, end = self.lighthouse['start'], self.lighthouse['end']
+        occurrence = dict(self.reading, start=start, end=end, recurringEventId='series',
+                          originalStartTime={'dateTime': start})
+        move = self.prepare(event=occurrence, scope='occurrence', minutes=60, override=self.personal)
+        fields = self.classified_fields(move, self.personal, 'Чтение')
+        self.assertNotIn('originalStartTime', fields)
+        moved = dict(fields, id='one', recurringEventId='series')
+        unknown = dict(status='unknown', lookup={'eventId': 'one'})
+        next_week = {'dateTime': '2026-12-31T11:00:00+07:00'}
+        for change in [dict(originalStartTime=next_week), {}, dict(originalStartTime=None),
+                       dict(originalStartTime={}), dict(originalStartTime={'dateTime': 'invalid'}),
+                       dict(originalStartTime={'dateTime': '2026-12-24T11:00:00'})]:
+            with self.subTest(change=change):
+                self.assertEqual(self.run_item('resolve', event={**moved, **change}), unknown)
+                self.assertEqual(self.run_item('status'), unknown)
+                self.assertEqual(self.prepare_mail(start=start, end=end),
+                                 dict(status='skipped', reason='unverified_dependency'))
+                with closing(sqlite3.connect(self.db)) as db:
+                    self.assertIsNone(db.execute('SELECT choice FROM event_categories').fetchone())
+        self.assertEqual(self.prepare(event=occurrence, scope='occurrence'), unknown)
+        matched = dict(moved, originalStartTime={'dateTime': '2026-12-24T04:00:00Z'})
+        self.resolve_classified('msg1', matched, self.personal)
+        self.assertEqual(self.prepare_mail(start=start, end=end)['status'], 'ready')
+
+        # A later read of the same ID cannot transfer the choice to another occurrence.
+        conflict = dict(moved, originalStartTime=next_week)
+        for event in (conflict, moved):
+            with self.subTest(event=event):
+                self.assertEqual(self.prepare(request='later', event=event, scope='occurrence'),
+                                 {'ask': 'target'})
+        other = self.prepare(request='next', event=dict(conflict, id='two'), scope='occurrence')
+        self.assertEqual(set(other['fields']), {'eventId', 'start', 'end'})
+        again = self.prepare(request='later', event={**occurrence, **fields}, scope='occurrence')
+        self.classified_fields(again, self.personal, 'Чтение')
+
+    def test_invalid_or_unexpected_original_start_cannot_identify_an_event(self):
+        for value in (None, {}, {'dateTime': 'invalid'}, {'dateTime': '2026-12-24T11:00:00'}):
+            with self.subTest(value=value):
+                event = dict(self.reading, recurringEventId='series', originalStartTime=value)
+                self.assertNotIn('fields', self.prepare(event=event, scope='occurrence'))
+        for event, scope in [(self.reading, None), (dict(self.reading, recurringEventId='series'), 'occurrence')]:
+            with self.subTest(scope=scope):
+                item = scope or 'standalone'
+                move = self.prepare(item=item, event=event, scope=scope, override=self.work)
+                moved = {**event, **self.classified_fields(move, self.work, 'Чтение')}
+                spurious = dict(moved, originalStartTime={'dateTime': event['start']})
+                self.assertEqual(self.run_item('resolve', item=item, event=spurious),
+                                 dict(status='unknown', lookup={'eventId': 'one'}))
+                self.resolve_classified('msg1', moved, self.work, item=item)
+
     def test_confirmed_move_with_unverified_color_cannot_release_slot(self):
         self.remember()
         pending = self.prepare(event=self.reading, minutes=60, override=self.personal, ask=True)

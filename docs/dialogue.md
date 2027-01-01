@@ -225,7 +225,9 @@ Treat each of the following as a separate step.
    in Asia/Tomsk. Resolve the exact event ID, date, duration and occurrence.
    Ask one question if ambiguous, report conflicting times and offer options.
    For a recurring occurrence supply its actual `id`, `recurringEventId` and
-   `scope:"occurrence"`. A title alone cannot identify the event.
+   `scope:"occurrence"`. Include the provider's `originalStartTime` in `event`
+   whenever present, both at preparation and on readback. It must identify
+   the same instant even after a move. A title alone cannot identify the event.
    Preserve unrelated fields and private properties. On moves, pass the
    current `summary` and `colorId` in `event` as observed. Follow the project's
    [category instructions](#project-categories) below.

@@ -34,6 +34,13 @@ def instant(value):
     return parsed.astimezone(ZONE)
 
 
+def original_start(event):
+    """The provider's occurrence identity stays fixed when its interval moves."""
+    if 'originalStartTime' in event:
+        return instant(event['originalStartTime']).isoformat()
+    return None
+
+
 def interval(event):
     start, end = instant(event['start']), instant(event['end'])
     if end <= start:
@@ -106,7 +113,7 @@ def pending_change(db, scope, plan, event=None):
     return None
 
 
-def classify(db, scope, item, plan):
+def classify(db, scope, item, plan, saved=None):
     """Use project defaults only on creation. Moves follow the event's own choice."""
     fields = plan['fields']
     creating = plan['operation'] == 'create'
@@ -123,12 +130,12 @@ def classify(db, scope, item, plan):
             return {'ask': 'category'}
         choice = json.loads(row[0])
     else:
-        choice = event_choice(db, scope, plan)
-        if not choice:
+        if not saved:
             # Verify preservation without sending these values in a time-only patch.
             plan['observed'] = {k: source[k] for k in ('summary', 'colorId')
                                 if isinstance(source.get(k), str) and source[k].strip()}
             return plan
+        choice = classification(saved)
 
     # Use the current provider title on every move, including after an external rename.
     title = re.sub(r'^(?:\[[^\[\]\r\n]*\]\s*)+', '', source.get('summary', '').strip())
@@ -158,17 +165,26 @@ def prepare(db, scope, item):
     series = event.get('recurringEventId')
     if series is not None:
         series = identifier(series)
-    if (event.get('recurrence') or series == target or (event.get('originalStartTime') and not series)
+    if (event.get('recurrence') or series == target or ('originalStartTime' in event and not series)
             or item.get('scope') != ('occurrence' if series else None)):
         return {'ask': 'scope'}
     fields = {'eventId': target}
     original = interval(event)
     plan = {'operation': operation, 'fields': fields, 'original': original, 'series': series}
+    try:
+        occurrence = original_start(event)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {'ask': 'target'}
+    if occurrence is not None:
+        plan['originalStartTime'] = occurrence
+    saved = event_choice(db, scope, plan)
+    if saved and 'originalStartTime' in saved and saved['originalStartTime'] != occurrence:
+        return {'ask': 'target'}
     if operation == 'update':
         if item.get('change') == 'after':
             raise ValueError('use followup then create')
         fields.update(change_window(original, item) if 'change' in item else interval(item))
-        return classify(db, scope, item, plan)
+        return classify(db, scope, item, plan, saved)
     return plan
 
 
@@ -189,9 +205,13 @@ def matches_identity(plan, event):
         return False
     if event.get('recurringEventId') != plan.get('series'):
         return False
+    try:
+        if original_start(event) != plan.get('originalStartTime'):
+            return False
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
     if plan['operation'] == 'create':
-        return (not event.get('originalStartTime') and event.get('status') != 'cancelled'
-                and matches_marker(fields, event))
+        return event.get('status') != 'cancelled' and matches_marker(fields, event)
     return True
 
 
@@ -226,8 +246,11 @@ def record_event(db, scope, plan, event_id):
     plan.pop('evidence', None)
     identity = (*scope, event_id, plan.get('series') or '')
     if 'classification' in plan:
+        choice = plan['classification'].copy()
+        if 'originalStartTime' in plan:
+            choice['originalStartTime'] = plan['originalStartTime']
         db.execute('INSERT OR REPLACE INTO event_categories VALUES (?,?,?,?,?)',
-                   (*identity, json.dumps(plan['classification'])))
+                   (*identity, json.dumps(choice)))
     elif plan['operation'] == 'delete':
         db.execute('DELETE FROM event_categories WHERE owner=? AND calendar=? AND event=? AND series=?',
                    identity)

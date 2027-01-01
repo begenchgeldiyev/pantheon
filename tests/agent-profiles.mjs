@@ -132,6 +132,26 @@ test('shared quota checks display names and effective helper labels separately, 
   assert.deepEqual(sharedQuotaSource(cfg),source);
 });
 
+test('shared quota trims valid labels and rejects unsafe slash names before matching', t=>{
+  const {state,row,rows,cfg,save,expected}=quotaFixture(t);
+  state.tracking={kimi:'tracked'};
+  for (const key of ['/tmp/private-file','GPT/../private-file','private-host.test/path',
+    'GPT/Team2.0','GPT//Team','GPT/Team/','  Сбросы  ','\tGPT/Team',' '.repeat(72)+'A']) {
+    row.quotaName=key;save();
+    assert.equal(sharedQuotaSource(cfg),null,key);
+  }
+  row.quotaName='  GPT/Team 2.0  ';save();
+  assert.deepEqual(sharedQuotaSource(cfg),{...expected,key:'GPT/Team 2.0'});
+  rows[1].quotaName='gpt/team  2.0';save();
+  assert.equal(sharedQuotaSource(cfg),null);
+  delete rows[1].quotaName;
+  row.name='/tmp/private-file';save();
+  assert.equal(sharedQuotaSource(cfg),null);
+  delete row.quotaName;
+  row.name='  Kimi Pro  ';save();
+  assert.deepEqual(sharedQuotaSource(cfg),{...expected,key:'Kimi Pro'});
+});
+
 test('shared quota reads one private snapshot and respects tracking, identity and fences', t=>{
   const {file,inventory,p,state,row,rows,cfg,save,expected}=quotaFixture(t);
   save();

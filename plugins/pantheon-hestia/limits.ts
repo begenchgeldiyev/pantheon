@@ -97,13 +97,15 @@ function legacyReadings(raw: string, key: string): Reading[] | undefined {
   if (start < 0) return;
 
   const rows: Reading[] = [];
-  for (const line of lines.slice(start + 1)) {
-    if (!line || /^[—─-]+$/.test(line) || /^\*\*.+\*\*$/.test(line)) break;
-    if (/^Недоступно · [^*]+$/.test(line)) {
+  for (const rawLine of lines.slice(start + 1)) {
+    const line = rawLine.trim();
+    if (!line || /^[—─-]+$/.test(line) || line.startsWith('**')) break;
+    if (/^Недоступно · .+$/u.test(line)) {
       rows.push({});
       continue;
     }
-    const row = line.match(/^([^*\r\n]{1,72}) — (?:осталось(?: ([^·*]*))?(?: · сброс(?: ([^*]*))?)?|сброс(?: ([^*]*))?)$/u);
+    // Masks belong in values, never in labels. Validate each field independently.
+    const row = line.match(/^([^*\r\n]{1,72}) — (?:осталось(?: ([^·\r\n]*))?(?: · сброс(?: (.*))?)?|сброс(?: (.*))?)$/u);
     if (!row) {
       // An unknown line may begin another subscription. Never resume after it.
       rows.push({});

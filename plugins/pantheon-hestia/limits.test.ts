@@ -58,7 +58,8 @@ test('fails closed on missing, ambiguous or unreadable data', () => {
 });
 
 test('separators, malformed headings and stray lines end attribution', () => {
-  for (const boundary of ['———', '', '**Other*', ' **Other**', 'Other', 'Unexpected · secret', '**Сбросы**']) {
+  for (const boundary of ['———', '  ─── ', '', '   ', '**Other*', ' **Other**', ' **Other — осталось 99%',
+    'Other', 'Unexpected · secret', '**Сбросы**']) {
     expect(format(boundary, 'Неделя — осталось 74%')).toBe(limitsUnavailable);
     const text = format('День — осталось 40%', boundary, 'Неделя — осталось 74%');
     expect(text).toContain('40%');
@@ -121,8 +122,25 @@ test('duplicate aliases suppress only their own period, even for failed or empty
   }
 });
 
+test('masked legacy duplicates suppress only the ambiguous period', () => {
+  const text = format('День — осталось 41%', 'Сутки — осталось **% · сброс в 13:15', 'Неделя — осталось 72%');
+  expect(text).toContain('Неделя — осталось 72%');
+  expect(text).toContain('Часть данных недоступна');
+  expect(text).not.toMatch(/41%|День|13:15|\*/);
+});
+
+test('masked legacy resets and diagnostics preserve later readings with surrounding whitespace', () => {
+  const text = format('5 часов — осталось 38% · сброс в **:**', '  Недоступно · ***  ',
+    '  День — осталось 41%  ', ' Неделя — осталось 72% · сброс в 13:15  ');
+  expect(text).toContain('5 ч — осталось 38%, срок сброса неизвестен');
+  expect(text).toContain('День — осталось 41%');
+  expect(text).toContain('Неделя — осталось 72%, сброс в 13:15');
+  expect(text).toContain('Часть данных недоступна');
+  expect(text).not.toMatch(/\*|51%/);
+});
+
 test('recognized partial legacy rows keep safe values and later periods', () => {
-  for (const value of ['', ' --%', ' bad value', ' 101%', ' 1e1%']) {
+  for (const value of ['', ' --%', ' **%', ' bad value', ' 101%', ' 1e1%']) {
     const text = format('Недоступно · secret', 'День — осталось' + value + ' · сброс в 13:15',
       'Месячный — осталось 48.5% · сброс', 'Неделя — осталось 72% · сброс чт 29 февр');
     expect(text).toContain('День — остаток неизвестен, сброс в 13:15');

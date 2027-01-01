@@ -119,6 +119,16 @@ function quotaIdentifier(id) {
   return typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(id) && !Object.hasOwn(Object.prototype, id);
 }
 
+// Mirror pantheon-dialogue's safeName and safeSlashes without loading the plugin.
+function safeQuotaName(value) {
+  if (typeof value !== 'string' || !/^[\p{L}\d ._()+/-]{1,72}$/u.test(value) || !/[\p{L}\d]/u.test(value)) return null;
+  if (value.includes('/')) {
+    if (/(?<![\p{L}\d])\/|\/(?![\p{L}\d])/u.test(value)) return null;
+    if (value.split(' ').some(word => word.includes('.') && !/^\d+\.\d+$/.test(word))) return null;
+  }
+  return value.trim();
+}
+
 function ambiguousQuotaSource(state, rows, row) {
   // Zeus checks display names and helper labels independently, before filtering by tracking.
   const normalize = value => value?.trim().replace(/ +/g, ' ').toLowerCase();
@@ -145,14 +155,13 @@ export function sharedQuotaSource(cfg) {
     if (state.removing || lstatSync(file+'.lock', {throwIfNoEntry:false})) return null;
     const {connectionId, generation, route, revision} = activeSharedProfile(state, rows, registry);
     const row = rows.find(r=>r.id === connectionId);
-    if (!quotaIdentifier(connectionId) || !quotaIdentifier(generation) || typeof row.name !== 'string' || !row.name.trim()) return null;
+    if (!quotaIdentifier(connectionId) || !quotaIdentifier(generation) || !safeQuotaName(row.name)) return null;
     // Mirror the private controls' first-use defaults without publishing a snapshot.
     const tracked = state.tracking == null ? ['GPT Team','GPT Personal','Kimi Pro'].includes(row.name)
       : !Array.isArray(state.tracking) && state.tracking[connectionId] === 'tracked';
     if (!tracked) return null;
-    const key = row.quotaName ?? row.name;
-    if (typeof key !== 'string' || !/^[\p{L}\d ._()+/-]{1,72}$/u.test(key) || !/[\p{L}\d]/u.test(key) ||
-        key !== key.trim() || /^(?:Сбросы|Осталось лимитов|Лимиты|Недоступно)$/iu.test(key) ||
+    const key = safeQuotaName(row.quotaName ?? row.name);
+    if (!key || /^(?:Сбросы|Осталось лимитов|Лимиты|Недоступно)$/iu.test(key) ||
         ambiguousQuotaSource(state, rows, row)) return null;
     return {key, connectionId, generation, route, revision};
   } catch { return null; }

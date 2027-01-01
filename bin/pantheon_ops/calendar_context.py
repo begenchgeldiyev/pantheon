@@ -17,6 +17,9 @@ ZONE = ZoneInfo('Asia/Tomsk')
 TTL = 15 * 60
 UNKNOWN = {'status': 'unknown'}
 KEY = 'owner=? AND calendar=? AND request=? AND item=?'
+TIMESTAMP = re.compile(
+    r'\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?'
+    r'(?:Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)', re.ASCII)
 
 
 def identifier(value):
@@ -28,10 +31,10 @@ def identifier(value):
 def instant(value):
     if isinstance(value, dict):
         value = value['dateTime']
-    parsed = dt.datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        raise ValueError('offset required')
-    return parsed.astimezone(ZONE)
+    # fromisoformat normalizes invalid offsets such as +06:60 to +07:00.
+    if not TIMESTAMP.fullmatch(value):
+        raise ValueError('invalid calendar timestamp')
+    return dt.datetime.fromisoformat(value).astimezone(ZONE)
 
 
 def original_start(event):

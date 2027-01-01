@@ -287,7 +287,11 @@ class CalendarTest(unittest.TestCase):
         next_week = {'dateTime': '2026-12-31T11:00:00+07:00'}
         for change in [dict(originalStartTime=next_week), {}, dict(originalStartTime=None),
                        dict(originalStartTime={}), dict(originalStartTime={'dateTime': 'invalid'}),
-                       dict(originalStartTime={'dateTime': '2026-12-24T11:00:00'})]:
+                       dict(originalStartTime={'dateTime': '2026-12-24T11:00:00'}),
+                       dict(originalStartTime={'dateTime': '2026-12-24T11:00:00+06:60'}),
+                       dict(originalStartTime={'dateTime': '2026-12-24T11:00:00+06:59:60'}),
+                       dict(originalStartTime=start, start={'dateTime': '2026-12-24T12:00:00+06:60'}),
+                       dict(originalStartTime=start, end={'dateTime': '2026-12-24T13:00:00+06:60'})]:
             with self.subTest(change=change):
                 self.assertEqual(self.run_item('resolve', event={**moved, **change}), unknown)
                 self.assertEqual(self.run_item('status'), unknown)
@@ -296,7 +300,8 @@ class CalendarTest(unittest.TestCase):
                 with closing(sqlite3.connect(self.db)) as db:
                     self.assertIsNone(db.execute('SELECT choice FROM event_categories').fetchone())
         self.assertEqual(self.prepare(event=occurrence, scope='occurrence'), unknown)
-        matched = dict(moved, originalStartTime={'dateTime': '2026-12-24T04:00:00Z'})
+        matched = dict(moved, originalStartTime={'dateTime': '2026-12-24T04:00:00Z'},
+                       start='2026-12-24T05:00:00.000Z', end='2026-12-24T11:30:00+05:30')
         self.resolve_classified('msg1', matched, self.personal)
         self.assertEqual(self.prepare_mail(start=start, end=end)['status'], 'ready')
 

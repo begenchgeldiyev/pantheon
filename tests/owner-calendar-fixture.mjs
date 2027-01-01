@@ -95,7 +95,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   const list=google('list-events',()=>[...events.values()]);
   const get=google('get-event',({eventId})=>events.get(eventId));
   const create=google('create-event',({calendarId,...fields})=>{
-    const id='event-'+(events.size+1);
+    const id='event-'+base+'-'+(events.size+1);
     assert.ok(fields.extendedProperties.private.pantheonRequest);
     events.set(id,{id,...fields});
     writes.push(['create',id]);
@@ -128,14 +128,16 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   const original=await verify(initial,'reading',id,'reading');
   assert.deepEqual([original.summary,original.start,original.end],['Чтение',at(15),at(16)]);
 
-  // Branch from the original event. No dependent write is permitted after a
-  // rejection or a lost response, even if the same message is processed again.
+  // No dependent write is permitted after a rejection or a lost response,
+  // even if the same message is processed again.
   const [target]=await list();
   const move={action:'prepare',calendar,item:'move',operation:'update',event:target,change:'move',minutes:60};
-  for(const [offset,evidence,status] of [[2,{rejected:true},'failed'],[3,{error:'timeout'},'unknown']]){
+  async function failedMove(offset,event,evidence,status){
+    const attempt={...move,event};
     const receipt=bind(await send(await source(base+offset,second),second),base+offset);
-    const prepared=await receipt(move);
+    const prepared=await receipt(attempt);
     assert.equal(prepared.status,'ready');
+    assert.equal(prepared.fields.eventId,event.id);
     failure=evidence;
     const result=await update(prepared.fields);
     failure=undefined;
@@ -144,11 +146,20 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
     assert.deepEqual([outcome.status,dependent.status,dependent.reason],[status,'skipped','unverified_dependency']);
     assert.equal(dependent.fields,undefined);
     assert.equal((await receipt({action:'status',calendar,item:'move'})).status,status);
-    assert.equal((await receipt(move)).fields,undefined);
+    assert.equal((await receipt(attempt)).fields,undefined);
     assert.equal((await receipt(mail)).status,'skipped');
-    assert.deepEqual(await list(),[original]);
     assert.deepEqual(writes,[['create',id]]);
   }
+  await failedMove(2,target,{rejected:true},'failed');
+  assert.deepEqual(await list(),[original]);
+
+  // A timed-out move blocks further moves of that marked event. Give this
+  // branch its own provider event and leave its receipt unresolved.
+  const timeout={...target,id:id+'-timeout',extendedProperties:{private:{pantheonRequest:randomUUID()}}};
+  events.set(timeout.id,structuredClone(timeout));
+  await failedMove(3,timeout,{error:'timeout'},'unknown');
+  assert.deepEqual(await list(),[original,timeout]);
+  events.delete(timeout.id);
 
   // The quoted message is not the authority for the second request.
   const reply_to_message={...message,message_id:base,text:first};

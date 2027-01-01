@@ -559,14 +559,12 @@ Try these as separate messages. Project names may be quoted or spoken.
    together. An unnamed update needs a unique matching task across projects.
    With no match, the message follows normal routing. The shortcut records
    only its ID so a replay cannot change a project added later.
-   A question such as «Экспорт уже готов, ещё нужен импорт?» with a matching
-   task prompts one clarification and leaves the list unchanged. The same
-   applies to a refusal such as «Экспорт уже готов, ещё нужен импорт. Не
-   записывать!» or an additional project such as «В задачи проекта Маяк
-   добавь поиск, а в проект Атлас — импорт». If экспорт belongs to Маяк
-   and Атлас is another saved project, «Экспорт уже готов, ещё нужен импорт
-   по Атласу» also prompts one clarification. Neither list changes. Send a
-   separate instruction for each project. List queries can end in a question mark.
+   If a proposed change is phrased as a question, includes a refusal or
+   spans projects, Zeus asks one clarifying question and leaves all lists
+   unchanged. The same applies whenever the proposed task wording contains
+   another saved project's full name or a supported inflection of it, even
+   if you meant it as part of the title. Send a separate instruction for
+   each project. List queries can end in a question mark.
 3. After a different topic or restart, «Покажи, что осталось по Маяку» or
    «Покажи задачи проекта Маяк» lists фильтр and импорт. «Покажи все задачи
    проекта Маяк» also shows экспорт marked complete.

@@ -8,15 +8,16 @@ type Project = { name: string; tasks: Task[] };
 type State = { version: 1; account: string; owner: string; projects: Project[]; seen: string[] };
 type Command =
   | { op: 'show'; project: string; all: boolean; dative: boolean }
-  | { op: 'add'; project: string; items: string[] }
+  | { op: 'add'; project: string; proposal: string }
   | { op: 'done' | 'remove'; project?: string; task: string }
   | { op: 'rename'; project: string; change: string }
-  | { op: 'followup'; task: string; items: string[] };
+  | { op: 'followup'; task: string; proposal: string };
 
 const clarify = 'Какой проект и какую задачу ты имеешь в виду?';
 const clarifyChange = 'Какое изменение внести в список задач?';
 const tooLong = 'Слишком длинный список. Изменения не сохранены.';
-const key = (text: string) => text.toLowerCase().replace(/ё/g, 'е');
+const spaces = (text: string) => text.replace(/[\t\p{Zs}]+/gu, ' ');
+const key = (text: string) => spaces(text).toLowerCase().replace(/ё/g, 'е');
 const same = (a: string, b: string) => key(a) === key(b);
 
 function projectNames(name: string, dative: boolean) {
@@ -34,12 +35,12 @@ function items(text: string) {
 }
 
 function parse(raw: string): Command | undefined {
-  const text = raw.trim().replace(/[.!?]+$/, '').replace(/[ \t]+/g, ' ');
+  const text = spaces(raw.trim().replace(/[.!?]+$/, ''));
   // The text to summarize can itself look like a follow-up.
   if (/^составь список из этого текста(?:$|[,:.\s])/iu.test(text)) return;
   const add = text.match(/^в задачи проекта (.+?),? добавь[,:]? (.+)$/iu) ??
     text.match(/^запомни задачи проекта (.+?)[:,] *(.+)$/iu);
-  if (add) return { op: 'add', project: unquote(add[1]), items: items(add[2]) };
+  if (add) return { op: 'add', project: unquote(add[1]), proposal: add[2] };
   const show = text.match(/^покажи (?:(все|открытые) )?задачи проекта (.+)$/iu);
   if (show) return { op: 'show', project: unquote(show[2]), all: show[1]?.toLowerCase() === 'все', dative: false };
   const left = text.match(/^покажи,? что осталось по (?:проекту )?(.+)$/iu);
@@ -53,7 +54,7 @@ function parse(raw: string): Command | undefined {
     text.match(/^удали задачу (.+)$/iu);
   if (remove) return { op: 'remove', task: unquote(remove[1]), project: remove[2] && unquote(remove[2]) };
   const follow = text.match(/^(.+?) уже готов[аоы]?(?:[,.]|\?[.!?]*)? (?:и )?ещ[её] нуж(?:ен|на|но|ны) (.+)$/iu);
-  if (follow) return { op: 'followup', task: unquote(follow[1]), items: items(follow[2]) };
+  if (follow) return { op: 'followup', task: unquote(follow[1]), proposal: follow[2] };
 }
 
 function valid(text: string) {
@@ -112,17 +113,18 @@ function unclearName(text: string, field: 'project' | 'task') {
     /^проект(?:а|е|у|ом)?$/u.test(word) && i + 1 < words.length && (i > 0 || field === 'task'));
 }
 
-function unclearTask(text: string, target: string, projects: Project[]) {
-  if (unclearName(text, 'task')) return true;
-  // «по Атласу» can point to another list. Keep ordinary titles like «отчёт по продажам».
-  const title = ' ' + key(text) + ' ';
-  return title.includes(' по ') && projects.some(p => !same(p.name, target) &&
-    projectNames(p.name, true).some(name => title.includes(' по ' + name + ' ')));
+// Match the entire proposal because a saved name can itself contain « и ».
+function mentionsOtherProject(text: string, target: string, projects: Project[]) {
+  const proposal = key(text);
+  const word = String.raw`[\p{L}\p{M}\p{N}_]`;
+  return projects.some(p => !same(p.name, target) && projectNames(p.name, true).some(name =>
+    new RegExp(`(?<!${word})${RegExp.escape(name)}(?!${word})`, 'u').test(proposal)));
 }
 
 function apply(state: State, cmd: Command, raw: string): { text?: string; changed?: boolean } | undefined {
+  const additions = 'proposal' in cmd ? items(cmd.proposal) : [];
   if (('project' in cmd && cmd.project !== undefined && (!valid(cmd.project) || / или /iu.test(cmd.project))) ||
-      ('task' in cmd && !valid(cmd.task)) || ('items' in cmd && !cmd.items.every(valid))) return { text: clarify };
+      ('task' in cmd && !valid(cmd.task)) || !additions.every(valid)) return { text: clarify };
 
   if (cmd.op === 'show') {
     const matches = state.projects.filter(p => projectNames(p.name, cmd.dative).includes(key(cmd.project)));
@@ -140,9 +142,10 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
   // Record the attempted command without changing either list. A replay
   // after a qualified deletion could otherwise target the other project.
   if ('task' in cmd && matches.length !== 1) return { text: matches.length ? 'В каком проекте изменить задачу?' : clarify };
-  if ('items' in cmd) {
+  if ('proposal' in cmd) {
     const target = cmd.op === 'add' ? cmd.project : matches[0].name;
-    if (cmd.items.some(item => unclearTask(item, target, state.projects))) return { text: clarifyChange };
+    if (additions.some(item => unclearName(item, 'task')) ||
+        mentionsOtherProject(cmd.proposal, target, state.projects)) return { text: clarifyChange };
   }
 
   let project: Project;
@@ -155,7 +158,8 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
     if (!target) return { text: clarify };
     const edit = resolveRename(target, cmd.change);
     if (!edit) return { text: 'Укажешь старое и новое названия задачи в кавычках?' };
-    if (unclearTask(edit.replacement, target.name, state.projects)) return { text: clarifyChange };
+    if (unclearName(edit.replacement, 'task') ||
+        mentionsOtherProject(edit.replacement, target.name, state.projects)) return { text: clarifyChange };
     project = target;
     edit.task.text = edit.replacement;
     result = 'Новая формулировка задачи — «' + edit.task.text + '».';
@@ -170,12 +174,10 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
       result = 'Отметил задачу «' + task.text + '» выполненной.';
     }
   }
-  if ('items' in cmd) {
-    for (const text of cmd.items) {
-      const existing = project.tasks.find(t => same(t.text, text));
-      if (!existing) project.tasks.push({ text, done: false });
-      result += '\n' + (existing ? 'Уже в списке — ' : 'Добавил ') + '«' + text + '».';
-    }
+  for (const text of additions) {
+    const existing = project.tasks.find(t => same(t.text, text));
+    if (!existing) project.tasks.push({ text, done: false });
+    result += '\n' + (existing ? 'Уже в списке — ' : 'Добавил ') + '«' + text + '».';
   }
   const text = 'Проект «' + project.name + '»\n' + result.trim();
   if (text.length > 3800 || list(project, true).length > 3800) return { text: tooLong };

@@ -405,15 +405,24 @@ such as «Что добавить — чтение в 15:00 или обед в 1
 expired or mismatched Reply as no authorization. Never turn a rejected
 confirmation into a fresh `prepare`.
 
-For a new text request, use a single line with a direct instruction and a named
-event, time, calendar or project, such as «Перенеси „Чтение“ на 16:00». The
-time and category shorthand above must match the whole instruction. Quote
+For a new text request, use one sentence on one line with a direct instruction
+and a named event, time, calendar or project. One sentence can include several
+actions, as in «Перенеси „Чтение“ на 24.12.2026 в 16:00 и добавь „Почту“ на
+15:00». The runtime allows dots in numeric dates and punctuation inside named
+titles. A second sentence blocks the whole request, even if the opening
+command is clear. Never act on just the first part of «Добавь „Чтение“ в
+11:00. Стой, я против» or «Добавь „Чтение“ в 11:00, отставить».
+
+The time and category shorthand above must match the whole instruction. Quote
 multiword project names after «работа над». The runtime declines copied
 questions, reply headers, blockquotes and answers such as «Оставь пересечение».
 A refusal such as «С 11 до 12 не добавляй встречу» also blocks a new operation.
-Keep question marks and quoted text inside explicitly named
-titles. If a genuine request is unclear or the wording is unsupported, ask
-the owner to restate it. Never rewrite the owner's words to obtain permission.
+The checks cover common Russian commands, time details and project rules.
+They can reject abbreviations or unfamiliar clauses after a comma and cannot
+recognize every way to withdraw consent. If the meaning is unclear, the owner
+contradicts the request or the wording is unsupported, leave the calendar
+unchanged and ask for a fresh, explicit instruction in one sentence. Never
+rewrite the owner's words to obtain permission.
 
 For a matched pending proposal, read the actual target and all conflicts
 **again** from the provider. Call `confirm` with `calendar`, the fresh

@@ -1107,6 +1107,56 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.reply(reply, event=self.reading, conflicts=[])['status'], 'ready')
         self.assertNotIn('fields', self.prepare(telegram=reply, request='30', item='new'))
 
+    def test_fresh_create_checks_only_active_questions_for_this_owner_calendar_and_account(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        reply = self.linked(**create)
+        fresh = dict(create, telegram=self.peer, request='new', item='other')
+        self.assertEqual(self.prepare(**dict(fresh, at=999)), {'ask': 'confirmation'})
+        for index, change in enumerate([
+                dict(summary='Обед'), dict(end='2026-12-19T16:30:00+07:00'),
+                dict(start='2026-12-19T15:30:00+07:00'), dict(calendar='other'),
+                dict(telegram=dict(self.peer, account='other')),
+                dict(owner='456', telegram=dict(self.peer, chat='456')), dict(at=1000)]):
+            with self.subTest(change=change):
+                result = self.prepare(**dict(fresh, request=f'other-{index}', **change))
+                self.assertEqual(result['status'], 'ready')
+        self.assertEqual(self.reply(reply, 'cancel')['status'], 'cancelled')
+        self.assertEqual(self.prepare(**fresh)['status'], 'ready')
+
+    def test_pending_changes_protect_the_provider_target_across_requests(self):
+        event = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'])
+        for operation in ('update', 'delete'):
+            with self.subTest(operation=operation):
+                self.linked(operation, calendar=operation, operation=operation, event=event, scope='occurrence')
+                fresh = dict(telegram=self.peer, calendar=operation, request='new', item='other', scope='occurrence')
+                equivalent = dict(event, originalStartTime={'dateTime': '2026-12-19T08:00:00Z'})
+                for change in ('update', 'delete'):
+                    result = self.prepare(**fresh, operation=change, event=equivalent, minutes=60)
+                    self.assertEqual(result, {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(**dict(fresh, scope=None), event=self.reading), {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(**fresh, event=dict(self.reading, recurringEventId='series')),
+                                 {'ask': 'confirmation'})
+                # The denied request still has no receipt. A separate question is allowed.
+                self.linked('new-' + operation, request='new', item='other', calendar=operation,
+                            operation=operation, event=event, scope='occurrence')
+                for index, other in enumerate([dict(event, id='two'), dict(event, recurringEventId='other'),
+                                               dict(event, originalStartTime=event['end'])]):
+                    result = self.prepare(**dict(fresh, item=str(index)), event=other, operation=operation)
+                    self.assertEqual(result['status'], 'ready')
+
+    def test_legacy_and_text_changes_share_ambiguity_but_only_text_questions_guard_new_messages(self):
+        self.linked()
+        self.assertEqual(self.prepare(request='photo', event=self.reading, ask=True)['status'], 'confirm')
+        choices = self.reply(self.peer)
+        self.assertEqual(choices['ask'], 'target')
+        self.assertEqual(len(choices['choices']), 1)
+        self.assertRegex(choices['choices'][0], 'Перенести.*Чтение.*14:30')
+        self.assertEqual(self.prepare(request='new', event=self.reading, telegram=self.peer), {'ask': 'confirmation'})
+        self.assertEqual(self.prepare(request='legacy', event=self.reading)['status'], 'ready')
+        other = dict(self.reading, id='two')
+        self.assertEqual(self.prepare(request='photo-2', event=other, ask=True)['status'], 'confirm')
+        self.assertEqual(self.prepare(request='text-2', event=other, telegram=self.peer)['status'], 'ready')
+
     def test_followup_stales_binding_even_if_shown_interval_is_unchanged(self):
         reply = self.linked()
         correction = self.run_item('followup', change='move', minutes=-30, correction=True)
@@ -1211,6 +1261,38 @@ class CalendarTest(unittest.TestCase):
         data = self.run_cli('prepare', operation='delete', event=self.event)
         self.assertEqual(data['fields'], {'eventId': 'one'})
         self.assertEqual(self.run_cli('status')['status'], 'unknown')
+
+    def test_cli_duplicate_needs_its_own_question_and_leaves_no_receipt(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        for request, question_id in [('10', '20'), ('11', '21')]:
+            key = dict(request=request, telegram=self.peer)
+            if request == '11':
+                duplicate = dict(create, start='2026-12-19T08:00:00Z', end='2026-12-19T09:00:00Z')
+                self.assertEqual(self.run_cli('prepare', **key, **duplicate), {'ask': 'confirmation'})
+                with closing(sqlite3.connect(self.root / 'calendar.sqlite')) as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM operations').fetchone()[0], 1)
+            pending = self.run_cli('prepare', **key, **create, ask=True, conflicts=[])
+            self.assertEqual(self.run_cli('bind', **key, questionId=question_id, question=pending['question'],
+                                          revision=pending['revision']), {'status': 'bound'})
+        self.assertEqual(self.run_cli('context', telegram=self.peer),
+                         {'ask': 'target', 'choices': ['Добавить «Чтение» 19.12.2026 15:00–16:00'] * 2})
+
+    def test_cli_legacy_changes_without_titles_keep_named_and_timed_choices(self):
+        for request, event in [('10', self.reading), ('11', dict(self.event, id='two', summary='Ужин'))]:
+            key = dict(request=request, telegram=self.peer)
+            pending = self.run_cli('prepare', **key, operation='delete', event=event, ask=True, conflicts=[])
+            self.assertEqual(self.run_cli('bind', **key, questionId='q' + request, question=pending['question'],
+                                          revision=pending['revision']), {'status': 'bound'})
+        choices = self.run_cli('context', telegram=self.peer)
+        self.assertEqual(choices['ask'], 'target')
+        self.assertEqual(len(choices['choices']), 2)
+        self.assertRegex(choices['choices'][0], 'Ужин.*23:30')
+        self.assertRegex(choices['choices'][1], 'Чтение.*15:00')
+        for operation in ('update', 'delete'):
+            pending = self.run_cli('prepare', request=operation, operation=operation, event=dict(self.event, id='three'),
+                                   change='move', minutes=30, ask=True)
+            self.assertEqual(pending['status'], 'confirm')
+            self.assertEqual(self.run_cli('context', telegram=self.peer), choices)
 
     def test_cli_cancel_then_late_yes(self):
         pending = self.run_cli('prepare', operation='update', event=self.event,

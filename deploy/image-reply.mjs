@@ -156,31 +156,43 @@ function newCalendarRequest(text){
     if(/^[\p{L}\p{N}]/u.test(body.slice(index+span.length)))return span;
     return command.test(before)||subject.test(before)||/^(?:названием|над)$/iu.test(before)?'название':span;
   });
-  // Outside named titles accept one line of plain text. Allow time ranges
-  // and project labels, but no reply markers, speaker labels or quote lines.
-  const plain=words.replace(/(?<=\d)[ \t]*[-–—][ \t]*(?=\d)|(?<=\p{L})-(?=\p{L})/gu,' ');
-  if (/[^\p{L}\p{N} \t.,!:\[\]]|\[(?:reply|ответ)|(?<!\d):|:(?!\d)/iu.test(plain))return false;
-  const request=words.replace(/^(?:(?:гермес|зевс|пожалуйста)[,\s]+)+/iu,'');
+  // Only one sentence can grant permission. Ignore punctuation in named
+  // titles and numeric dates, then reject any remaining sentence boundary.
+  const sentence=words.replace(/[.!]+$/u,'');
+  const plain=sentence.replace(/\b\d{1,2}\.\d{1,2}(?:\.\d{2}(?:\d{2})?)?\b/gu,'0')
+    .replace(/(?<=\d)[ \t]*[-–—][ \t]*(?=\d)|(?<=\p{L})-(?=\p{L})/gu,' ');
+  if (/[^\p{L}\p{N} \t,:\[\]]|\[(?:reply|ответ)|(?<!\d):|:(?!\d)/iu.test(plain))return false;
+  const request=sentence.replace(/^(?:(?:гермес|зевс|пожалуйста)[,\s]+)+/iu,'');
   // A correction or refusal overrides every cue, including a leading time.
   // «Отмени» and «Удали» can themselves start a direct deletion request.
   const tokens=request.match(/[\p{L}\p{N}]+/gu)??[];
   if(tokens.some((word,index)=>
     /^(?:да|нет|не|отбой|стоп|передумал[аи]?|отказываюсь|забудь|пропусти|подожди|хотя|лучше)$/iu.test(word) ||
+    /^(?:стой|отставить|против|запрещаю)$/iu.test(word) ||
     /^(?:оставь|согласен|согласна|ответ|цитата|reply)$/iu.test(word) ||
     (index>0 && /^(?:отмен|удали)/iu.test(word))))return false;
   // Even an imperative can just be an answer («Добавь всё равно»). Require
   // an event, calendar, project or time cue in the owner's own words.
-  const [verb,...args]=request.split(/[,\s.!]+/u);
+  const [verb,...args]=request.split(/[,\s.]+/u);
   if(command.test(verb)||/^(?:запомни|отмечай)$/iu.test(verb)){
-    return args.some(word=>subject.test(word)||/^(?:название|правило|метку|\[\p{L}+\])$/iu.test(word) ||
-      /^(?:\d{1,4}(?::\d\d)?(?:[–—-]\d{1,4}(?::\d\d)?)?|сегодня|завтра|послезавтра|полчаса|часа?|минут)$/iu.test(word));
+    const cue=word=>subject.test(word)||/^(?:название|правило|метку|\[\p{L}+\])$/iu.test(word) ||
+      /^(?:\d{1,4}(?::\d\d)?(?:[–—-]\d{1,4}(?::\d\d)?)?|сегодня|завтра|послезавтра|полчаса|часа?|минут)$/iu.test(word);
+    // A trailing aside cannot borrow the first clause's calendar cue.
+    // Keep compound actions, time details, project rules and courtesy.
+    return args.some(cue) && request.split(',').slice(1).every(part=>{
+      const clause=part.trim();
+      if(/^пожалуйста$/iu.test(clause))return true;
+      const [head,...rest]=clause.replace(/^(?:[иа]\s+)?(?:(?:потом|затем)\s+)?/iu,'').split(/[\s.]+/u);
+      return cue(head) || (command.test(head)||/^(?:в|на|с|до|к|у|для|над|ставь|отмечай)$/iu.test(head)) &&
+        rest.some(cue);
+    });
   }
   // Match the whole shorthand. Only a range can name a project, with
   // multi-word names already masked above as a single title.
-  const time=request.replace(/[.!]+$/u,'').replace(/,?\s+пожалуйста$/iu,'');
+  const time=request.replace(/,?\s+пожалуйста$/iu,'');
   return /^до\s+\d{1,4}(?::\d\d)?$/iu.test(time) ||
     /^с\s+\d{1,4}(?::\d\d)?\s+до\s+\d{1,4}(?::\d\d)?(?:\s+работа\s+над\s+[\p{L}\p{N}-]+)?$/iu.test(time) ||
-    /^(?:на полчаса (?:меньше|больше)|только сегодня это (?:личное|рабочее)|теперь всегда отмечай так)[.!]*$/iu.test(request);
+    /^(?:на полчаса (?:меньше|больше)|только сегодня это (?:личное|рабочее)|теперь всегда отмечай так)$/iu.test(request);
 }
 
 function calendarInput(message,account,botId,transcript,api,registerQuestion){

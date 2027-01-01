@@ -150,6 +150,19 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.call(request, body=body, override=WORK, **CREATE), {'denied': True})
 
+    def test_withdrawn_request_is_denied_even_without_a_pending_proposal(self):
+        instruction = 'Добавь «Example» в 11:00'
+        for request, suffix in enumerate([
+            '. Стой, я против.', '. Отставить!', '. Я запрещаю.', '!Я передумала.',
+            '. Давай обсудим позже', '! Это был пример', '.Позвони мне', '... пока рано',
+            ', я против', ', стой', ', отставить!', ', я запрещаю.', ', давай повременим',
+            ', давай повременим до завтра', ', в 12:00 я против', ' стой', ' я запрещаю',
+        ], 1):
+            with self.subTest(suffix=suffix):
+                result = self.call(request, body=instruction + suffix, summary='Example',
+                                   action='prepare', operation='create', start=CREATE['start'], end=CREATE['end'])
+                self.assertEqual(result, {'denied': True})
+
     def test_quoted_calendar_names_are_not_answers(self):
         rule = dict(action='remember', project='Данные', classification=WORK)
         saved = self.call(1, body='Запомни правило для проекта «Данные»', **rule)
@@ -171,6 +184,11 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
             'Добавь «Не надо ↳ отмена» завтра в 11:00',
             'Пожалуйста, создай встречу “План?” в 11:00',
             'Добавь в календарь «План — да или нет?» на 11:00 — 12:00',
+            'Добавь «Стой! Я против.» на 24.12.2026 в 11:00!',
+            'Добавь встречу 24.12, с 11:00 до 12:00.',
+            'Внеси в календарь отпуск на 24.12–26.12.',
+            'Добавь, пожалуйста, встречу на 24.12.2026.',
+            'Перенеси «Чтение» на 24.12 в 12:00, а затем добавь «Разбор почты» на 11:00.',
             'Перенеси «Чтение» на 12:00 и добавь «Разбор почты» на 11:00',
             'Внеси в календарь ревью макета завтра с 14 до 15', 'Только сегодня это личное',
             'С 1100 до 1200 работа над Маяком', 'с 14 до 15', 'До 11:30, пожалуйста',

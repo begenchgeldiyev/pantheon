@@ -184,6 +184,27 @@ def pending_change(db, scope, plan, event=None):
     return None
 
 
+def same_question_target(plan, other):
+    fields, previous = plan['fields'], other['fields']
+    if plan['operation'] == 'create' or other['operation'] == 'create':
+        # Each prepare generates a new private marker. Compare the proposed
+        # title and canonical interval, never the marker or conflict list.
+        return (plan['operation'] == other['operation']
+                and all(fields[k] == previous[k] for k in ('summary', 'start', 'end')))
+    # A missing occurrence detail cannot establish that the target is distinct.
+    return fields['eventId'] == previous['eventId'] and all(
+        not plan.get(k) or not other.get(k) or plan[k] == other[k] for k in ('series', 'originalStartTime'))
+
+
+def pending_question(db, key, account, plan, now):
+    """A new message cannot replace a pending Reply with a direct write."""
+    rows = db.execute('''SELECT plan FROM operations JOIN questions USING (owner, calendar, request, item)
+                         WHERE owner=? AND calendar=? AND request<>? AND account=?
+                           AND status='confirm' AND touched>? AND touched<=?''',
+                      (*key[:3], account, now - TTL, now))
+    return any(same_question_target(plan, json.loads(encoded)) for encoded, in rows)
+
+
 def classify(db, scope, item, plan, saved=None):
     """Use project defaults only on creation. Moves follow the event's own choice."""
     fields = plan['fields']
@@ -519,10 +540,14 @@ def context(db, scope, now, account):
     if len(pending) > 1 or (pending and rows[0] != pending[0]):
         result = {'ask': 'target'}
         if len(pending) > 1:
-            options = [(json.loads(plan), json.loads(snapshot) if snapshot else None)
-                       for _, _, _, plan, snapshot in pending]
-            if all(snapshot or plan['operation'] == 'create' for plan, snapshot in options):
-                result['choices'] = [describe(plan, snapshot) for plan, snapshot in options]
+            choices = []
+            for _, _, _, encoded, snapshot in pending:
+                plan = json.loads(encoded)
+                # Legacy changes still count towards ambiguity but may lack a title.
+                if snapshot or plan['operation'] == 'create':
+                    choices.append(describe(plan, json.loads(snapshot) if snapshot else None))
+            if choices:
+                result['choices'] = choices
         return result
     source, part, state, encoded, _ = rows[0]
     if state == 'verified' and any(row[0] == source for row in rows[1:]):
@@ -609,6 +634,8 @@ def handle_operation(db, key, item, now):
         if blocked:
             return blocked
         state = 'confirm' if item.get('ask') else 'unknown'
+        if state == 'unknown' and telegram and pending_question(db, key, telegram['account'], plan, now):
+            return {'ask': 'confirmation'}
         if state == 'confirm' and plan['operation'] == 'update':
             plan['originalChoice'] = event_choice(db, scope, plan)
         if state == 'confirm' and telegram:

@@ -319,6 +319,8 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     ['С 11 до 12 оставь пересечение'],
     [`Добавь «${a.summary}» в 11:00\n↳ Не надо`],
     [`Добавь «${a.summary}» в 11:00, хотя не надо`,originals.get(Number(a.request))],
+    [`Добавь «${a.summary}» в 11:00. Стой, я против.`],
+    [`Добавь «${a.summary}» в 11:00, отставить!`],
     ['Оставь пересечение',originals.get(Number(a.request))],
     ['Нет'],
     [yes,{...a.sent,chat:{...message.chat,id:456}}],

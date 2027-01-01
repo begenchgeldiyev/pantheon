@@ -6,6 +6,7 @@ type Report = { time?: string; blocks: Block[]; counts: Map<string, number | nul
 
 const key = (text: string) => text.trim().replace(/ +/g, ' ').toLowerCase();
 const unavailable = 'Лимиты сейчас недоступны. Подтвердить данные не удалось.';
+const noReading = 'Недоступно. Подтвердить данные не удалось.';
 const ambiguous = 'Неоднозначное название. Уточни подписку или период.';
 
 function periodKey(label: string) {
@@ -22,7 +23,7 @@ function selector(input: string) {
   if (quoted) return safeName(quoted[1] ?? quoted[2]);
   if (/^(?:лимит[а-я]*|покуп[а-я]*|расход[а-я]*|меня|нас)$/iu.test(input)) return;
   // Leave prose to normal routing. Allow short product names like GPT Team 2.0 unquoted.
-  if (/^[\p{L}\d][\p{L}\d._+-]*$/u.test(input) ||
+  if (/^[\p{L}\d](?:[\p{L}\d_+-]|(?<=\d)\.(?=\d))*$/u.test(input) ||
       /^[A-Z\d][A-Za-z\d_+-]*(?: [A-Z][A-Za-z\d_+-]*)?(?: \d+(?:\.\d+)?)?$/.test(input)) return safeName(input);
 }
 
@@ -140,12 +141,16 @@ function legacyReport(raw: string): Report | undefined {
   return report;
 }
 
-function format(query: LimitsQuery, report: Report, inventory?: Subscription[]) {
+function format(query: LimitsQuery, report: Report | undefined, inventory: Subscription[] | undefined, missingNames: string[]) {
+  if (!report && (!inventory || query.kind !== 'all')) return unavailable;
+  const reported = report?.blocks ?? [];
   const blocks = new Map<string, Block | null>();
-  for (const block of report.blocks) put(blocks, key(block.name), block);
-  const rows: Subscription[] = inventory ?? report.blocks.map(({ name }) => ({ name, tracked: true, active: false }));
+  for (const block of reported) put(blocks, key(block.name), block);
+  const rows: Subscription[] = inventory ?? reported.map(({ name }) => ({ name, tracked: true, active: false }));
   const names = new Map<string, Subscription | null>();
   const labels = new Map<string, Subscription | null>();
+  // A missing connection reserves its display name only. Its helper label is unknown.
+  for (const name of missingNames) names.set(key(name), null);
   // Hidden connections participate in both uniqueness checks, never in the output.
   for (const row of rows) {
     put(names, key(row.name), row);
@@ -156,41 +161,44 @@ function format(query: LimitsQuery, report: Report, inventory?: Subscription[]) 
   for (const row of rows) {
     if (!row.tracked || (query.kind !== 'all' && key(query.name) !== key(row.name))) continue;
     const name = safeName(row.name);
+    if (!name) { lines.push(unavailable); continue; }
+    lines.push(name + (query.kind === 'all' && row.active ? ' · активна' : ''));
     const label = safeName(row.quotaName ?? row.name);
-    if (!name || !label) { lines.push(unavailable); continue; }
+    if (!report || !label) { lines.push(noReading); continue; }
     const id = key(label);
     const block = blocks.get(id);
-    lines.push(name + (query.kind === 'all' && row.active ? ' · активна' : ''));
     if (!names.get(key(name)) || !labels.get(id) || block === null) {
       lines.push(ambiguous);
       continue;
     }
-    if (!block) { lines.push('Недоступно. Подтвердить данные не удалось.'); continue; }
+    if (!block) { lines.push(noReading); continue; }
     if (query.kind === 'period') {
       const result = block.periods.get(query.period);
       lines.push(result === null ? ambiguous : result ?? 'Для этого периода нет данных.');
       continue;
     }
-    if (!block.periods.size) lines.push('Недоступно. Подтвердить данные не удалось.');
+    if (!block.periods.size) lines.push(noReading);
     for (const result of block.periods.values()) lines.push(result ?? ambiguous);
     const count = report.counts.get(id);
     if (query.kind === 'all' && count != null) counts.push(name + ' — ' + count);
   }
   if (!lines.length) return 'Данные по подписке недоступны. Уточни название.';
-  if (query.kind === 'all') lines.unshift(report.time ? 'Лимиты · время отчёта ' + report.time : 'Лимиты');
+  if (query.kind === 'all') lines.unshift(report?.time ? 'Лимиты · время отчёта ' + report.time : 'Лимиты');
   if (counts.length) lines.push('Сбросы', ...counts);
   const text = lines.join('\n');
   return text.length <= 3800 ? text : unavailable;
 }
 
-export async function answerLimits(query: LimitsQuery, read: () => Promise<string>, inventory?: Subscription[]): Promise<string> {
+export async function answerLimits(query: LimitsQuery, read: () => Promise<string>, inventory?: Subscription[], missingNames: string[] = []): Promise<string> {
+  let report: Report | undefined;
   try {
     const raw = await read();
-    if (Buffer.byteLength(raw) > 16384) return unavailable;
-    const input = raw.trim();
-    const report = input.startsWith('{') ? jsonReport(input) : legacyReport(input);
-    return report ? format(query, report, inventory) : unavailable;
+    if (Buffer.byteLength(raw) <= 16384) {
+      const input = raw.trim();
+      report = input.startsWith('{') ? jsonReport(input) : legacyReport(input);
+    }
   } catch {
-    return unavailable;
+    // Keep the local inventory even when the helper fails or emits invalid JSON.
   }
+  return format(query, report, inventory, missingNames);
 }

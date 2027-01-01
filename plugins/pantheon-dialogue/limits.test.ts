@@ -265,6 +265,15 @@ for (const controls of [false, true]) {
     }
   });
 
+  for (const text of ['Перепроверь только А...Позвони!', 'Недельный лимит у А...Позвони!']) {
+    test(`${path}: bypass the helper for a second instruction after an ellipsis in ${text}`, async () => {
+      const f = fixture(controls);
+      const reply = await f.dispatch(f.inbound(text), ctx);
+      f.expectReads(0);
+      expect(reply).toBeUndefined();
+    });
+  }
+
   test(`${path}: mixed instructions, purchase limits and other conversations bypass the helper`, async () => {
     const f = fixture(controls);
     for (const text of ['Лимиты и напомни про ужин', 'Какие у меня лимиты на покупки?', 'Лимит покупок',
@@ -311,6 +320,35 @@ test('profile controls resolve the display name locally and keep discovery, acti
   expect(hidden).not.toMatch(/81%|72%|93%|63%/);
   f.expectReads(4);
 });
+
+test('profile controls keep a removed tracked name in ambiguity checks', async () => {
+  const first = account('private-alpha', 'А', 'First');
+  const f = fixture(true, [first, account('private-beta', 'А', 'Second')]);
+  f.supply(report({ name: 'First', periods: [week], resets: 67 },
+    { name: 'Second', periods: [{ ...week, remaining: 84 }], resets: 54 }));
+  await f.ask(overview);
+  writeFileSync(join(home, 'connections.json'), JSON.stringify([first]), { mode: 0o600 });
+  const full = await f.ask(overview);
+  expect(full).toContain('А · подключение недоступно');
+  const scoped = [await f.ask(weekly), await f.ask(recheck)];
+  for (const reply of scoped) expect(reply).toMatch(/уточни/i);
+  for (const reply of [full, ...scoped])
+    expect(reply).not.toMatch(/\d+%|\d\d:\d\d|— (67|54)|First|Second/);
+  f.expectReads(4);
+});
+
+for (const failure of ['nonzero exit', 'malformed report']) {
+  test(`profile controls retain tracked names and activity on ${failure}`, async () => {
+    const f = fixture(true, [...inventory, account('private-hidden', 'Скрытая')]);
+    // Without a report the fixture helper exits 1.
+    if (failure === 'malformed report') f.supply(report({ name: 'Скрытая', periods: [week] }).slice(0, -1));
+    const reply = await f.ask(overview);
+    expect(reply).toMatch(/^А · активна\s+недоступно/im);
+    expect(reply).toMatch(/^Бета\s+недоступно/im);
+    expect(reply).not.toMatch(/Скрытая|\d+%|\d\d:\d\d|наблюдение|новое чтение|из кеша/i);
+    f.expectReads(1);
+  });
+}
 
 for (const duplicate of [account('private-beta', 'А', 'Second'), account('private-beta', 'Бета', 'First'),
   account('private-hidden', 'Скрытая', 'First')]) {

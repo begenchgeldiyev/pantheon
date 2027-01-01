@@ -85,13 +85,19 @@ function validate(rows:Connection[]) {
   return rows;
 }
 
+function missingTracked(s:State,rows:Connection[]) {
+  const present=new Set(rows.map(r=>r.id));
+  return Object.keys(s.tracking).filter(id=>s.tracking[id]==='tracked' && !present.has(id));
+}
+
 function report(s:State,rows:Connection[],query:LimitsQuery,read:()=>Promise<string>,scope?:Set<string>) {
   // Keep hidden rows for ambiguity checks, without passing connection details.
   const inventory=rows.map(({id,name,quotaName})=>({
     name,quotaName,active:query.kind==='all' && usage(s,id).length>0,
     tracked:s.tracking[id]==='tracked' && (!scope || scope.has(id)),
   }));
-  return answerLimits(query,read,inventory);
+  const missingNames=missingTracked(s,rows).map(id=>s.labels?.[id]).filter(name=>typeof name==='string');
+  return answerLimits(query,read,inventory,missingNames);
 }
 
 const normalize = (text:string) => text.trim().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
@@ -273,7 +279,7 @@ export class Controls {
           const used=usage(s,r.id).join(', ');
           lines.push(`${r.name} (${r.id}) · ${s.tracking[r.id]==='tracked'?'в лимитах':'скрыта'} · ${used||'не используется'}`);
         }
-        for(const [id,tracking] of Object.entries(s.tracking)) if(tracking==='tracked' && !rows.some(r=>r.id===id))
+        for(const id of missingTracked(s,rows))
           lines.push(`${s.labels?.[id]??id} · подключение недоступно`);
         for(const r of rows) if(!s.tracking[r.id]) lines.push(`Новое подключение: «Отслеживай ${r.name}» или «Игнорируй ${r.name}».`);
         return lines.join('\n').slice(0,3800)||'Нет подключений.';

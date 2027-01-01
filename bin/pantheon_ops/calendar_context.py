@@ -94,14 +94,35 @@ def private_properties(event):
     return private if isinstance(private, dict) else {}
 
 
-def matches_marker(plan, event):
+def plan_marker(plan):
     if plan['operation'] == 'create':
-        expected = plan['fields']['extendedProperties']['private']['pantheonRequest']
-    else:
-        expected = plan.get('private', {}).get('pantheonRequest')
-        if expected is None:
-            return True
-    return private_properties(event).get('pantheonRequest') == expected
+        return plan['fields']['extendedProperties']['private']['pantheonRequest']
+    return plan.get('private', {}).get('pantheonRequest')
+
+
+def verified_marker(db, scope, plan):
+    """Plain events have no category row, but even legacy creates retain their marker."""
+    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
+                         AND json_extract(plan, '$.fields.eventId')=?
+                         AND json_extract(plan, '$.series') IS ? ORDER BY rowid DESC""",
+                      (*scope, plan['fields']['eventId'], plan['series']))
+    known = None
+    for encoded, in rows:
+        prior = json.loads(encoded)
+        if prior.get('originalStartTime') != plan.get('originalStartTime'):
+            continue
+        if prior['operation'] == 'delete':
+            break
+        # A later plain move cannot replace the original create marker.
+        if prior['operation'] == 'create':
+            return plan_marker(prior)
+        known = known or plan_marker(prior)
+    return known
+
+
+def matches_marker(plan, event):
+    expected = plan_marker(plan)
+    return expected is None or private_properties(event).get('pantheonRequest') == expected
 
 
 def pending_change(db, scope, plan, event=None):
@@ -201,10 +222,11 @@ def prepare(db, scope, item):
         marker = private.get('pantheonRequest')
         if 'pantheonRequest' in private and (not isinstance(marker, str) or not marker.strip()):
             return {'ask': 'target'}
-        if saved and 'pantheonRequest' in saved:
-            if marker is not None and marker != saved['pantheonRequest']:
+        known = (saved or {}).get('pantheonRequest') or verified_marker(db, scope, plan)
+        if known is not None:
+            if marker is not None and marker != known:
                 return {'ask': 'target'}
-            private['pantheonRequest'] = saved['pantheonRequest']
+            private['pantheonRequest'] = known
         if private:
             plan['private'] = private
         fields.update(change_window(original, item) if 'change' in item else interval(item))

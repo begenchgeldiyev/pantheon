@@ -145,6 +145,56 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.run_item('resolve', request='later', event={**partial, **again}), unknown)
         self.resolve_classified('later', {**moved, **again}, self.work)
 
+    def test_first_override_requires_verified_plain_create_marker(self):
+        create = self.run_item('prepare', request='create', operation='create', **self.reading)
+        event = dict(create['fields'], id='one')
+        self.assertEqual(self.run_item('resolve', request='create', event=event), {'status': 'verified'})
+        changed = {'private': {'pantheonRequest': 'other'}}
+        conflict = dict(self.reading, extendedProperties=changed)
+        self.assertEqual(self.prepare(event=conflict, override=self.personal), {'ask': 'target'})
+
+        move = self.prepare(event=self.reading, minutes=60, override=self.personal, requireLabel=True)
+        fields = self.classified_fields(move, self.personal, 'Чтение')
+        self.assertNotIn('extendedProperties', fields)
+        unknown = dict(status='unknown', lookup={'eventId': 'one'})
+        for source in (self.reading, conflict):
+            with self.subTest(source=source):
+                self.assertEqual(self.run_item('resolve', event={**source, **fields}), unknown)
+                self.assertEqual(self.run_item('status'), unknown)
+                self.assertEqual(self.prepare_mail()['reason'], 'unverified_dependency')
+        moved = {**event, **fields}
+        self.assertEqual(self.run_item('resolve', event=moved)['labelStatus'], 'unknown')
+        self.resolve_classified('msg1', moved, self.personal, verifiedLabel='personal')
+        self.assertEqual(self.prepare_mail()['status'], 'ready')
+
+    def test_legacy_plain_create_marker_is_scoped_and_does_not_assign_a_category(self):
+        properties = {'private': {'pantheonRequest': 'original'}}
+        fields = dict(eventId='one', summary=self.reading['summary'], extendedProperties=properties,
+                      start=self.reading['start'], end=self.reading['end'])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('''CREATE TABLE operations (
+                owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
+                PRIMARY KEY(owner, calendar, request, item))''')
+            db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
+                       ('123', 'primary', 'create', 'a', 'verified',
+                        json.dumps(dict(operation='create', fields=fields)), 100))
+        conflict = dict(self.reading, extendedProperties={'private': {'pantheonRequest': 'other'}})
+        others = [dict(owner='456'), dict(calendar='other'), dict(event=dict(conflict, id='two')),
+                  dict(event=dict(conflict, recurringEventId='series'), scope='occurrence')]
+        for i, other in enumerate(others):
+            with self.subTest(other=other):
+                move = self.prepare(request=f'other-{i}', **{'event': conflict, **other})
+                self.assertEqual(move['status'], 'ready')
+        plain = self.prepare(event=self.reading)
+        self.assertEqual(set(plain['fields']), {'eventId', 'start', 'end'})
+        moved = {**self.reading, **plain['fields']}
+        self.assertEqual(self.run_item('resolve', event=moved)['status'], 'unknown')
+        moved['extendedProperties'] = properties
+        self.assertEqual(self.run_item('resolve', event=moved), {'status': 'verified'})
+        move = self.prepare(request='first', event=moved, override=self.personal)
+        self.classified_fields(move, self.personal, 'Чтение')
+        self.resolve_classified('first', {**moved, **move['fields']}, self.personal)
+
     def test_update_checks_only_observed_private_properties_without_writing_them(self):
         for item, options in [('plain', {}), ('classified', dict(override=self.personal))]:
             with self.subTest(item=item):

@@ -27,32 +27,38 @@ function pack(items: string[]) {
       part = '';
     }
     if (size > limit) {
-      // Prefer a word boundary, but never separate the number from the first word.
+      // Only whitespace in the body can be a word boundary.
+      let prefix = item.match(/^\d+\.\s+/u)![0];
+      item = item.slice(prefix.length);
       let start = 0;
       let space = 0;
       let wordSize = 0;
-      size = 0;
-      const prefix = item.indexOf(' ') + 1;
+      size = prefix.length;
       for (const { index, segment } of new Intl.Segmenter().segment(item)) {
         const width = escapeNotePart(segment).length;
-        if (width > limit) throw Error('Oversized grapheme');
+        if (index === 0 && size + width > limit) {
+          prefix = prefix.trimEnd() + ' ';
+          size = prefix.length;
+        }
         size += width;
         wordSize += width;
         if (size > limit) {
+          if (index === 0 || width > limit) throw Error('Oversized grapheme');
           const atSpace = space > start && wordSize <= limit;
           const cut = atSpace ? space : index;
           // A separator between full chunks cannot travel as a Telegram message on its own.
-          const chunk = item.slice(start, cut);
+          const chunk = prefix + item.slice(start, cut);
+          prefix = '';
           if (chunk.trim()) parts.push(chunk);
           start = cut;
           size = atSpace ? wordSize : width;
         }
-        if (index >= prefix && /\s/u.test(segment)) {
+        if (/\s/u.test(segment)) {
           space = index + segment.length;
           wordSize = 0;
         }
       }
-      item = item.slice(start);
+      item = prefix + item.slice(start);
       if (!item.trim()) continue;
     }
     partSize = part ? partSize + 1 + size : size;

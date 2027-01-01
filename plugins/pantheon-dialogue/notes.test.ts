@@ -236,6 +236,32 @@ test('one oversized item breaks between words without truncation or extra number
   expect(parts.join('')).toBe(left + ' ' + right);
 });
 
+test('all padding after the number stays with the first word or its first chunk', async () => {
+  for (const prefix of ['1.  ', '1. \t', '1. \u00a0']) {
+    const first = prefix.padEnd(3800, 'a');
+    for (const tail of [' конец', 'а конец']) {
+      const { parts } = await finish(first + tail);
+      expect(parts.map(part => part.length)).toEqual([3800, tail.length]);
+      expect(parts).toEqual([first, tail]);
+    }
+  }
+});
+
+test('excessive padding shrinks only when the first escaped grapheme cannot fit', async () => {
+  for (const prefix of ['1.'.padEnd(3796), '1.'.padEnd(4000)]) {
+    const { parts } = await finish(prefix + '& конец');
+    expect(parts).toEqual(['1. & конец']);
+  }
+  const first = '1.'.padEnd(3795) + '&';
+  expect((await finish(first + ' конец')).parts).toEqual([first, ' конец']);
+});
+
+test('a first grapheme too large to share a part with its number blocks the entire list', async () => {
+  const { reply, parts } = await finish('1. Начало\n2.  е' + '\u0308'.repeat(3797));
+  expect(reply?.text).toContain('повтор');
+  expect(parts).toEqual([]);
+});
+
 test('a long unbroken item keeps whole emoji and combining sequences across every split', async () => {
   for (const cluster of ['👩🏽‍💻', 'е\u0308']) {
     const text = '1. ' + cluster.repeat(Math.floor(8000 / cluster.length));

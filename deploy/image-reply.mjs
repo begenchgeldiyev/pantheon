@@ -28,14 +28,13 @@ export function imageRequest(args,message,terms){
   const {subject,count=1,generate=false}=args;
   if(typeof subject!=='string'||![1,2,3].includes(count)||typeof generate!=='boolean'||
      generate&&(count!==1||!requested(message)))return;
-  let label=subject,name;
-  if(terms!==undefined){
-    if(Object.hasOwn(terms,subject))label=name=terms[subject];
-    else if(Object.hasOwn(dishes,subject))[label,name]=dishes[subject];
-    else return;
-  }
+  const dish=Object.hasOwn(dishes,subject)?dishes[subject]:undefined;
+  const label=terms===undefined?subject:Object.hasOwn(terms,subject)?terms[subject]:dish?.[0];
   if(typeof label!=='string'||!/^\p{L}[\p{L}\p{M}0-9 '-]{0,79}$/u.test(label))return;
-  return {label,count,generate,...name&&{name}};
+  if(terms===undefined)return {label,count,generate};
+  // Compare only within this key. Keep the reviewed query verbatim for lookup.
+  const name=dish&&label.trim().replace(/ +/g,' ').toLowerCase()===dish[0]?dish[1]:label;
+  return {label,count,generate,name};
 }
 
 // Only Hestia supplies a public catalogue. Resolve the entire selection before

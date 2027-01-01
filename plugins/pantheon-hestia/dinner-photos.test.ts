@@ -740,6 +740,24 @@ for(const format of ['messages','responses'] as const){
   }
 }
 
+test('a configured built-in query keeps the Russian choice and caption when the model skips photo',async()=>{
+  const f=await fixture([],'responses',false,{shawarma:'shawarma'});
+  await f.askSix();
+  await f.turn('домашнюю шаурму',links);
+  await f.photos([2]);
+  expect(f.queries).toEqual(['shawarma filetype:bitmap']);
+  expect(JSON.parse(f.prompt.split('Дополнительно для photo: ')[1]).shawarma).toBe('домашняя шаурма');
+});
+
+test('case and spacing preserve a built-in name while a different query overrides it',async()=>{
+  const terms={chicken_teriyaki:'Chicken  Teriyaki with rice ',shawarma:'шаурма с грибами'};
+  const f=await fixture([],'messages',false,terms);
+  await f.turn('Что на ужин?','1. курица терияки с рисом\n2. шаурма с грибами\n3. плов');
+  await f.turn(bare,links);
+  expect(f.queries).toEqual([terms.chicken_teriyaki,terms.shawarma,'pilaf'].map(label=>label+' filetype:bitmap'));
+  await f.photos([4],/курица терияки с рисом», «шаурма с грибами/u);
+});
+
 test('a polite mixed selection after a repeated clarification blocks search and its citations',async()=>{
   const f=await fixture([],'responses');
   await f.askSix();

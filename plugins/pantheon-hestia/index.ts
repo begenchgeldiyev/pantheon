@@ -292,8 +292,10 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   const {scheduledResearch,scheduledCurrent,scheduledAuthority,forumQuotaSource}=createRequire(boundary)(boundary);
   const {photoRequests,illustrate,meals}=createRequire(boundary)('./pantheon-image-reply.mjs');
   const resolveSubjects=(args:unknown)=>photoRequests(args,{},settings.terms);
-  const photoTerms=Object.fromEntries(Object.entries<string>({...meals,...settings.terms})
-    .filter(([key])=>resolveSubjects({subjects:[key]})));
+  const photoTerms=Object.fromEntries(Object.keys({...meals,...settings.terms}).flatMap(key=>{
+    const request=resolveSubjects({subjects:[key]})?.[0];
+    return request?[[key,request.name]]:[];
+  }));
   const {processingReaction}=createRequire(boundary)('./pantheon-telegram-reactions.mjs');
   if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||

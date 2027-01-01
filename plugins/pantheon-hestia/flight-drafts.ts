@@ -78,7 +78,7 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
   const grouped=text.replace(/(?<=\b\d{1,4}) ?\p{Pd} ?(?=\d{1,4}\b)/gu,'-')
     .replace(/(?<!\p{L})отмени, ?пожалуйста,? /gu,'отмени ');
   const sentences=replySentences(grouped);
-  const clauses=sentences.flatMap(sentence=>sentence.split(/[–—]|,(?!\d)| \p{Pd}|\p{Pd} | (?:и|а) /u))
+  const clauses=sentences.flatMap(sentence=>sentence.split(/[–—]|(?<!\d),|,(?!\d)| \p{Pd}|\p{Pd} | (?:и|а) /u))
     .map(part=>{
       const body=replyWords(part);
       const financial=payment.test(body)&&amount.test(part)||credited.test(body)||noCredit.test(body)||cashbackReport.test(body);
@@ -90,10 +90,9 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
   const list=clauses.some(({body})=>shopping.test(body));
   if(!list&&!clauses.some(({financial,body})=>financial||
     shoppingUpdate.test(body)||removeTicket.test(body)||schedule.test(body))){
-    // A command or assent cannot hide a separate edit in either order.
-    // Only veto here. A numeric version is never a passenger count.
-    if(clauses.length>1&&(sentences.length>1||clauses.some(({body})=>independent.test(body)||lookup.test(body)||isAssent(body)))&&
-      clauses.some(({part,body})=>!body.match(version)&&reviseFlight(fields,part,names)))return 'reject';
+    // A whole edit clause revokes approval even if its neighbours cannot
+    // be parsed. Only veto here. A numeric version is never a count.
+    if(clauses.length>1&&clauses.some(({part,body})=>!body.match(version)&&reviseFlight(fields,part,names)))return 'reject';
     return;
   }
   let possibleApproval=isAssent(words)||seller.test(words);

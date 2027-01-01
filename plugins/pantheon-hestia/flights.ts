@@ -6,7 +6,7 @@ const adults:Record<string,number>={один:1,одного:1,два:2,двое:
 type City={key:string;term:string;previous?:string};
 export type Flight={query?:string;link?:string;clarify?:string};
 export type Fields={seller:string;from?:City;to?:City;day?:string;year?:string;count?:number;
-  economy?:boolean;baggage?:string;returnTrip?:boolean;children?:boolean;unclear?:boolean;revised?:boolean};
+  economy?:boolean;baggage?:string;returnTrip?:boolean;children?:boolean;unclear?:boolean;unclearRoute?:boolean;revised?:boolean};
 
 export const normalize=(text:string)=>text.toLowerCase().replaceAll('ё','е').replace(/[\r\n\u2028\u2029]+/gu,';').replace(/\s+/gu,' ').trim();
 export const cancelled=/(?<!\p{L})(?:отмени(?:ть)? поиск|отмена поиска|не (?:надо |нужно )?(?:искать|ищи|смотри|проверяй|отправляй|передавай))(?!\p{L})/u;
@@ -163,10 +163,22 @@ function fareDetails(text:string,masked=false){
   // Ignore whole masked items only when validating the fare list. Keep
   // the boundaries intact in the text used to extract the actual fields.
   const rest=withoutFare(text);
-  return !(masked?rest.replace(/(?<!\S)\|+(?!\S)/gu,' '):rest)
+  return !(masked?rest.replace(/(?<![^\s,])\|+(?![^\s,])/gu,' '):rest)
     .replace(/(?<!\p{L})(?:или|либо) (?:без|20\d\d(?: года)?)(?![\p{L}\d])/gu,' ')
     .replace(/(?<!\p{L})(?:или|либо)(?: же)? ([^\s,;]+)/gu,(phrase,word)=>shortCount(word)?' ':phrase)
     .replace(/(?<!\p{L})(?:и|или|либо)(?!\p{L})|[,\s]/gu,'');
+}
+
+// Validate the visible fragments only. Never join them across a mask or
+// supply a date from the placeholder used to recognize the clause.
+function maskedDeparture(clause:string){
+  if(!clause.includes('|'))return false;
+  const value=clause.replace(/^(?:на|вылет) /u,'');
+  if(value===clause)return false;
+  const words=value.match(/^(?:\|+|\d{1,2}(?:-го)?)(?: (\p{L}+|\|+))?(?: (?:20\d\d|\|+))?(?: года)?$/u);
+  if(words)return !words[1]||words[1].startsWith('|')||months.includes(words[1]);
+  return /^(?:\d{1,2}|\|+)\.(?:\d{1,2}|\|+)(?:\.(?:20\d\d|\|+))?$/u.test(value)||
+    /^(?:20\d\d|\|+)-(?:\d\d|\|+)-(?:\d\d|\|+)$/u.test(value);
 }
 
 const independent=/^(?:не )?(?:(?:веди|учитывай|записывай|запиши|напомни) |проверь (?:музе|расход|погод))/u;
@@ -196,7 +208,7 @@ function instructions(text:string){
     const {change,choice}=revision(inner);
     return choice?' '+inner:change?', '+inner:group;
   });
-  return unwrapped.split(/(?:[!?;]|\.(?!\d))+/u).flatMap(part=>{
+  return unwrapped.split(/(?:[!?;]|\.(?![\d|]))+/u).flatMap(part=>{
     let until=part.length-revision(part).body.length;
     return part.replace(/(?:[,:]| \p{Pd}| (?=(?:а|но|однако|если) )) ?/gu,(separator,index)=>{
       if(index<until)return separator;
@@ -226,7 +238,7 @@ export function flightFields(input:string,names:PublicNames,masked=false):Fields
   const [path,...clauses]=flightText(first).split(/,| (?:и|а|но) /u);
   // A choice can interrupt a fare list. Validate the surrounding clauses
   // exactly as in the original list, even when separated by punctuation.
-  if(rest[0]&&!revision(rest[0]).choice&&fareDetails(rest[0]))clauses.push(rest.shift()!);
+  if(rest[0]&&!revision(rest[0]).choice&&fareDetails(rest[0],masked))clauses.push(rest.shift()!);
   while(rest.length&&revision(rest[0]).choice){
     clauses.push(...('или '+revision(rest.shift()!).body).split(','));
   }
@@ -236,7 +248,7 @@ export function flightFields(input:string,names:PublicNames,masked=false):Fields
     const clause=part.trim();
     if(clause==='пожалуйста')continue;
     const shape=dateShape(clause),choice=clause.search(alternative);
-    const dateOnly=masked&&/^(?:на|вылет) \|+$/u.test(clause)||
+    const dateOnly=masked&&maskedDeparture(clause)||
       /^(?:на|вылет) [#~](?: или (?:[#~]|20\d\d))*(?: года)?$/u.test(shape)||
       /^или [#~](?: года)?$/u.test(shape)&&/[#~](?: года)?$/u.test(dateShape(sentence));
     if(!dateOnly&&(choice===0||!fareDetails(clause,masked))&&!/^через альфа[\p{Pd} ]?тр[аеэ]вел$/u.test(clause)){
@@ -297,26 +309,24 @@ export function replySentences(text:string){
   }).map(part=>part.trim()).filter(Boolean);
 }
 
-// Parse only whole edits, independently of the order of the sentences.
-// An explicit undefined means a field was questioned, not omitted. A
-// later mention cannot silently choose between conflicting alternatives.
-function combinedEdit(saved:Fields,parts:string[],names:PublicNames){
+// Parse every sentence against the original questions. A sparse edit
+// distinguishes a questioned field (explicit undefined) from an omitted
+// one, including when another sentence repeats the previous value.
+export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields|undefined {
+  const parts=replySentences(normalize(input));
+  if(!parts.length)return;
   const fields={...saved};
   delete fields.unclear;
   const seen=new Set<keyof Fields>();
   for(const part of parts){
-    const {body,choice}=revision(flightInput(part).replace(/[, \p{Pd}]+пожалуйста$/u,''));
-    if(choice)return;
-    let clause=flightText(body);
-    if(endpointName(names,clause,false)!==undefined){
-      if(!!saved.from===!!saved.to)return;
-      clause=(saved.from?'в ':'из ')+clause;
-    }
-    const edit=parseEdit({seller:saved.seller},clause,names,saved.day);
+    const reply=flightInput(part).replace(/^\( *([^()]+?) *\)$/u,'$1');
+    const {body,choice}=revision(reply.replace(/[, \p{Pd}]+пожалуйста$/u,''));
+    if(choice)return parts.length===1?questionOption(saved,body,names):undefined;
+    const edit=sentenceEdit(saved,flightText(body),names,parts.length>1);
     if(!edit)return;
-    const keys=(['from','to','year','day','count','economy','baggage','returnTrip','children'] as const)
+    const keys=(['from','to','year','day','count','economy','baggage','returnTrip','children','unclearRoute'] as const)
       .filter(key=>Object.hasOwn(edit,key));
-    if(!keys.length)return;
+    if(!keys.length&&parts.length>1)return;
     for(const key of keys){
       const same=key==='from'||key==='to'?edit[key]?.key===fields[key]?.key:edit[key]===fields[key];
       if(seen.has(key)&&!same)fields[key]=undefined;
@@ -324,42 +334,41 @@ function combinedEdit(saved:Fields,parts:string[],names:PublicNames){
       seen.add(key);
     }
   }
-  if(fields.from&&fields.from.key===fields.to?.key)return;
+  if((seen.has('from')||seen.has('to'))&&!seen.has('unclearRoute'))delete fields.unclearRoute;
+  if(fields.from&&fields.from.key===fields.to?.key){
+    if(seen.has('from')&&!seen.has('to'))delete fields.from;
+    else delete fields.to;
+  }
   return fields;
 }
 
-// Continuations must consist entirely of route, departure and fare details.
-// A city mentioned in an unrelated request is never an edit.
-export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields|undefined {
-  const parts=replySentences(normalize(input));
-  if(parts.length>1)return combinedEdit(saved,parts,names);
-  const reply=flightInput(input).replace(/[.!?;]+$/u,'').replace(/^\( *([^()]+?) *\)$/u,'$1');
-  const {body,choice}=revision(reply.replace(/[, \p{Pd}]+пожалуйста$/u,''));
-  if(choice)return questionOption(saved,body,names);
-  const text=flightText(body);
+function sentenceEdit(saved:Fields,text:string,names:PublicNames,combined:boolean):Fields|undefined {
+  const patch={seller:saved.seller};
   // Reject X first. A bare replacement can then fill that particular gap.
   if(text.startsWith('не ')){
-    const [rejected,replacement]=text.slice(3).split(/,? а /u);
+    const [rejected,replacement,extra]=text.slice(3).split(/,? а /u);
+    if(extra!==undefined)return;
     // A bare rejection can share the unit of the replacement, even in
     // "не 2, а 3 или 4 взрослых". Parse the full replacement below.
     const options=shortCount(rejected.replace(/^(?:на|для) /u,''))?replacement?.split(alternative):undefined;
     const unit=options?.find(value=>!shortCount(value.trim()))??options?.at(-1);
     const field=editField(saved,rejected,names,unit);
     if(field){
-      const cleared={...saved,[field]:undefined};
+      const cleared={...patch,[field]:undefined};
       if(!replacement)return cleared;
       // Other fields can change while the rejected field remains open.
-      return parseEdit(cleared,replacement,names,saved.day)??cleared;
+      return parseEdit(cleared,replacement,names,saved)??(combined?undefined:cleared);
     }
+    if(combined)return;
     if(/^не (?:на )?(?:#|~(?:,| а |$))/u.test(dateShape(text))||/^не \d{1,2}-?(?:го|е)(?!\p{L})/u.test(text))
-      return {...saved,day:undefined};
+      return {...patch,day:undefined};
   }
-  const edit=parseEdit(saved,text,names);
-  if(edit)return edit;
+  const edit=parseEdit(patch,text,names,saved);
+  if(edit||combined)return edit;
   // Even a malformed date correction supersedes the previous summary.
-  if(/^(?:на |вылет |дата )?20\d\d (?:или|либо) /u.test(text))return {...saved,year:undefined};
+  if(/^(?:на |вылет |дата )?20\d\d (?:или|либо) /u.test(text))return {...patch,year:undefined};
   if(/^(?:не )?(?:на \d|\d{1,2}[./-]\d|20\d\d-|\d{1,2} (?:янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя|дек))/u.test(text))
-    return {...saved,day:undefined};
+    return {...patch,day:undefined};
 }
 
 // A city supplies a validated endpoint. A country or a single unknown
@@ -372,6 +381,15 @@ function endpointName(names:PublicNames,text:string,explicit=true):City|null|und
     if(/^country_[a-z]{2}$/.test(key))return null;
   }
   if(explicit&&/^[\p{L}\p{Pd}]+$/u.test(text))return null;
+}
+
+// A bare catalogue name can fill exactly one open endpoint. With both
+// filled, keep the route and require a direction before offering a code.
+function bareEndpoint(fields:Fields,context:Fields,city:City|null){
+  const {from,to}={...context,...fields};
+  if(from&&to)fields.unclearRoute=true;
+  else if(from||to)fields[from?'to':'from']=city??undefined;
+  return fields;
 }
 
 function editField(saved:Fields,left:string,names:PublicNames,right=''){
@@ -402,13 +420,13 @@ function questionOption(saved:Fields,body:string,names:PublicNames,left=''){
   return fields;
 }
 
-function parseEdit(saved:Fields,text:string,names:PublicNames,previousDay=saved.day):Fields|undefined {
-  if(!text.match(alternative))return parseOption(saved,text,names,previousDay);
+function parseEdit(saved:Fields,text:string,names:PublicNames,context:Fields):Fields|undefined {
+  if(!text.match(alternative))return parseOption(saved,text,names,context);
   // Keep a choice local to its clause. Never skip an unrecognized clause
   // to harvest a city or a date from another instruction.
   let fields=saved;
   for(const clause of text.replace(/, ?(?=(?:или|либо) )/gu,' ').split(/ *[,;] */u)){
-    const edit=parseChoice(fields,clause,names,previousDay);
+    const edit=parseChoice(fields,clause,names,context);
     if(!edit)return;
     fields=edit;
   }
@@ -458,14 +476,14 @@ function routeChoice(text:string,names:PublicNames){
   return result;
 }
 
-function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:string):Fields|undefined {
+function parseChoice(saved:Fields,text:string,names:PublicNames,context:Fields):Fields|undefined {
   const [option,...others]=text.split(alternative);
   const right=others[0];
-  if(right===undefined)return parseOption(saved,text,names,previousDay);
+  if(right===undefined)return parseOption(saved,text,names,context);
   // "В Сочи на 19 или 20 мая" has the same boundary without a comma.
   const prefix=option.match(/^(.+?) (?:и )?(?=на \d)/u);
   if(prefix){
-    const edit=parseOption(saved,prefix[1],names,previousDay);
+    const edit=parseOption(saved,prefix[1],names,context);
     if(!edit)return;
     saved=edit;
     text=text.slice(prefix[0].length);
@@ -475,10 +493,13 @@ function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:str
   if(route)return {...saved,...route};
   // A bare list answers the open question, even when only the second
   // city is known or has a preposition. It cannot supply a new route.
+  const current={...context,...saved};
+  if(endpointName(names,left,false)!==undefined&&others.every(value=>endpointName(names,value.trim(),false)!==undefined))
+    return bareEndpoint({...saved},context,null);
   const bare=endpointName(names,left);
-  if((!saved.from||!saved.to)&&(bare||
+  if((!current.from||!current.to)&&(bare||
     bare===null&&endpointName(names,right.trim().replace(/^(?:из|в|до) /u,''))))return {...saved};
-  const field=editField(saved,left,names,right);
+  const field=editField(current,left,names,right);
   if(!field)return;
   // Keep the new day or opposite endpoint only when the alternatives
   // vary a single field. A second full route can change both endpoints.
@@ -486,28 +507,26 @@ function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:str
     others.every(value=>yearOnly.test(value.trim().replace(/^(?:на|в) /u,'')));
   const cities=(field==='from'||field==='to')&&choiceField(left)===field&&
     others.every(value=>endpointName(names,value.trim().replace(field==='from'?/^из /u:/^(?:в|до) /u,'')));
-  const fields=(years||cities?parseOption(saved,left,names,previousDay):undefined)??{...saved};
+  const fields=(years||cities?parseOption(saved,left,names,context):undefined)??{...saved};
   if(field==='day'&&/^(?:на )?[#~](?: или [#~])+(?: года)?$/u.test(dateShape(text)))details(fields,text);
   else fields[field]=undefined;
   return fields;
 }
 
-function parseOption(saved:Fields,text:string,names:PublicNames,previousDay=saved.day):Fields|undefined {
+function parseOption(saved:Fields,text:string,names:PublicNames,context=saved):Fields|undefined {
   const fields={...saved};
   delete fields.unclear;
   const ordinal=text.match(/^(?:на )?(\d{1,2})-?(?:го|е)$/u);
-  if(ordinal)return {...fields,day:previousDay&&previousDay.slice(0,3)+ordinal[1].padStart(2,'0')};
+  if(ordinal)return {...fields,day:context.day&&context.day.slice(0,3)+ordinal[1].padStart(2,'0')};
   const year=text.match(yearOnly);
   if(year)return {...fields,year:year[1]};
   const people=shortCount(text);
   if(people)return {...fields,...people};
-  // Only a catalogue country, never arbitrary prose, can answer an open
-  // city question without a preposition. It leaves that question open.
-  if((!fields.from||!fields.to)&&endpointName(names,text,false)===null)return fields;
   const stripped=withoutFare(text).replace(dates,' ')
     .replace(/(?<!\p{L})(?:туда и обратно|в одну сторону|только взрослые)(?!\p{L})/gu,' ');
   const remaining=stripped.replace(/[,;\s]+/gu,' ').trim();
   const cities:City[]=[];
+  let bare:City|null|undefined;
   const unresolved=new Set<'from'|'to'>();
   const endpoint=(prefix:string)=>prefix==='из'?'from':'to';
   for(const part of remaining.split(/(?<!\p{L})(?=(?:из|в|до) )/u)){
@@ -518,7 +537,11 @@ function parseOption(saved:Fields,text:string,names:PublicNames,previousDay=save
       phrase.replace(/(?<![\p{L}\d])(?:на|для|вылет|года?|и)(?![\p{L}\d])/gu,' ').replace(/ +/gu,' ').trim();
     if(!value)continue;
     const match=value.match(/^(?:(из|в|до) )?(.+)$/u)!;
-    const city=endpointName(names,match[2]);
+    const city=endpointName(names,match[2],!!match[1]);
+    if(!match[1]&&city!==undefined&&phrase===remaining){
+      bare=city;
+      break;
+    }
     if(!city){
       // An unknown explicit endpoint vetoes that side only. If the rest
       // is unrelated, keep the veto without applying any other changes.
@@ -530,11 +553,11 @@ function parseOption(saved:Fields,text:string,names:PublicNames,previousDay=save
     }
     cities.push({...city,previous:match[1]});
   }
-  if(!cities.length&&!unresolved.size&&stripped===text)return;
-  if(cities.length===1&&!cities[0].previous&&fields.from&&fields.to)return;
+  if(bare===undefined&&!cities.length&&!unresolved.size&&stripped===text)return;
   // Do not infer a side for a bare name beside an unresolved endpoint.
   if(unresolved.size&&cities.some(city=>!city.previous))return fields;
-  route(fields,cities.filter(city=>!city.previous||!unresolved.has(endpoint(city.previous))));
+  if(bare!==undefined)bareEndpoint(fields,context,bare);
+  else route(fields,cities.filter(city=>!city.previous||!unresolved.has(endpoint(city.previous))));
   details(fields,text);
   if(text.includes('в одну сторону'))fields.returnTrip=false;
   if(text.includes('только взрослые'))fields.children=false;
@@ -555,6 +578,7 @@ export function flightQuestion(fields:Fields){
   const missing=[];
   if(!fields.from)missing.push('откуда летим');
   if(!fields.to)missing.push('куда летим');
+  if(fields.from&&fields.to&&fields.unclearRoute)missing.push('какой город меняем — вылета или прилёта');
   if(!departure(fields))missing.push(fields.day&&!fields.year?'год вылета':fields.year?'дата вылета':'дата вылета с годом');
   if(!fields.count)missing.push('сколько взрослых');
   if(!fields.economy)missing.push('класс перелёта (ответьте «Эконом»)');

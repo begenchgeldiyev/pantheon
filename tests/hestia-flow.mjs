@@ -1412,7 +1412,7 @@ test('Alfa: a multiword country revokes pending approval and requires a destinat
   await check.end('NO_REPLY');
 });
 
-test('Alfa: a bare country keeps collection guarded and two flight edits revoke pending approval',async t=>{
+for(const bare of [false,true])test(`Alfa: a bare country keeps collection guarded and two flight edits revoke pending approval (${bare?'bare':'explicit'} city)`,async t=>{
   const {open,reply,blocked,sent,queries}=await alfaFlow(t);
   const question=await reply(kazan);
   const before=sent.length;
@@ -1421,13 +1421,20 @@ test('Alfa: a bare country keeps collection guarded and two flight edits revoke 
   assert.equal(sent.at(-1).part.text,question);
   const old=confirmation(await reply('В Сочи'));
   const pending=await open(old);
-  await blocked('Трое взрослых. В Коломбо');
-  const summary=sent.at(-1).part.text;
+  await blocked(bare?'Трое взрослых, Коломбо':'Трое взрослых. В Коломбо');
+  let summary=sent.at(-1).part.text;
+  await pending.end('NO_REPLY');
+  await blocked(old);
+  assert.deepEqual(queries,[]);
+  if(bare){
+    assert.match(summary,/\?$/u);
+    assert.doesNotMatch(summary,/Подтверждаю поиск/iu);
+    await blocked('В Коломбо');
+    summary=sent.at(-1).part.text;
+  }
   assert.match(summary,/Казань → Коломбо, Альфа-Тревел, 2027-05-18, взрослых: 3, эконом, без багажа/u);
   const current=confirmation(summary);
   assert.notEqual(current,old);
-  await pending.end('NO_REPLY');
-  await blocked(old);
   assert.deepEqual(queries,[]);
   await reply(current);
   assert.deepEqual(queries,['авиабилеты Казань Коломбо Альфа-Тревел 2027-05-18 взрослых: 3 эконом без багажа']);

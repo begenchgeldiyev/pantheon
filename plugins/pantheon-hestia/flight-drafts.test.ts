@@ -14,6 +14,7 @@ const complete=start.replace('из Казани','из Казани в Сочи'
 const expected='авиабилеты Казань Сочи Альфа-Тревел 2027-05-19 взрослых: 2 эконом без багажа';
 
 const itinerary='Казань → Сочи, Альфа-Тревел, 2027-05-19, взрослых: 2, эконом, без багажа';
+const forAdults=(text:string,count:string)=>text.replace('05-19','05-18').replace('взрослых: 2','взрослых: '+count);
 const classQuestion='Класс перелёта (ответьте «Эконом»)?';
 
 async function fixture(actor=11){
@@ -165,8 +166,9 @@ test('ambiguous fields stay unresolved and unrelated known fields survive each r
   expect(queries).toEqual([]);
 });
 
-for(const [request,choice,known,question,fix] of [
+for(const [request,choice,known,question,fix,count='2'] of [
   [start,'Сингапур','Вылет — Казань','Куда летим?','В Сочи'],
+  [start,'Сингапур, трое взрослых','Вылет — Казань','Куда летим?','В Сочи','3'],
   [start,'Шри Ланку','Вылет — Казань','Куда летим?','В Сочи'],
   [start.replace('из Казани','в Сочи'),'Сингапур','Прибытие — Сочи','Откуда летим?','Из Казани'],
   [start,'Сочи или Москва','Вылет — Казань','Куда летим?','В Сочи'],
@@ -177,15 +179,15 @@ for(const [request,choice,known,question,fix] of [
   [start.replace('из Казани','в Сочи'),'Казань либо Москва','Прибытие — Сочи','Откуда летим?','Из Казани'],
   [start.replace('из Казани','в Сочи'),'Казань или из Томска','Прибытие — Сочи','Откуда летим?','Из Казани'],
 ]){
-  test(`bare replies only affect the missing city: ${choice} — ${question}`,async()=>{
+  test(`bare city replies preserve the known endpoint: ${choice} — ${question}`,async()=>{
     const {bridge,open,reply,blocked,response}=await fixture();
     await reply(request);
     const edit=await open(choice);
     expect(bridge.allowed(edit,'budget.add')).toBeFalse();
-    expect(response(edit)).toBe(known+', Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. '+question);
+    expect(response(edit)).toBe(known+', Альфа-Тревел, 2027-05-18, взрослых: '+count+', эконом, без багажа. '+question);
     await blocked(edit);
     const summary=await reply(fix);
-    expect(summary).toContain(itinerary.replace('05-19','05-18'));
+    expect(summary).toContain(forAdults(itinerary,count));
     approval(summary);
   });
 }
@@ -264,7 +266,6 @@ test('a combined answer keeps the route and fare while asking only about the dat
   }
 });
 
-const forAdults=(text:string,count:string)=>text.replace('05-19','05-18').replace('взрослых: 2','взрослых: '+count);
 const tomskSummary=itinerary.replace('Казань → Сочи','Томск → Коломбо').replace('05-19','05-18');
 const tomskQuery=expected.replace('Казань Сочи','Томск Коломбо').replace('05-19','05-18');
 const revisedFare='Альфа-Тревел, 2027-05-19, взрослых: 2, эконом, с багажом';
@@ -442,14 +443,20 @@ test('a trailing alternative or rejected date keeps the fare and asks only for d
 const missingCount='Казань → Сочи, Альфа-Тревел, 2027-05-18, эконом, без багажа. Сколько взрослых?';
 const noCount=complete.replace(', двое взрослых','');
 const datedList=complete.replace('Тревел на','Тревел, на');
+const fareSentence=complete.replace('2027, двое','2027. Двое');
+const missingClass='Казань → Сочи, Альфа-Тревел, 2027-05-18, взрослых: 2, без багажа. '+classQuestion;
 const missingDate='Казань → Сочи, Альфа-Тревел, взрослых: 2, эконом, без багажа. Дата вылета с годом?';
 
 for(const [actor,type,request,span,question,answer,summary,query] of [
-  [11,'blockquote',complete,'эконом','Казань → Сочи, Альфа-Тревел, 2027-05-18, взрослых: 2, без багажа. '+classQuestion,
-    'Эконом',forAdults(itinerary,'2'),forAdults(expected,'2')],
+  [11,'blockquote',complete,'эконом',missingClass,'Эконом',forAdults(itinerary,'2'),forAdults(expected,'2')],
   [22,'text_link',complete,'двое взрослых',missingCount,'Трое взрослых',forAdults(itinerary,'3'),forAdults(expected,'3')],
+  [22,'text_link',fareSentence,'эконом',missingClass,'Эконом',forAdults(itinerary,'2'),forAdults(expected,'2')],
+  [11,'blockquote',fareSentence,'Двое взрослых',missingCount,'Трое взрослых',forAdults(itinerary,'3'),forAdults(expected,'3')],
   [11,'blockquote',datedList,'18 мая 2027',missingDate,'На 19 мая 2027',itinerary,expected],
   [22,'text_link',datedList,'18 мая 2027',missingDate,'На 19 мая 2027',itinerary,expected],
+  [11,'blockquote',datedList,'18 мая',missingDate,'На 19 мая 2027',itinerary,expected],
+  [22,'text_link',datedList,'2027','Казань → Сочи, Альфа-Тревел, 18 мая, взрослых: 2, эконом, без багажа. Год вылета?',
+    'На 19 мая 2027',itinerary,expected],
 ] as const){
   test(`a Telegram ${type} over ${span} preserves the remaining fare fields`,async()=>{
     const {open,response,blocked,search,queries}=await fixture(actor);
@@ -848,7 +855,13 @@ test('one-shot lookup keeps an explicit independent trip and unrelated operation
 
 const colomboQuery=forAdults(expected,'3').replace('Сочи','Коломбо');
 const colomboSummary=forAdults(itinerary,'3').replace('Сочи','Коломбо');
-for(const [edit,query,summary] of [
+const may19Query=expected.replace('взрослых: 2','взрослых: 3');
+const may19Summary=itinerary.replace('взрослых: 2','взрослых: 3');
+for(const [edit,query,summary,clarification] of [
+  ['Трое взрослых, Коломбо',colomboQuery,colomboSummary,'В Коломбо'],
+  ['Трое взрослых, Сингапур',colomboQuery,colomboSummary,'В Коломбо'],
+  ['Трое взрослых. Нет, не 18 мая, а 19 мая',may19Query,may19Summary],
+  ['Нет, не 18 мая, а 19 мая. Трое взрослых',may19Query,may19Summary],
   ['Трое взрослых. В Коломбо',colomboQuery,colomboSummary],['В Коломбо. Трое взрослых',colomboQuery,colomboSummary],
   ['Из Томска. Трое взрослых',forAdults(expected,'3').replace('Казань','Томск'),
     forAdults(itinerary,'3').replace('Казань','Томск')],
@@ -877,6 +890,11 @@ for(const [edit,query,summary] of [
     await blocked(revised);
     expect(bridge.allowed(revised,'budget.add')).toBeFalse();
     await blocked(await open(code));
+    if(clarification){
+      expect(response(revised)).toBe(forAdults(itinerary,'3')+'. Какой город меняем — вылета или прилёта?');
+      revised=await open(clarification);
+      await blocked(revised);
+    }
     expect(response(revised)).toContain(summary??(query===expected?itinerary:itineraryWithBags));
     const current=approval(response(revised));
     expect(current).not.toBe(code);

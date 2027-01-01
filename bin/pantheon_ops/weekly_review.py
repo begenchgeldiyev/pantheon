@@ -29,8 +29,10 @@ class Request:
     end: datetime
 
     def binding(self):
+        if any(t.utcoffset() is None or t.microsecond for t in (self.start, self.end)):
+            raise ValueError('expected whole-second instants')
         return dict(run=self.run, source=self.source,
-                    start=self.start.isoformat(), end=self.end.isoformat())
+                    start=int(self.start.timestamp()), end=int(self.end.timestamp()))
 
 
 def _launch(approved, active, provenance, claim):
@@ -79,42 +81,9 @@ def _record(request, row):
     return _units(_json(row))
 
 
-def _capacity(overhead, index):
-    return LIMIT - overhead - (len(str(index)) - 1)
-
-
-def _pack_in_order(rows, overhead):
-    groups, first_oversized = [], None
-    remaining = 0
-    for row, size in rows:
-        if size + 1 >= remaining:  # Comma between records.
-            capacity = _capacity(overhead, len(groups) + 1)
-            if size >= capacity:
-                first_oversized = first_oversized or row['id']
-                continue
-            groups.append([])
-            remaining = capacity
-        else:
-            remaining -= 1
-        groups[-1].append(row)
-        remaining -= size
-    return groups or [[]], first_oversized
-
-
-def _pack(rows, overhead):
-    groups, oversized = _pack_in_order(rows, overhead)
-    if oversized is None:
-        return groups, None
-
-    # A row rejected at part 10 (100, ...) may fit an earlier part. Retry once,
-    # reserving shorter indices for the widest rows and keeping the rest stable.
-    capacity = _capacity(overhead, len(groups) + 1)
-
-    def priority(entry):
-        size = entry[1]
-        return size if size >= capacity else 0
-
-    return _pack_in_order(sorted(rows, key=priority, reverse=True), overhead)
+def _part_width(count):
+    # At most one page per identity, plus the single page for an empty snapshot.
+    return max(8, len(str(count)))
 
 
 def pages(request, records, *, complete):
@@ -136,35 +105,35 @@ def pages(request, records, *, complete):
             identities[key] = None  # No variant is safe even if a later page is lost.
 
     header = dict(request.binding(), count=len(identities), complete=complete is True, record_flags=0)
-    overhead = _units(_json(dict(header, part=1, parts=1, records=[])))
-    if overhead >= LIMIT:
+    width = _part_width(len(identities))
+
+    def encode(part, parts, rows):
+        return _json(dict(header, part=str(part).zfill(width), parts=str(parts).zfill(width),
+                          records=rows))
+
+    capacity = LIMIT - 1 - _units(encode(1, 1, []))
+    if capacity < 0:
         raise ValueError('binding too large')
-    rows = {}
-    for key, entry in identities.items():
+    if largest > capacity:  # Includes variants suppressed for conflicts.
+        header['record_flags'] |= OVERSIZED
+
+    groups = [[]]
+    used = 0
+    for entry in identities.values():
         if entry is None:
             header['record_flags'] |= CONFLICT
-        elif entry[1] + overhead < LIMIT:
-            rows[key] = entry
-
-    digits = 1
-    while True:
-        groups, first_oversized = _pack(rows.values(), overhead + digits - 1)
-        width = len(str(len(groups)))
-        if width > digits:
-            digits += 1
             continue
-        if first_oversized is None:
-            break
-        header['record_flags'] |= OVERSIZED
-        if width == digits:
-            break
-        # A narrower total may fit the other borderline records.
-        del rows[first_oversized]
-        digits = 1
-    if largest + overhead + width - 1 >= LIMIT:  # Includes variants suppressed for conflicts.
-        header['record_flags'] |= OVERSIZED
+        row, size = entry
+        if size > capacity:
+            continue
+        if used + size > capacity:
+            groups.append([])
+            used = 0
+        groups[-1].append(row)
+        used += size + 1  # Reserve a comma before the next record.
+
     for index, group in enumerate(groups, 1):
-        yield _json(dict(header, part=index, parts=len(groups), records=group))
+        yield encode(index, len(groups), group)
 
 
 def _object(pairs):
@@ -186,10 +155,19 @@ def _decode(request, response):
     if (not isinstance(page, dict) or not binding.items() <= page.items()
             or page.keys() - binding.keys() != {'part', 'parts', 'count', 'complete', 'record_flags', 'records'}):
         raise ValueError
-    if (any(type(page[k]) is not int for k in ('part', 'parts', 'count', 'record_flags'))
-            or not 1 <= page['part'] <= page['parts'] or page['count'] < 0
+    if (any(type(page[k]) is not int for k in ('start', 'end', 'count', 'record_flags'))
+            or page['count'] < 0
             or type(page['complete']) is not bool or page['record_flags'] & ~(OVERSIZED | CONFLICT)
             or not isinstance(page['records'], list)):
+        raise ValueError
+    width = _part_width(page['count'])
+    for key in ('part', 'parts'):
+        value = page[key]
+        if (not isinstance(value, str) or len(value) != width
+                or not value.isascii() or not value.isdecimal()):
+            raise ValueError
+        page[key] = int(value)
+    if not 1 <= page['part'] <= page['parts']:
         raise ValueError
     return page
 

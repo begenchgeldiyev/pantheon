@@ -123,8 +123,8 @@ class ReviewTest(unittest.TestCase):
 
         result = self.render(calendar=transport)
         self.assertGreater(len(received), 1)
-        self.assertEqual([p['part'] for p in received], list(range(1, len(received) + 1)))
-        self.assertTrue(all(p['parts'] == len(received) and p['count'] == 250 for p in received))
+        self.assertEqual([p['part'] for p in received], [f'{i:08d}' for i in range(1, len(received) + 1)])
+        self.assertTrue(all(p['parts'] == f'{len(received):08d}' and p['count'] == 250 for p in received))
         self.assertEqual([r for p in received for r in p['records']], LARGE)
         self.assertEqual(result.splitlines()[-1], 'Планы календаря: 250 — например, Прогулка 🌨️.')
         self.assertNotIn('Пробелы', result)
@@ -181,9 +181,9 @@ class ReviewTest(unittest.TestCase):
 
     def test_conflicting_copies_taint_an_identity_even_on_an_independent_part(self):
         reply, = producer([FACT, PLAN])(WEEK)
-        first = change(reply, parts=2, records=[FACT])
+        first = change(reply, parts='00000002', records=[FACT])
         conflict = change(first, records=[dict(FACT, text='Ошибка')])
-        second = change(reply, part=2, parts=2)
+        second = change(reply, part='00000002', parts='00000002')
         for order in permutations([first, conflict, second]):
             with self.subTest(order=order):
                 self.claimed.clear()
@@ -219,7 +219,7 @@ class ReviewTest(unittest.TestCase):
                 facts = self.render(activity=lambda request: [reply]).splitlines()[1]
                 self.assertIn('противоречивые записи', facts)
                 self.assertNotIn('Ложный факт', facts)
-                if page['part'] == 1:
+                if page['part'] == '00000001':
                     self.assertIn('Гамма', facts)
                 if extra:
                     self.assertIn('получено частей 1 из 2', facts)
@@ -230,7 +230,7 @@ class ReviewTest(unittest.TestCase):
         short = dict(FACT, id='x', text='А' * 2200)
         long = dict(FACT, id='x', text='Б' * 5000)
         valid = [dict(FACT, id=str(i), text='В' * 2200) for i in range(8)]
-        last = dict(FACT, id='z', text='я' * 3858)
+        last = dict(FACT, id='z', text='я' * 3875)
         for rows in ([short, *valid, long, last], [*valid, long, last, short]):
             self.claimed.clear()
             replies = list(producer(rows)(WEEK))
@@ -246,10 +246,13 @@ class ReviewTest(unittest.TestCase):
         long = dict(FACT, text='А' * 5000)
         raw, = pages(WEEK, [long, PLAN], complete=True)
         exact = dict(PLAN, text=PLAN['text'] + 'я' * (4095 - units(raw)))
-        for rows in ([long, exact], [exact, long]):
+        for rows in ([long, exact], [exact, long], [long, exact, long, exact]):
             reply, = pages(WEEK, rows, complete=True)
             self.assertEqual(units(reply), 4095)
-            self.assertEqual(json.loads(reply)['records'], [exact])
+            page = json.loads(reply)
+            self.assertEqual(page['records'], [exact])
+            self.assertEqual(page['count'], 2)
+            self.assertEqual(page['record_flags'], OVERSIZED)
 
     def test_malformed_truncated_or_wrong_binding_is_a_gap(self):
         def broken(request):
@@ -261,7 +264,7 @@ class ReviewTest(unittest.TestCase):
                     dict(reply='{"part":1,' + raw[1:]), dict(reply='[]'), {},
                     *[change(reply, **fields) for fields in [
                         dict(source='activity'), dict(run='old'), dict(start='wrong'),
-                        dict(end='wrong'), dict(part=0), dict(part=True), dict(count=-1),
+                        dict(end='wrong'), dict(part='00000002'), dict(count=-1),
                         dict(parts=0), dict(records=None), dict(complete=1),
                         dict(record_flags=True), dict(record_flags=4), dict(record_flags=-1)]]]
 
@@ -270,6 +273,30 @@ class ReviewTest(unittest.TestCase):
         self.assertNotIn('Бассейн', result)
         self.assertIn('повреждённая или обрезанная часть', result)
         self.assertNotIn('записей нет', result)
+
+    def assert_rejected_field(self, key, value):
+        with self.subTest(key=key, value=value):
+            self.claimed.clear()
+            reply, = producer([FACT])(WEEK)
+            bad = change(reply, **{key: value})
+            facts = self.render(activity=lambda request: [bad]).splitlines()[1]
+            self.assertIn('повреждённая или обрезанная часть', facts)
+            self.assertNotIn('Прогулка', facts)
+
+    def test_part_numbers_require_positive_fixed_width_ascii_digits(self):
+        for key in ('part', 'parts'):
+            for value in (1, True, None, '1', '000000001', '00000000', '0000000１',
+                          '0000000x', '+0000001', ' 0000001', '0000001\n'):
+                self.assert_rejected_field(key, value)
+
+    def test_week_binding_requires_exact_integer_epoch_seconds(self):
+        reply, = producer([FACT])(WEEK)
+        page = json.loads(reply['reply'])
+        for key, instant in [('start', WEEK.start), ('end', WEEK.end)]:
+            self.assertIs(type(page[key]), int)
+            self.assertEqual(page[key], instant.timestamp())
+            self.assert_rejected_field(key, instant.timestamp())
+            self.assert_rejected_field(key, page[key] + 1)
 
     def test_manifest_conflict_and_silent_record_loss(self):
         def mismatch(request):
@@ -345,70 +372,63 @@ class ReviewTest(unittest.TestCase):
         self.assertIn('Факты: 2 — Прогулка, Бассейн. Пробелы: некорректная запись.', result)
         self.assertIn('Планы календаря: 2 — Прогулка, Бассейн. Пробелы: неполный охват недели.', result)
 
-    def test_packing_uses_actual_part_and_total_widths(self):
+    def test_mixed_row_sizes_survive_either_side_of_ten_pages(self):
+        base = [dict(FACT, id=str(i), text='В' * 3200) for i in range(7)]
+        a = dict(FACT, id='a', text='a' * 1000)
+        b = dict(FACT, id='b', text='b' * 1000)
+        z = dict(FACT, id='z', text='я' * 3859)
+        for rows in ([*base, a, z, b], [*base, a, b, z]):
+            self.claimed.clear()
+            replies = self.assert_full_snapshot(rows)
+            facts = self.render(activity=lambda request: (dict(reply=r) for r in replies)).splitlines()[1]
+            self.assertIn('Факты: 10', facts)
+            self.assertNotIn('Пробелы', facts)
+
+    def assert_full_snapshot(self, rows):
+        replies = list(pages(WEEK, rows, complete=True))
+        decoded = [json.loads(raw) for raw in replies]
+        self.assertTrue(all(units(raw) < LIMIT for raw in replies))
+        for index, page in enumerate(decoded, 1):
+            self.assertEqual(page['part'], f'{index:08d}')
+            self.assertEqual(page['parts'], f'{len(replies):08d}')
+            self.assertEqual(page['count'], len(rows))
+            self.assertEqual(page['record_flags'], 0)
+        self.assertEqual([r for p in decoded for r in p['records']], rows)
+        return replies
+
+    def test_serialized_sizes_across_page_number_transitions(self):
         for total, index, size in [(2, 1, 4095), (2, 1, 4094), (2, 1, 4093),
-                                   (10, 9, 4095), (10, 10, 4095), (100, 99, 4095)]:
+                                   (10, 9, 4095), (10, 10, 4095),
+                                   (100, 99, 4095), (100, 100, 4095)]:
             with self.subTest(total=total, index=index, size=size):
                 rows = [dict(FACT, id=str(i), text='я' * (2200 if total > 2 else 1))
                         for i in range(max(10, total))]
                 row = rows[index - 1]
-                envelope = dict(WEEK.binding(), part=index, parts=total, count=len(rows),
-                                complete=True, record_flags=0, records=[row])
-                row['text'] += 'я' * (size - units(compact(envelope)))
-                replies = list(pages(WEEK, rows, complete=True))
+                sample = json.loads(next(pages(WEEK, rows, complete=True)))
+                row['text'] += 'я' * (size - units(compact(dict(sample, records=[row]))))
+                replies = self.assert_full_snapshot(rows)
                 self.assertEqual(len(replies), total)
                 self.assertEqual(units(replies[index - 1]), size)
-                self.assertTrue(all(units(raw) < LIMIT for raw in replies))
-                decoded = [json.loads(raw) for raw in replies]
-                self.assertTrue(all(p['parts'] == total and not p['record_flags'] for p in decoded))
-                self.assertEqual([r for p in decoded for r in p['records']], rows)
 
-    def test_late_rows_can_use_shorter_part_numbers(self):
-        base = [dict(FACT, id=str(i), text='В' * 2200) for i in range(9)]
-        for size in (3857, 3858, 3859):
+    def test_near_limit_rows_keep_input_order_across_page_number_transitions(self):
+        base = [dict(FACT, id=str(i), text='В' * 2200) for i in range(99)]
+        for size in (3857, 3858, 3859, 3875):
             for count in (1, 9, 10):
                 extra = [dict(FACT, id=chr(97 + i), text='я' * size) for i in range(count)]
-                for rows in (base + extra, extra + base):
+                for rows in (base[:9] + extra, extra + base[:9]):
                     with self.subTest(size=size, count=count, first=rows[0]['id']):
-                        replies = list(pages(WEEK, rows, complete=True))
-                        self.assertTrue(all(units(raw) < LIMIT for raw in replies))
-                        decoded = [json.loads(raw) for raw in replies]
-                        if size == 3857:
-                            expected = rows
-                        elif size == 3858:
-                            expected = extra[:9] + base
-                        else:
-                            expected = base
-                        flags = OVERSIZED if len(expected) < len(rows) else 0
-                        self.assertTrue(all(p['record_flags'] == flags and p['count'] == len(rows)
-                                            and p['parts'] == len(replies) for p in decoded))
-                        self.assertEqual([r for p in decoded for r in p['records']], expected)
-
-    def test_narrowest_part_numbers_go_to_widest_rows_first(self):
-        base = [dict(FACT, id=str(i), text='В' * 2200) for i in range(99)]
-        # With three-digit totals, these need two- and one-digit indices respectively.
+                        self.assert_full_snapshot(rows)
         extra = [dict(FACT, id=chr(97 + i), text='я' * 3855) for i in range(9)]
-        widest = dict(FACT, id='z', text='я' * 3856)
-        replies = list(pages(WEEK, [*base, *extra, widest], complete=True))
-        self.assertEqual(len(replies), 109)
-        self.assertEqual(max(map(units, replies)), LIMIT - 1)
-        decoded = [json.loads(raw) for raw in replies]
-        self.assertTrue(all(p['record_flags'] == 0 for p in decoded))
-        self.assertEqual([r for p in decoded for r in p['records']], [widest, *extra, *base])
+        for size in (3856, 3874):
+            widest = dict(FACT, id='z', text='я' * size)
+            self.assert_full_snapshot([*base, *extra, widest])
+            self.assert_full_snapshot([widest, *extra, *base])
 
-    def test_wider_total_cannot_discard_all_borderline_records(self):
-        # Ten parts need an extra digit, but omitting just one row restores nine.
-        row = dict(FACT, id='0')
-        envelope = dict(WEEK.binding(), part=1, parts=9, count=10,
-                        complete=True, record_flags=0, records=[row])
-        row['text'] += 'я' * (4095 - units(compact(envelope)))
-        rows = [dict(row, id=str(i)) for i in range(9)] + [PLAN]
-        replies = list(pages(WEEK, rows, complete=True))
-        self.assertEqual(len(replies), 9)
-        self.assertTrue(all(units(raw) < LIMIT for raw in replies))
-        decoded = [json.loads(raw) for raw in replies]
-        self.assertTrue(all(p['parts'] == 9 and p['record_flags'] == OVERSIZED for p in decoded))
-        self.assertEqual(decoded[-1]['records'], [PLAN])
+    def test_nine_full_pages_and_a_short_record_all_fit(self):
+        rows = [dict(FACT, id=str(i), text='я' * 3875) for i in range(9)] + [PLAN]
+        replies = self.assert_full_snapshot(rows)
+        self.assertEqual(list(map(units, replies[:-1])), [4095] * 9)
+        self.assertEqual(json.loads(replies[-1])['records'], [PLAN])
 
     def test_serialized_size_boundary_and_oversized_record(self):
         request = WEEK
@@ -419,6 +439,8 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(units(exact), 4095)
         self.assertLess(len(exact), 4095)
         too_big = dict(row, text=row['text'] + 'я')
+        oversized = compact(dict(json.loads(exact), records=[too_big]))
+        self.assertEqual(units(oversized), 4096)
         rejected, = pages(request, [too_big], complete=True)
         self.assertEqual(json.loads(rejected)['record_flags'], OVERSIZED)
         self.assertEqual(json.loads(rejected)['records'], [])

@@ -26,12 +26,12 @@ function plainTextReply(reply) {
     !reply.external_reply && !forwarded(reply);
 }
 
-// Remember only the last selection intent across index outages. The index
-// remains the sole source of retained photos, including for explicit Replies.
+// Keep the selected group ID across outages so a restored index cannot
+// silently substitute an older upload. Only the index supplies photos.
 const selectionIntents = new Map();
 
 function rememberSelection(path, {active, unavailable}) {
-  const intent = unavailable ? 'unavailable' : active ? 'photo' : 'text';
+  const intent = unavailable ? 'unavailable' : active ? {groupId:active} : 'text';
   selectionIntents.set(path,intent);
   return intent;
 }
@@ -100,7 +100,8 @@ export function photoContext({dir, account, owner, message, messageId, current, 
       return {photos:current,media};
     }
     const group = reply ? !reply.text && target :
-      followup && intent === 'photo' && state.groups.find(g=>g.id === state.active);
+      followup && intent.groupId && intent.groupId === state.active &&
+      state.groups.find(g=>g.id === intent.groupId);
     if (!group || media.length || !text || !trusted) {
       if (target || replyImage) return unavailable();
       // Only a trusted Reply to text can override a failed selection on a retry.
@@ -108,7 +109,7 @@ export function photoContext({dir, account, owner, message, messageId, current, 
       if (textFollowup && intent === 'unavailable' && !textReply) {
         return state.unavailable ? missing : unavailable();
       }
-      if (textFollowup && !reply && trusted && intent === 'photo') return missing;
+      if (textFollowup && !reply && trusted && intent.groupId) return missing;
       if (state.active || state.unavailable) save(null);
       else selectionIntents.set(path,'text');
       return textFollowup && (visual || !trusted || (reply && !textReply)) ? missing : undefined;

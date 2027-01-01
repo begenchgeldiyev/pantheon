@@ -59,6 +59,24 @@ for (const request of requests) {
     unavailable(turn(44,request));
   });
 
+  test(`“${request}” requires an explicit Reply to use a restored older album`, t => {
+    const {dir,turn,upload,media} = fixture(t);
+    assert.deepEqual(upload().media,media);
+    const index = hideIndex(dir);
+    const current = {captions:['three','four'],messageIds:['44','45'],factIndexes:[0,1]};
+    const newer = current.messageIds.map((messageId,i) => {
+      const path = join(dir,messageId);
+      writeFileSync(path,messageId);
+      return {...media[i],messageId,path};
+    });
+    assert.deepEqual(turn(45,'',{},{current,media:newer}).media,newer);
+    renameSync(index,index+'.newer');
+    renameSync(index+'.offline',index);
+    unavailable(turn(46,request));
+    assert.deepEqual(turn(47,request,photoReply(42)).media,media);
+    assert.deepEqual(turn(48,request).media,media);
+  });
+
   test(`“${request}” replying to text ignores and clears the active album`, t => {
     const {turn,upload} = fixture(t);
     turn(40,rehearsal.text);

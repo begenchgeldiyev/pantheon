@@ -24,7 +24,7 @@ afterEach(()=>gateway?.stop());
 
 async function fixture(missing:number[]=[],format:'messages'|'responses'='messages',allowResearch=false,terms:Record<string,string>={}){
   const settings={...defaults,terms:{...defaults.terms,...terms}};
-  const queries:string[]=[],unexpected:string[]=[];
+  const queries:string[]=[],research:string[]=[],unexpected:string[]=[];
   async function commons(url:string){
     if(url==='https://api.openai.com/v1/images/generations')return Response.json({data:[{b64_json:jpeg(99).toString('base64')}]});
     const u=new URL(url);
@@ -70,7 +70,7 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
     }
     if(['begin','topic','discover','admit','submit','settle'].includes(String(action)))return true;
     throw Error('Unexpected RPC '+action);
-  });
+  },undefined,{'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],'сочи':['city_aer','Сочи']});
   const runs:{sessionKey:string;idempotencyKey:string;message:string;extraSystemPrompt:string}[]=[];
   // Bun cannot resolve the staged relative imports without an installed gateway.
   const noop=async()=>{};
@@ -92,7 +92,10 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
     claimed.clear();
     await hook('telegram.admission')('test',{update_id:++id,message:{message_id:id,message_thread_id:topic,is_topic_message:true,
       text,date:Math.floor(Date.now()/1000),chat:{id:-100111,type:'supergroup',is_forum:true},from:{id:22,is_bot:false}}},
-      async()=>({answer:'Смотрите здесь',sources:[{url:'https://example.org/research'}],untrusted:true}));
+      async(query:string)=>{
+        research.push(query);
+        return {answer:'Смотрите здесь',sources:[{url:'https://example.org/research'}],untrusted:true};
+      });
     await gateway.idle();
     const {sessionKey,idempotencyKey:runId,message,extraSystemPrompt}=runs.shift()!;
     prompt=extraSystemPrompt;
@@ -190,7 +193,7 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
       expect(sent[1].body.text).not.toMatch(/прикрепить не получилось|нажмите|паста с креветками/iu);
     }
   }
-  return {turn,suggest,photos,sent,queries,expectChoices,askSix,history,get prompt(){return prompt}};
+  return {turn,suggest,photos,sent,queries,research,expectChoices,askSix,history,get prompt(){return prompt}};
 }
 
 test('dinner list then «Дай фотографии» uploads one Commons example per dish in suggestion order',async()=>{
@@ -217,6 +220,31 @@ test('four to six dishes ask without lookup, then the same topic’s numbered ch
   await f.photos([4,1]);
   expect(f.queries).toHaveLength(2);
 });
+
+for(const choice of ['3','2 и 5']){
+  test(`Alfa: dinner photo choice «${choice}» preserves the pending two-adult flight approval`,async()=>{
+    const f=await fixture([],'messages',true);
+    await f.turn('Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых, эконом, без багажа','NO_REPLY');
+    await f.turn('В Сочи','NO_REPLY');
+    const approval=f.sent[0].body.text.match(/Подтверждаю поиск [a-f0-9]{8}\b/u)?.[0];
+    expect(approval).toBeDefined();
+    await f.askSix();
+    if(choice==='3'){
+      expect((await f.turn(choice)).status).toBe('ok');
+      await f.photos([4]);
+    }else{
+      // With no photo call, completion must still attach only the selected dishes.
+      const [search,trip]=await f.turn(choice,'NO_REPLY',[
+        {op:'search',args:{kind:'general',subjects:['tea']}},{op:'budget.trip',args:{trip:'Юг'}},
+      ]);
+      expect([search.status,trip.status]).toEqual(['denied','denied']);
+      await f.photos([0,1]);
+    }
+    expect(f.research).toEqual([]);
+    await f.turn(approval,'NO_REPLY');
+    expect(f.research).toEqual(['авиабилеты Казань Сочи Альфа-Тревел 2027-05-18 взрослых: 2 эконом без багажа']);
+  });
+}
 
 for(const [scenario,format,call] of [
   ['skipped photo','responses',undefined],

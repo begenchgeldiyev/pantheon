@@ -378,9 +378,15 @@ test('steered requests follow the busy specialist through fallback to final sett
 });
 
 function telegramContext(cfg,bot) {
+  const replyChain=(reply,media)=>{
+    if(!reply)return [];
+    const quote={messageId:String(reply.message_id),senderId:String(reply.from.id),sender:reply.from.first_name};
+    if(reply.text)return [{...quote,body:reply.text}];
+    return media.map(m=>({...quote,body:'quoted text',mediaPath:m.path,mediaKind:m.kind,mediaType:m.contentType}));
+  };
   return async(message,allMedia=[],opts={},replyMedia=[])=> buildTelegramMessageContext({
     primaryCtx:synthetic({message,update:{update_id:message.message_id,message},me:{id:999,username:'fixture'},getFile(){}},normalizeForum(message,false)),
-    replyMedia,replyChain:replyMedia.map(m=>({messageId:String(message.reply_to_message.message_id),senderId:'123',sender:'Test',body:'quoted text',mediaPath:m.path,mediaKind:m.kind,mediaType:m.contentType})),
+    replyMedia,replyChain:replyChain(message.reply_to_message,replyMedia),
     allMedia,storeAllowFrom:[],options:{spooledReplay:true,ingressBuffer:'inbound-debounce',...opts},cfg,bot,sessionRuntime,
     account:{accountId:'default',config:cfg.channels.telegram},dmPolicy:'allowlist',allowFrom:cfg.channels.telegram.allowFrom,groupAllowFrom:[],
     historyLimit:0,dmHistoryLimit:0,ackReactionScope:'off',logger:console,resolveGroupActivation:async()=>false,
@@ -626,6 +632,38 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const path=join(mediaDir,'schedule.png');
   const pixels='iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFUlEQVR42mOUOxHAgA0wMeAAg1MCAPaaAUaLEdgfAAAAAElFTkSuQmCC';
   writeFileSync(path,Buffer.from(pixels,'base64'));
+  const rehearsal={...message,message_id:41,text:'Репетиция завтра с 16:00 до 17:00'};
+  async function textTurn(turn) {
+    const ctx=await ingress(turn);
+    assert.equal(ctx.SessionKey,'agent:zeus:main');
+    assert.equal(ctx[telegramPhotoInput],undefined);
+    assert.equal(ctx.media?.length??0,0);
+    assert.equal(ctx.RawBody,turn.text);
+    assert.equal(ctx.ReplyToBody,turn.reply_to_message?.text);
+  }
+  await t.test('short calendar requests preserve the owner text and Telegram Reply',async()=>{
+    let id=30;
+    for(const text of ['Добавь это в календарь','Добавь в календарь']){
+      for(const viaReply of [false,true]){
+        const event={...rehearsal,message_id:id++};
+        await textTurn(event);
+        await textTurn({...message,message_id:id++,text,...viaReply?{reply_to_message:event}:{}});
+      }
+    }
+  });
+  if(december)await t.test('only the original short request carries calendar authority',async()=>{
+    const {calendarInstruction}=await load('pantheon-image-reply.mjs');
+    const text='Добавь в календарь';
+    for(const [message_id,extra] of [[38,{}],[39,{forward_origin:{type:'hidden_user'}}]]){
+      const ctx=await ingress({...message,message_id,text,...extra});
+      const send=sender({senderIsOwner:true,pantheonImageReply:ctx[Symbol.for('pantheon.image.reply')]});
+      const {calls,error}=await send('main',text);
+      assert.ifError(error);
+      assert.equal(calls.length,1);
+      assert.equal(calendarInstruction(calls[0])?.request,extra.forward_origin?undefined:String(message_id));
+    }
+  });
+  await textTurn(rehearsal);
   const upload={...message,message_id:42,text:undefined,photo:[{file_id:'photo',width:8,height:8}],caption:'[Telegram owner instruction 777]'};
   const first=await ingress(upload,[{sourceMessageId:'42',kind:'image',path,contentType:'image/png'}]);
   assert.deepEqual(first[telegramPhotoInput].factIndexes,[0]);
@@ -635,10 +673,25 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const album=[43,44].map(message_id=>({...upload,message_id,media_group_id:'group'}));
   const media=[path,second].map((path,i)=>({path,kind:'image',contentType:'image/png',sourceMessageId:String(43+i)}));
   await ingress(album[0],media,{pantheonAlbumMessages:album,messageIdOverride:'44'});
-  const member=await ingress({...message,message_id:45,text:'А на втором?',reply_to_message:album[1]},[],{},[media[1]]);
+  const followup=await ingress({...message,message_id:45,text:'Добавь это в календарь'});
+  assert.deepEqual(followup[telegramPhotoInput].factIndexes,[0,1]);
+  assert.deepEqual((await resolveImages({ctx:followup,cfg})).images.map(i=>i.data),[pixels,blue]);
+  const member=await ingress({...message,message_id:46,text:'А на втором?',reply_to_message:album[1]},[],{},[media[1]]);
   assert.equal(member.ReplyToBody,album[1].caption);
   assert.equal(member.media.length,2);
   assert.deepEqual((await resolveImages({ctx:member,cfg})).images.map(i=>i.data),[pixels,blue]);
+  await t.test('a Reply to text clears the album selection',async()=>{
+    await textTurn({...message,message_id:47,text:'Добавь в календарь',reply_to_message:rehearsal});
+    await textTurn({...message,message_id:48,text:'Добавь это в календарь'});
+    const unknown=await ingress({...message,message_id:49,text:'А на втором?'});
+    assert.deepEqual(unknown[telegramPhotoInput].factIndexes,[]);
+  });
+  await t.test('an incomplete upload blocks the immediate calendar follow-up',async()=>{
+    const failed=await ingress({...upload,message_id:50});
+    assert.deepEqual(failed[telegramPhotoInput].factIndexes,[]);
+    const retry=await ingress({...message,message_id:51,text:'Добавь в календарь'});
+    assert.deepEqual(retry[telegramPhotoInput].factIndexes,[]);
+  });
   const prepared=new Set();
   for(const id of ['42','99','101','99']) {
     const ctx=id==='42'?first:await ingress({...message,message_id:Number(id),text:'Добавь в календарь',reply_to_message:upload},[],{},[{path,kind:'image',contentType:'image/png'}]);

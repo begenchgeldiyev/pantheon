@@ -126,10 +126,10 @@ const photoQuestion='Какие 1–3 блюда показать на фото?
 
 const cyrillicTld=/^(?:рф|москва|онлайн|сайт|рус|дети|орг|ком|нет|католик|бел|мон|срб|мкд|укр|бг|ею)$/iu;
 function containsPhotoLink(text:string){
-  // Ignore a compact step or abbreviation only when the Russian word ends the token.
-  // Keep domain suffixes, extra labels and paths visible to the shared link check.
-  const prose=/(?<![\p{L}\p{N}.-])(?:\d+|[а-яё]+)\.([а-яё]+(?:[-\u2010][а-яё]+)*)(?=(?:(?![/\\])\p{P})*(?:\s|$))/giu;
-  return containsLink(text.normalize('NFKC').replace(prose,(token,word)=>cyrillicTld.test(word)?token:' '));
+  // Space compact steps and measures only for the link check. Leave domain
+  // suffixes, additional labels, mixed words and paths intact.
+  const prose=/(?<=[а-яё\d])\.([а-яё]+(?:[-\u2010][а-яё]+)*)(?![\p{L}\p{N}\p{M}/\\\u2010-]|\.[\p{L}\p{N}])/giu;
+  return containsLink(text.normalize('NFKC').replace(prose,(match,word)=>cyrillicTld.test(word)?match:'. '+word));
 }
 
 function renderPhotoQuestion(requests:{name:string}[]){

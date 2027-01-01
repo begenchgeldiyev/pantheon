@@ -26,12 +26,12 @@ import {calendarReceiptTool,photoReceiptTool,photoCaptionStart} from './native-i
 import {telegramReply,delegateReply,invalidateCalendarInstruction} from './pantheon-image-reply.mjs';
 
 assert.equal(homedir(),process.cwd());
-const {request,photo,args}=JSON.parse(readFileSync(0,'utf8'));
+const {request,photo,args,body}=JSON.parse(readFileSync(0,'utf8'));
 const cfg={commands:{ownerAllowFrom:['telegram:123']},channels:{telegram:{}},
   agents:{entries:{zeus:{},main:{}}},bindings:[{agentId:'zeus',match:{channel:'telegram'}}]};
 const origin={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceChannel:'telegram',sourceTool:'sessions_send'};
 const provenance={...origin,sourcePromptPrefix:photoCaptionStart,telegramInstructionId:request};
-const message={message_id:Number(request),text:'Запомни правило для Маяка',chat:{id:123,type:'private'},from:{id:123,is_bot:false}};
+const message={message_id:Number(request),text:body,chat:{id:123,type:'private'},from:{id:123,is_bot:false}};
 function turn(input) {
   const route={agentId:'zeus',sessionKey:origin.sourceSessionKey,accountId:'default'};
   const source=telegramReply(input,route,()=>cfg,undefined,{},cfg,true);
@@ -105,14 +105,32 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         plan.write_text(PLAN)
         plan.chmod(0o700)
 
-    def call(self, message_id, *, photo=False, **args):
-        payload = dict(request=str(message_id), photo=photo, args={'calendar': 'primary', 'item': 'one', **args})
+    def call(self, message_id, *, photo=False, body='Запомни правило для Маяка', **args):
+        payload = dict(request=str(message_id), photo=photo, body=body,
+                       args={'calendar': 'primary', 'item': 'one', **args})
         result = subprocess.run([self.engine, 'run.mjs'], cwd=self.home, text=True,
                                 env=dict(HOME=str(self.home), TMPDIR=str(self.home), PATH=os.defpath,
                                          PYTHONDONTWRITEBYTECODE='1', PANTHEON_PROFILE_FILE=str(self.home / 'profile')),
                                 input=json.dumps(payload), capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def test_pasted_answers_cannot_start_a_new_operation(self):
+        for request, body in enumerate([
+            '— Да', '→ Нет', 'Ответ Гермесу: «Да, оставь пересечение»',
+            '«Оставить пересечение?» ДА', 'Гермес спросил про Маяк\n• нет, не надо',
+            'Добавь «Ужин»? Ответ: «Да»', 'Добавь «Ужин» на завтра?\n— «Нет»',
+        ], 1):
+            with self.subTest(body=body):
+                self.assertEqual(self.call(request, body=body, override=WORK, **CREATE), {'denied': True})
+
+    def test_quoted_calendar_names_are_not_answers(self):
+        rule = dict(action='remember', project='Данные', classification=WORK)
+        saved = self.call(1, body='Запомни правило для проекта «Данные»', **rule)
+        self.assertEqual(saved['status'], 'remembered')
+        create = dict(CREATE, project='Данные', summary='Да или нет')
+        ready = self.call(2, body='Добавь «Да или нет» на 24 декабря в 11:00', **create)
+        self.assertEqual((ready['status'], ready['label']), ('ready', 'work'))
 
     def test_classified_readback_and_operator_disagreement(self):
         rule = dict(action='remember', project='Маяк', classification=WORK)

@@ -297,6 +297,11 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     ['> Оставить пересечение?\nДа, оставь пересечение'],
     ['«Да, оставь пересечение»'],
     ['[Reply to Hermes #123] Да, оставь пересечение'],
+    [a.sent.text+'\n— '+yes],
+    [`«${a.sent.text}» ${yes}`],
+    ['Ответ Гермесу: '+yes],
+    [a.sent.text+' — Нет'],
+    ['> '+a.sent.text+'\n• Да.'],
     ['Нет'],
     [yes,{...a.sent,chat:{...message.chat,id:456}}],
     [yes,{...a.sent,from:{...a.sent.from,id:998}}],
@@ -311,7 +316,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     const turn=await source(serial++,text,{reply_to_message,...extra});
     const rejected=bind(await send(turn,text),undefined,{optional:true});
     await denied(rejected,{...confirm,conflicts:[a.conflict]});
-    await denied(rejected,reading);
+    await denied(rejected,{...reading,item:a.item,summary:a.summary,start:a.start,end:a.end});
   }
 
   // Exercise both Reply orders across configurations, including one spoken

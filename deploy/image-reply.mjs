@@ -143,6 +143,16 @@ function botQuestion(message,chat,botId){
     message.from.is_bot===true && typeof message.text==='string' && !!message.text.trim() && !message.voice;
 }
 
+function calendarAnswer(text){
+  // A pasted answer can follow arbitrary headers, punctuation or a whole
+  // question on the same line. Exempt only a directly named event or project,
+  // never other quoted spans such as the answer following a quoted title.
+  const named=/(?<![\p{L}\p{N}])(?:добавь|запланируй|создай|поставь|перенеси|удали|встречу|событие|проект[ауе]?|названием)[ \t]+$/iu;
+  const quote=/«[^«»\r\n]*»|“[^“”\r\n]*”|„[^„“\r\n]*“|"[^"\r\n]*"/gu;
+  const words=text.replace(quote,(span,index)=>named.test(text.slice(0,index))?' ':span);
+  return /(?<![\p{L}\p{N}])(?:да|нет)(?![\p{L}\p{N}])/iu.test(words);
+}
+
 function calendarInput(message,account,botId,transcript,api,registerQuestion){
   const chat=message.chat.id, id=message.message_id;
   if(!originalPrivate(message,chat)||typeof account!=='string'||!account.trim())return;
@@ -161,10 +171,7 @@ function calendarInput(message,account,botId,transcript,api,registerQuestion){
     }else if(reply.from?.is_bot!==false||reply.from.id!==chat)return;
   }
   const affirmative=/^да(?:(?:[,.!]\s*|\s+)оставь\s+пересечение)?[.!]*$/iu.test(text.trim());
-  // A rejected or quoted answer must not turn into a fresh prepare. Match
-  // answer lines, leaving ordinary instructions with quoted event titles alone.
-  const answer=/(?:^|\n)\s*(?:[>«“„"'‘’]\s*|\[(?:reply|ответ)[^\]\n]*\]\s*)*(?:да|нет)(?![\p{L}\p{N}])/iu.test(text);
-  const canPrepare=!voice&&!telegram.replyTo&&!answer;
+  const canPrepare=!voice&&!telegram.replyTo&&!calendarAnswer(text);
   const instruction=Object.freeze({owner:String(chat),request:String(id),telegram:Object.freeze(telegram),
     affirmative,canPrepare});
   if(canPrepare&&telegramId(botId)&&typeof api?.sendMessage==='function'){

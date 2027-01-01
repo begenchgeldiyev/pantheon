@@ -33,8 +33,11 @@ const independent=/^(?:не )?(?:расскажи|напомни|запиши|д
 const edit=/^(?:поменяй|измени|исправь|поправь|замени|перенеси|поменяем|изменим) /u;
 const field=/^(?:дат[ау](?! встреч)|день|город|пункт|направление|откуда|куда|отправление|прибытие|класс|тариф|эконом|(?:пассажир|взросл|багаж|вылет|маршрут)\p{L}*)(?!\p{L})/u;
 const modifier=/^(?:\d|(?:на|в|из|до|через|для|с|без|по|туда|обратно|их|это|его|эти|так|там|пожалуйста|дешевле|подешевле)(?!\p{L}))/u;
-const payment=/(?:^| )(?:заплатил|оплатил|потратил|купил|подарил)[аи]?(?: |$)/u;
+const payment=/(?:^| )(?:заплатил|оплатил|потратил|купил|подарил|стоил|обещал|начислил)[аи]?(?: |$)/u;
 const amount=/\d *(?:₽|руб(?:ля|лей|ль)?|rub)(?!\p{L})/u;
+const credited=/(?:^| )начисл(?:ил[аи]?|ят) (?:только )?\d+(?: \d+)?$/u;
+const noCredit=/(?<!\p{L})не начисл(?:ил[аи]?|ят)(?!\p{L})/u;
+const cashbackReport=/^(?:что|сколько|покажи) (?:.* )?к[еэ]шб[еэ]к/u;
 const shopping=/(?<!\p{L})(?:что (?:в итоге |нужно |надо )?купить|(?:покажи )?список покупок)(?!\p{L})/u;
 const shoppingUpdate=/^(?:возьми|купи) только /u;
 const removeTicket=/^удали (?:мой |мои |(?:мой )?расходы? (?:за |на )(?:мой )?)билеты?(?!\p{L})/u;
@@ -63,9 +66,13 @@ function attemptedConfirmation(words:string){
 // owns them. Still check every clause for a mixed flight instruction.
 function independentTask(text:string,words:string,names:PublicNames,fields:Fields){
   const clauses=text.split(/[!?;…]|[.,](?!\d)| (?:и|а) /u)
-    .map(part=>({part,body:replyWords(part)})).filter(c=>c.body);
+    .map(part=>{
+      const body=replyWords(part);
+      const financial=payment.test(body)&&amount.test(part)||credited.test(body)||noCredit.test(body)||cashbackReport.test(body);
+      return {part,body,financial};
+    }).filter(c=>c.body);
   const list=clauses.some(({body})=>shopping.test(body));
-  if(!list&&!clauses.some(({part,body})=>payment.test(body)&&amount.test(part)||
+  if(!list&&!clauses.some(({financial,body})=>financial||
     shoppingUpdate.test(body)||removeTicket.test(body)||schedule.test(body))){
     // Other commands already pass through draftReply. Check for a separate
     // short answer before letting a command hide it in either order.
@@ -73,9 +80,9 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
       clauses.some(({part})=>reviseFlight(fields,part,names)))return 'reject';
     return;
   }
-  if(objection.test(words))return 'reject';
   let possibleApproval=approval.test(words)||version.test(words)||seller.test(words)||cancellationAssent.test(words);
-  for(const {part,body} of clauses){
+  const omitCity=(phrase:string,city:string)=>Object.hasOwn(names,city)&&names[city][0].startsWith('city_')?'':phrase;
+  for(const {part,body,financial} of clauses){
     const scheduled=schedule.test(body);
     // A named event owns its date, clock time and relative shift. Keep
     // checking explicit flight fields and every other clause independently.
@@ -85,15 +92,19 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
       clause=clause.replace(shoppingUpdate,'');
       if(flightSubject.test(clause)||modifier.test(clause)&&!/^\d+ /u.test(clause))return 'reject';
     }
-    if(payment.test(clause)&&amount.test(part)){
-      clause=clause.replace(/(?<!\p{L})билет(?:а|ы|ов)?(?!\p{L})/gu,'').replace(/(?<!\p{L})только (?=\d)/u,'');
+    if(financial){
+      // The place in a ticket price and a negated credit belong to the purchase.
+      if(cashbackReport.test(body))clause=clause.replace(/^покажи /u,'').replace(/(?<!\p{L})поездк[уе] в (.{1,70})$/u,omitCity);
+      clause=clause.replace(/(?<!\p{L})билет(?:а|ы|ов)? в (.{1,70}?) (?=стоил[аи]? )/u,omitCity)
+        .replace(noCredit,'').replace(/(?<!\p{L})билет(?:а|ы|ов)?(?!\p{L})/gu,'')
+        .replace(/(?<!\p{L})только (?=\d)/u,'');
     }else if(!scheduled){
       // A short answer like "на двоих" can itself be an edit. Only
       // veto a mixed turn here, never apply part of one.
       if(dateHint.test(clause)||reviseFlight(fields,clause,names))return 'reject';
     }
     if(list)clause=clause.replace(shopping,'').replace(/^вместо /u,'');
-    if(qualification.test(clause)||[...matchedNames(names,clause)].some(m=>m.key.startsWith('city_')))return 'reject';
+    if(objection.test(clause)||qualification.test(clause)||[...matchedNames(names,clause)].some(m=>m.key.startsWith('city_')))return 'reject';
     const tokens=clause.split(' ');
     // Only the leading verb belongs to the schedule. Keep scanning for a second cancellation.
     if(scheduled&&tokens[0]==='отмени'&&!flightSubject.test(clause))tokens.shift();

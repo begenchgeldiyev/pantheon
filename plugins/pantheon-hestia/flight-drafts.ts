@@ -15,7 +15,7 @@ const explicitTrip=/(?:^|[.!?;,]| и )\s*(?:веди|учитывай|запис
 const quotes=/(?!['’])\p{Quotation_Mark}|[<>`]|(?<![\p{L}\p{M}])['’]|['’](?![\p{L}\p{M}])/gu;
 const confirmation=/^подтверждаю поиск ([a-f0-9]{8})$/u;
 const approval=/(?<!\p{L})(?:подтверждаю|подтверждаем|подтверди|подтверждение|одобряю|соглас(?:ен|на|ны))(?!\p{L})/u;
-const version=/(?<![\p{L}\d])(?:код [a-z0-9]+|[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})(?![\p{L}\d])/u;
+const version=/(?<![\p{L}\d])(?:код [a-z0-9]+|[a-f0-9]{8}|(?=[a-z0-9]*\d)[a-z0-9]{8})(?![\p{L}\d])/gu;
 const searchWord=/(?:^| )поиск(?:а|у|ом|е)?(?![а-я])/u;
 const flightIntent=/(?:билет|рейс|перелет)/u;
 const seller=/(?:альфа[\p{Pd} ]?тр[аеэ]вел|alfa travel)/u;
@@ -55,11 +55,15 @@ function replyWords(text:string){
     .replace(/^(?:гестия |я |все |а )+/u,'');
 }
 
-function attemptedConfirmation(words:string){
+function attemptedConfirmation(words:string,versioned:boolean){
   // With no topic context require a search reference or an approval with
   // just a version. A code in an ordinary message is not a flight reply.
-  if(searchWord.test(words))return approval.test(words)||version.test(words);
+  if(searchWord.test(words))return approval.test(words)||versioned;
   return approval.test(words)&&/^(?:код )?[a-z0-9]{8}$/u.test(words.replace(assent,'').replace(approval,'').trim());
+}
+
+function isAssent(words:string){
+  return assent.test(words)||approval.test(words)||!!words.match(version)||cancellationAssent.test(words);
 }
 
 // Scope weak signals (a qualifier, ticket or time) to the command that
@@ -74,13 +78,13 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
   const list=clauses.some(({body})=>shopping.test(body));
   if(!list&&!clauses.some(({financial,body})=>financial||
     shoppingUpdate.test(body)||removeTicket.test(body)||schedule.test(body))){
-    // Other commands already pass through draftReply. Check for a separate
-    // short answer before letting a command hide it in either order.
-    if(clauses.length>1&&clauses.some(({body})=>independent.test(body)||lookup.test(body))&&
-      clauses.some(({part})=>reviseFlight(fields,part,names)))return 'reject';
+    // A command or assent cannot hide a separate edit in either order.
+    // Only veto here. A numeric version is never a passenger count.
+    if(clauses.length>1&&clauses.some(({body})=>independent.test(body)||lookup.test(body)||isAssent(body))&&
+      clauses.some(({part,body})=>!body.match(version)&&reviseFlight(fields,part,names)))return 'reject';
     return;
   }
-  let possibleApproval=approval.test(words)||version.test(words)||seller.test(words)||cancellationAssent.test(words);
+  let possibleApproval=isAssent(words)||seller.test(words);
   const omitCity=(phrase:string,city:string)=>Object.hasOwn(names,city)&&names[city][0].startsWith('city_')?'':phrase;
   for(const {part,body,financial} of clauses){
     const scheduled=schedule.test(body);
@@ -101,7 +105,7 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
     }else if(!scheduled){
       // A short answer like "на двоих" can itself be an edit. Only
       // veto a mixed turn here, never apply part of one.
-      if(dateHint.test(clause)||reviseFlight(fields,clause,names))return 'reject';
+      if(dateHint.test(clause)||!clause.match(version)&&reviseFlight(fields,clause,names))return 'reject';
     }
     if(list)clause=clause.replace(shopping,'').replace(/^вместо /u,'');
     if(objection.test(clause)||qualification.test(clause)||[...matchedNames(names,clause)].some(m=>m.key.startsWith('city_')))return 'reject';
@@ -133,7 +137,7 @@ function draftReply(words:string,names:PublicNames){
   const related=flight||detail||modifier.test(subject);
   if(qualification.test(body)||objection.test(body)||dateHint.test(body)||constraint.test(body)||
     edit.test(request)&&related)return 'reject';
-  if(approval.test(words)||version.test(words)||assent.test(words)||cancellationAssent.test(words))return 'assent';
+  if(isAssent(words))return 'assent';
   if(search)return !search[1]||related?'assent':undefined;
   if(detail)return 'reject';
   if(flight)return 'assent';
@@ -160,7 +164,7 @@ export class FlightDrafts {
     const id=key(turn),saved=this.drafts.get(id),sequence=Number(turn.origin.message);
     const raw=msg.text??msg.caption??'',text=normalize(raw);
     const request=withoutTripLabel(participant);
-    const words=replyWords(text),attempted=attemptedConfirmation(words);
+    const words=replyWords(text),versions=words.match(version),attempted=attemptedConfirmation(words,!!versions);
     const initial=attempted?undefined:flightFields(request,names);
     const formatted=Array.isArray(msg.entities)&&msg.entities.some(e=>e?.type==='code'||e?.type==='pre');
     const quoted=(initial?request:raw).search(quotes)>=0;
@@ -172,8 +176,6 @@ export class FlightDrafts {
     const record=(flight:Flight=silent,draft?:Draft,trip=false)=>this.decisions.set(turn,{flight,draft,trip});
 
     const active=saved??[...this.drafts.values()].find(d=>d.topic===topicKey(turn));
-    const task=active&&!initial&&!attempted&&independentTask(text,words,names,active.fields);
-    const reply=task||active&&draftReply(words,names);
     const code=text.match(confirmation)?.[1];
     // Even a malformed attempt in a topic with no draft must stay out of
     // generic tools. Never consult another topic or author for a code.
@@ -182,11 +184,14 @@ export class FlightDrafts {
       else record();
       return;
     }
-    if(attempted&&reply!=='reject'){record();return}
+    const task=active&&!initial&&independentTask(text,words,names,active.fields);
+    const reply=task||active&&draftReply(words,names);
     const alfa=flightIntent.test(text)&&seller.test(text);
+    const cancel=cancelled.exec(words);
+    // A reference to an obsolete proposal cannot cancel or edit its successor.
+    if(!initial&&(cancel||reply)&&versions?.some(token=>token.replace(/^код /u,'')!==saved?.code)){record();return}
     // Any participant can decline a search on this turn. Only the
     // initiator can cancel their version, including a pending confirmation.
-    const cancel=cancelled.exec(words);
     if(reply==='cancel'||cancel&&(active||alfa||searchWord.test(words))){
       const unrelated=cancel&&separateSubject.test(words.slice(cancel.index+cancel[0].length).trim());
       if(original&&fresh&&later&&saved&&!unrelated){
@@ -195,6 +200,7 @@ export class FlightDrafts {
       }else record();
       return;
     }
+    if(attempted&&reply!=='reject'){record();return}
     if(original&&reply==='independent')return;
     // A verified voice may authorize its own complete one-shot request.
     // Only original text can create, revise or confirm a multi-turn draft.
@@ -206,7 +212,7 @@ export class FlightDrafts {
       else if(alfa||reply||active&&reviseFlight(active.fields,raw.replace(quotes,' '),names))record();
       return;
     }
-    const fields=initial??(saved&&reviseFlight(saved.fields,raw,names));
+    const fields=initial??(saved&&!versions?reviseFlight(saved.fields,raw,names):undefined);
     if(!fields){
       if(saved&&reply==='reject'&&fresh&&later){
         // Change identity to revoke even an already admitted confirmation.

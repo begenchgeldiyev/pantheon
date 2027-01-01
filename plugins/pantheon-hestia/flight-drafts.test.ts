@@ -455,6 +455,45 @@ test('wrong author, topic, epoch, stale timestamps, quotes and malformed confirm
   expect(queries).toEqual(['информация чай']);
 });
 
+for(const text of ['Отмени поиск. Код <code>','Отмени поиск <code>',
+  'Да, подтверждаю. Трое взрослых','Трое взрослых. Да, подтверждаю',
+  'Да, подтверждаю. В Москву','В Москву. Да, подтверждаю','Подтверждаю поиск <code>. Трое взрослых']){
+  test(`cancellation or a correction with assent revokes pending and repeated approval: ${text}`,async()=>{
+    const {bridge,open,reply,response,blocked,calls}=await fixture();
+    await reply(start);
+    const old=approval(await reply('В Сочи'));
+    const pending=await open(old);
+    const edit=await open(text.replace('<code>',old.slice(-8)));
+    await blocked(edit);
+    expect((await bridge.invoke(edit,'budget.add',{})).status).toBe('denied');
+    expect(calls).toEqual([]);
+    await blocked(pending);
+    await blocked(await open(old));
+    if(text.startsWith('Отмени')){
+      expect(response(edit)).toBe('Поиск отменён.');
+      expect(await reply('На 19 мая')).toBe('');
+    }
+  });
+}
+
+test('stale or untrusted cancellations and corrections preserve the current approval',async()=>{
+  const {admit,open,reply,blocked,search,queries}=await fixture();
+  await reply(start);
+  const old=approval(await reply('В Сочи'));
+  const current=approval(await reply('На 19 мая'));
+  const pending=await open(current);
+  await blocked(await open('Отмени поиск '+old.slice(-8)));
+  await blocked(await open(old+'. Трое взрослых'));
+  await blocked(await open('Да, подтверждаю'));
+  for(const text of ['Отмени поиск. Код '+current.slice(-8),'Да, подтверждаю. В Москву']){
+    await blocked(await open(text,{from:{id:22,is_bot:false}}));
+    await blocked(await open(text,{quote:{text}}));
+    expect(await admit(text,{forward_origin:{type:'user'}})).toBeNull();
+  }
+  expect((await search(pending)).status).toBe('ok');
+  expect(queries).toEqual([expected]);
+});
+
 test('a draft expires ten minutes after creation, including a pending confirmation',async()=>{
   const {open,reply,blocked}=await fixture();
   const now=Date.now();

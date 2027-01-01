@@ -29,7 +29,7 @@ type Entry={turn:TrustedTurn;msg:Message;research?:Research};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
   lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;photoOnly?:{subjects?:string[]};
-  timedOut?:boolean;ending?:boolean;tripResult?:string};
+  photoQuestionPending?:boolean;timedOut?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
@@ -192,7 +192,6 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
     return selected;
   }
   const current=intent(msg.text??msg.caption);
-  if(!current)return;
   const fromQuestion=(question:unknown)=>typeof question==='string'&&question.startsWith(photoQuestion+'\n')?
     dishList(question,terms):undefined;
 
@@ -228,9 +227,9 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
     }
     pending=!!choices&&choices.length>3;
   }
-  if(current==='ask')return {subjects:choices};
-  const subjects=pending&&choices?select(current,choices):undefined;
-  if(subjects)return {subjects};
+  if(current==='ask')return {pending,photoOnly:{subjects:choices}};
+  const subjects=current&&pending&&choices?select(current,choices):undefined;
+  return {pending,photoOnly:subjects?{subjects}:undefined};
 }
 
 function validate(settings:Settings,cfg:any) {
@@ -385,7 +384,9 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       const history=body.input.slice(0,index+1).filter((item:Message,i:number)=>
         item.role!=='user'||body.input[i-1]?.role!=='user');
       history.pop();
-      run.photoOnly=photoFollowup(entry.msg,history,photoTerms);
+      const {pending,photoOnly}=photoFollowup(entry.msg,history,photoTerms);
+      run.photoQuestionPending=pending;
+      run.photoOnly=photoOnly;
     }
     user.content.push(...blocks);run.ready=true;void run.status.setThinking();
     return true;
@@ -404,7 +405,9 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     if(op==='photo'&&!requests||(op==='search'||op==='reaction')&&run.photoOnly||!await bridge.current(turn,run.entry.research)||
         find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
     if(op==='reaction'){
-      if(bridge.blocksReaction(turn))return denied;
+      // The model may resolve a free-form choice later in this turn. Leave
+      // the first output available without forcing an unrelated reply into photo mode.
+      if(run.photoQuestionPending||bridge.blocksReaction(turn))return denied;
       await run.status.idle();
       if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return denied;
       const result=await deliver(turn.origin,[{kind:'reaction',emoji:args.emoji}],io);

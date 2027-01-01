@@ -21,7 +21,7 @@ const hook=(key:string)=>Reflect.get(globalThis,Symbol.for('pantheon.'+key));
 let gateway:Awaited<ReturnType<typeof start>>;
 afterEach(()=>gateway?.stop());
 
-async function fixture(missing:number[]=[],format:'messages'|'responses'='messages'){
+async function fixture(missing:number[]=[],format:'messages'|'responses'='messages',allowResearch=false){
   const queries:string[]=[],unexpected:string[]=[];
   async function commons(url:string){
     const u=new URL(url);
@@ -138,8 +138,10 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
       expect(String(fields.chat_id)).toBe(settings.forum);
       if(method==='setMessageReaction')expect(fields.message_id).toBe(id);
       else expect(Number(fields.message_thread_id)).toBe(topic);
-      expect(JSON.stringify(fields)).not.toMatch(/yandex|example\.org|images\/search/i);
-      if(fields.text)expect(fields.text).not.toMatch(/https?:|www\./i);
+      if(!allowResearch){
+        expect(JSON.stringify(fields)).not.toMatch(/yandex|example\.org|images\/search/i);
+        if(fields.text)expect(fields.text).not.toMatch(/https?:|www\./i);
+      }
     }
     expect(unexpected).toEqual([]);
     return Array.isArray(call)?results:results[0];
@@ -313,12 +315,12 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
 }
 
 for(const format of ['messages','responses'] as const){
+  const reaction={op:'reaction',args:{emoji:'👍'}};
   for(const request of [bare,'2 и 5']){
     test(`${format} reserves the output for photos when reaction is tried on «${request}»`,async()=>{
       const f=await fixture([],format);
       if(request===bare)await f.suggest([0,1]);
       else await f.askSix();
-      const reaction={op:'reaction',args:{emoji:'👍'}};
       const result=await f.turn(request,links,reaction);
       await f.photos([0,1]);
       expect(result.status).toBe('denied');
@@ -326,6 +328,41 @@ for(const format of ['messages','responses'] as const){
       expect(f.sent.map(x=>x.method)).toEqual(['setMessageReaction']);
     });
   }
+
+  for(const [request,choices,miss] of [
+    ['домашнюю шаурму',[2],false],
+    ['домашнюю шаурму',[2],true],
+    ['Покажи 2 и 5',[0,1],false],
+  ] as const){
+    test(`${format} protects a model-resolved «${request}» ${miss?'miss':'hit'} from an early reaction`,async()=>{
+      const f=await fixture(miss?[2]:[],format);
+      await f.askSix();
+      const [early,photo]=await f.turn(request,links,[reaction,{op:'photo',args:{subjects:choices.map(i=>dishes[i][0])}}]);
+      if(miss)expect(f.sent.map(x=>x.body.text)).toEqual(['Не нашла подходящего фото.']);
+      else await f.photos([...choices]);
+      expect(early.status).toBe('denied');
+      expect(photo.status).toBe(miss?'failed':'ok');
+    });
+  }
+
+  test(`${format} a pending photo question leaves an independent answer and subsequent reactions alone`,async()=>{
+    const f=await fixture([],format);
+    await f.askSix();
+    await f.turn('Сколько будет два плюс три?','Пять.',reaction);
+    expect(f.sent.map(x=>x.body.text)).toEqual(['Пять.']);
+    expect((await f.turn('Спасибо!','NO_REPLY',reaction)).status).toBe('ok');
+    expect(f.sent.map(x=>x.method)).toEqual(['setMessageReaction']);
+    expect(f.queries).toEqual([]);
+  });
+
+  test(`${format} a pending photo question allows unrelated research and its citation`,async()=>{
+    const f=await fixture([],format,true);
+    await f.askSix();
+    const result=await f.turn('Найди информацию про чай','Про чай.',{op:'search',args:{kind:'general',subjects:['tea']}});
+    expect(result.status).toBe('ok');
+    expect(f.sent.map(x=>x.body.text)).toEqual(['Про чай.\nhttps://example.org/research']);
+    expect(f.queries).toEqual([]);
+  });
 
   test(`${format} excludes the current choice before appended runtime context`,async()=>{
     const f=await fixture([],format);

@@ -260,6 +260,10 @@ export function flightFields(input:string,names:PublicNames):Fields|undefined {
   let fields:Fields={seller:seller.term};
   route(fields,matches.filter(m=>/^city_[a-z]{3}$/.test(m.key)));
   details(fields,text,true);
+  // Restrict the same route grammar used in replies to the flight clause.
+  const pathChoice=path.match(/(?:^| )((?:из|в|до) .+?)(?= через | на \d| вылет|$)/u)?.[1];
+  const endpoints=pathChoice&&routeChoice(pathChoice,names);
+  if(endpoints)fields={...fields,...endpoints,revised:true};
   for(const {body,left} of choices)fields=questionOption(fields,body,names,left);
   if(children.test(restrictions))fields.children=true;
   if(roundTrip.test(restrictions))fields.returnTrip=true;
@@ -294,6 +298,9 @@ export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields
       const cleared={...saved,[field]:undefined};
       if(!replacement)return cleared;
       const edit=parseEdit(cleared,replacement,names,saved.day);
+      // The replacement can settle (or invalidate) the year while the
+      // choice of day remains open.
+      if(field==='day'&&edit)cleared.year=edit.year;
       return edit?.[field]?edit:cleared;
     }
     if(/^не (?:на )?(?:#|~(?:,| а |$))/u.test(dateShape(text))||/^не \d{1,2}-?(?:го|е)(?!\p{L})/u.test(text))
@@ -362,6 +369,34 @@ function routeOption(text:string,names:PublicNames):Pick<Fields,'from'|'to'>|und
   return {from:{key:from[0],term:from[1]},to:{key:to[0],term:to[1]}};
 }
 
+// A common endpoint may be repeated in every pair, or stated once
+// before or after a list of alternatives for the other endpoint.
+function routeChoice(text:string,names:PublicNames){
+  const options=text.split(alternative).map(value=>value.trim());
+  if(options.length<2)return;
+  const routes=options.map(value=>routeOption(value,names));
+  const result:Pick<Fields,'from'|'to'>={from:undefined,to:undefined};
+  if(routes.every(route=>route!==undefined)){
+    for(const side of ['from','to'] as const){
+      const city=routes[0][side];
+      if(city&&routes.every(route=>route[side]?.key===city.key))result[side]=city;
+    }
+    return result;
+  }
+  const prefix=!!routes[0];
+  const pair=prefix?routes[0]:routes.at(-1);
+  if(!pair)return;
+  const startsFrom=(prefix?options[0]:options.at(-1)!).startsWith('из ');
+  const shared=prefix===startsFrom?'from':'to';
+  for(const value of prefix?options.slice(1):options.slice(0,-1)){
+    const side=value.match(/^(из|в|до) (.+)$/u);
+    if(!side||(side[1]==='из')===(shared==='from'))return;
+    if(!cityName(names,side[2])&&!/^[\p{L}\p{Pd}]+$/u.test(side[2]))return result;
+  }
+  result[shared]=pair[shared];
+  return result;
+}
+
 function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:string):Fields|undefined {
   const [option,...others]=text.split(alternative);
   const right=others[0];
@@ -375,17 +410,8 @@ function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:str
     text=text.slice(prefix[0].length);
   }
   const left=option.slice(prefix?.[0].length??0).replace(/[, (]+$/u,'');
-  // Full routes replace both old endpoints. Only a city shared by every
-  // recognized pair can survive without a further answer.
-  const routes=[left,...others].map(value=>routeOption(value,names));
-  if(routes.every(route=>route!==undefined)){
-    const fields={...saved};
-    for(const side of ['from','to'] as const){
-      const city=routes[0][side];
-      fields[side]=routes.every(route=>route[side]?.key===city?.key)?city:undefined;
-    }
-    return fields;
-  }
+  const route=routeChoice(text,names);
+  if(route)return {...saved,...route};
   // A bare list answers the open question, even when only the second
   // city is known or has a preposition. It cannot supply a new route.
   if((!saved.from||!saved.to)&&(cityName(names,left)||

@@ -66,18 +66,28 @@ function isAssent(words:string){
   return assent.test(words)||approval.test(words)||!!words.match(version)||cancellationAssent.test(words);
 }
 
+// observe checks every reference against the initiator's current version.
+function isCancellation(words:string){
+  return cancelReply.test(words.replace(assent,'').replace(version,'').trim());
+}
+
 // Scope weak signals (a qualifier, ticket or time) to the command that
 // owns them. Still check every clause for a mixed flight instruction.
 function independentTask(text:string,words:string,names:PublicNames,fields:Fields){
   // Keep numeric ranges (including 17:30 — 18:00) and hyphenated names
   // together. A colon after an eight-digit version still starts a clause.
-  const grouped=text.replace(/(?<=\b\d{1,4}) ?\p{Pd} ?(?=\d{1,4}\b)/gu,'-');
+  const grouped=text.replace(/(?<=\b\d{1,4}) ?\p{Pd} ?(?=\d{1,4}\b)/gu,'-')
+    // Keep the object of "отмени, пожалуйста, прогулку" with its verb.
+    .replace(/(?<!\p{L})отмени, ?пожалуйста,? /gu,'отмени ');
   const clauses=grouped.split(/[!?;…–—]|[.,](?!\d)|(?<!\b\d{1,2}):|:(?!\d)| \p{Pd}|\p{Pd} | (?:и|а) /u)
     .map(part=>{
       const body=replyWords(part);
       const financial=payment.test(body)&&amount.test(part)||credited.test(body)||noCredit.test(body)||cashbackReport.test(body);
       return {part,body,financial};
     }).filter(c=>c.body);
+  // A complete cancellation clause wins over assent in either order.
+  if(clauses.length>1&&clauses.some(({body})=>isAssent(body)||lookup.test(body))&&
+    clauses.some(({body})=>isCancellation(body)))return 'cancel';
   const list=clauses.some(({body})=>shopping.test(body));
   if(!list&&!clauses.some(({financial,body})=>financial||
     shoppingUpdate.test(body)||removeTicket.test(body)||schedule.test(body))){
@@ -122,10 +132,8 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
 }
 
 function draftReply(words:string,names:PublicNames){
+  if(isCancellation(words))return 'cancel';
   const body=words.replace(assent,'').trim();
-  // Match the same cancellation with or without a code. observe checks
-  // every reference against the initiator's current version before acting.
-  if(cancelReply.test(body.replace(version,'').trim()))return 'cancel';
 
   // Look at the command before scanning its arguments for dates or conditions.
   const request=body.replace(/^(?:нет |я |а |но |однако |только |лучше )+/u,'');

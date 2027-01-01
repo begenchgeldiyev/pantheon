@@ -206,14 +206,18 @@ test('a combined answer keeps the route and fare while asking only about the dat
   }
 });
 
+const tomskSummary=itinerary.replace('Казань → Сочи','Томск → Коломбо').replace('05-19','05-18');
+const tomskQuery=expected.replace('Казань Сочи','Томск Коломбо').replace('05-19','05-18');
 for(const [incomplete,choice,question,answer,summary,query] of [
   [complete.replace(' на 18 мая 2027',''),'Нет, на 19 мая 2027 или 2028 года',
     'Казань → Сочи, Альфа-Тревел, 19 мая, взрослых: 2, эконом, без багажа. Год вылета?',
     '2028',itinerary.replace('2027','2028'),expected.replace('2027','2028')],
   [start.replace(' из Казани',''),'Из Томска в Сочи или в Коломбо',
     'Вылет — Томск, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?',
-    'В Коломбо',itinerary.replace('Казань → Сочи','Томск → Коломбо').replace('05-19','05-18'),
-    expected.replace('Казань Сочи','Томск Коломбо').replace('05-19','05-18')],
+    'В Коломбо',tomskSummary,tomskQuery],
+  [start.replace(' из Казани',''),'Из Томска или из Казани в Коломбо',
+    'Прибытие — Коломбо, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Откуда летим?',
+    'Из Томска',tomskSummary,tomskQuery],
 ]){
   for(const ready of [true,false]){
     test(`a choice keeps newly supplied fields in a ${ready?'complete':'partial'} draft: ${choice}`,async()=>{
@@ -241,6 +245,23 @@ for(const [incomplete,choice,question,answer,summary,query] of [
   }
 }
 
+for(const [route,question,answer] of [
+  ['из Томска в Коломбо или из Томска в Сочи','Куда летим?','В Коломбо'],
+  ['из Томска в Коломбо или из Казани в Коломбо','Откуда летим?','Из Томска'],
+]){
+  test(`initial route choices keep the shared city: ${route}`,async()=>{
+    const {open,response,blocked,search,queries}=await fixture();
+    const first=await open(start.replace('из Казани',route));
+    await blocked(first);
+    expect(response(first)).toEndWith(question);
+    const resolved=await open(answer);
+    await blocked(resolved);
+    expect(response(resolved)).toContain(tomskSummary);
+    expect((await search(await open(approval(response(resolved))))).status).toBe('ok');
+    expect(queries).toEqual([tomskQuery]);
+  });
+}
+
 test('full route alternatives retain only shared endpoints and revoke the old approval',async()=>{
   const {open,reply,response,blocked}=await fixture();
   await reply(start);
@@ -256,6 +277,26 @@ test('full route alternatives retain only shared endpoints and revoke the old ap
   expect(await reply('Из Томска в Коломбо или из Томска в Москву')).toBe('Вылет — Томск, '+fare+'Куда летим?');
   expect(await reply('Из Томска в Коломбо или из Казани в Коломбо')).toBe('Прибытие — Коломбо, '+fare+'Откуда летим?');
 });
+
+for(const [replacement,conflict] of [['19 или 20 мая 2028',false],['19 мая 2028 или 20 мая 2029',true]] as const){
+  test(`a replacement uses only an unambiguous new year: ${replacement}`,async()=>{
+    const {open,reply,response,blocked,search,queries}=await fixture();
+    await reply(start);
+    const old=approval(await reply('В Сочи'));
+    const edit=await open('Нет, не 18 мая, а '+replacement);
+    await blocked(edit);
+    await blocked(await open(old));
+    expect(response(edit)).toEndWith(conflict?'Дата вылета с годом?':'Дата вылета?');
+    let summary=await reply('На 20 мая');
+    if(conflict){
+      expect(summary).toEndWith('Год вылета?');
+      summary=await reply('2028');
+    }
+    expect(summary).toContain(itinerary.replace('2027-05-19','2028-05-20'));
+    expect((await search(await open(approval(summary)))).status).toBe('ok');
+    expect(queries).toEqual([expected.replace('2027-05-19','2028-05-20')]);
+  });
+}
 
 test('conflicting years in grouped alternatives cannot supply a year for a short answer',async()=>{
   const {open,reply,response,blocked}=await fixture();
@@ -508,6 +549,8 @@ test('wrong author, topic, epoch, stale timestamps, quotes and malformed confirm
 
 for(const actor of [11,22])for(const text of ['Отмени поиск. Код <code>','Отмени поиск <code>',
   'Отмени этот поиск. Код <code>','Отмена. Код <code>',
+  'Подтверждаю поиск <code>. Отмени этот поиск','Подтверждаю поиск <code>. Отмена',
+  'Отмена. Подтверждаю поиск <code>','Да, подтверждаю. Отмени этот поиск',
   'Подтверждаю поиск <code>: трое взрослых','Да, подтверждаю: трое взрослых',
   'В Коломбо — да, подтверждаю','В Коломбо — подтверждаю поиск <code>',
   'Да, подтверждаю. Трое взрослых','Трое взрослых. Да, подтверждаю',
@@ -523,7 +566,7 @@ for(const actor of [11,22])for(const text of ['Отмени поиск. Код <
     expect(calls).toEqual([]);
     await blocked(pending);
     await blocked(await open(old));
-    if(text.startsWith('Отмен')){
+    if(text.includes('Отмен')){
       expect(response(edit)).toBe('Поиск отменён.');
       expect(await reply('На 19 мая')).toBe('');
     }
@@ -538,10 +581,11 @@ test('stale or untrusted cancellations and corrections preserve the current appr
   const pending=await open(current);
   await blocked(await open('Отмени поиск '+old.slice(-8)));
   await blocked(await open('Отмена. Код '+old.slice(-8)));
+  await blocked(await open(old+'. Отмена'));
   await blocked(await open(old+': трое взрослых'));
   await blocked(await open(old+'. Трое взрослых'));
   await blocked(await open('Да, подтверждаю'));
-  for(const text of ['Отмени поиск. Код '+current.slice(-8),'Да, подтверждаю. В Москву',
+  for(const text of ['Отмени поиск. Код '+current.slice(-8),'Да, подтверждаю. В Москву',current+'. Отмена',
     'Отмени этот поиск. Код '+current.slice(-8),current+': трое взрослых','В Коломбо — да, подтверждаю']){
     await blocked(await open(text,{from:{id:22,is_bot:false}}));
     await blocked(await open(text,{quote:{text}}));

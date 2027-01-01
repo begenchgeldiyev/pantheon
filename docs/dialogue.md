@@ -229,7 +229,8 @@ Treat each of the following as a separate step.
    whenever present, both at preparation and on readback. It must identify
    the same instant even after a move. A title alone cannot identify the event.
    Preserve unrelated fields and private properties. On moves, pass the
-   current `summary` and `colorId` in `event` as observed. Follow the project's
+   current `summary`, `colorId` and `extendedProperties.private` in `event`
+   as observed. Keep private properties out of the update patch. Follow the project's
    [category instructions](#project-categories) below.
 2. Only a **fresh** `prepare` result with `status:"ready"` permits one provider
    write for that item using its returned `fields`. The helper has already
@@ -241,7 +242,9 @@ Treat each of the following as a separate step.
    match on create, the same ID and occurrence on update, or the matching
    cancelled event on deletion. Pass the actual event to `resolve`. For creates
    and updates, check the ID, both times, private properties, saved `summary`
-   and `colorId`.
+   and `colorId`. A missing or changed known `pantheonRequest` leaves identity
+   unverified. If another observed private property is missing or changed,
+   `privateProperties:"unknown"` keeps the move pending. Extra keys are fine.
    Never fill missing evidence from `ready`.
    Only authoritative rejection permits `rejected:true`.
    Keep the result unknown after a timeout, lost response or ambiguous
@@ -413,6 +416,9 @@ model. Never paste them into either receipt tool.
 
 3. Check the receipt and reconcile with authoritative readback from the same
    calendar. Never replay the write.
+   Older recurring plans that never recorded `originalStartTime` still use
+   the event ID, series and times. New plans distinguish an omitted timestamp
+   from a supplied one and require the same evidence on readback.
 
    ```json
    {"action":"status","owner":"123","calendar":"primary","request":"m42","item":"a"}

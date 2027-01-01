@@ -88,11 +88,20 @@ def event_choice(db, scope, plan):
     return json.loads(row[0]) if row else None
 
 
-def matches_marker(fields, event):
+def private_properties(event):
     properties = event.get('extendedProperties')
     private = properties.get('private') if isinstance(properties, dict) else None
-    expected = fields['extendedProperties']['private']['pantheonRequest']
-    return isinstance(private, dict) and private.get('pantheonRequest') == expected
+    return private if isinstance(private, dict) else {}
+
+
+def matches_marker(plan, event):
+    if plan['operation'] == 'create':
+        expected = plan['fields']['extendedProperties']['private']['pantheonRequest']
+    else:
+        expected = plan.get('private', {}).get('pantheonRequest')
+        if expected is None:
+            return True
+    return private_properties(event).get('pantheonRequest') == expected
 
 
 def pending_change(db, scope, plan, event=None):
@@ -111,7 +120,7 @@ def pending_change(db, scope, plan, event=None):
             continue
         # A lost create result may leave only its private marker to match.
         if event_id == target or (event_id is None and event and other['operation'] == 'create'
-                                  and matches_marker(other['fields'], event)):
+                                  and matches_marker(other, event)):
             return {'status': 'unknown', 'lookup': {'eventId': target}}
     return None
 
@@ -178,7 +187,8 @@ def prepare(db, scope, item):
         occurrence = original_start(event)
     except (KeyError, TypeError, ValueError, OverflowError):
         return {'ask': 'target'}
-    if occurrence is not None:
+    if series:
+        # A missing key belongs to older plans that never captured this field.
         plan['originalStartTime'] = occurrence
     saved = event_choice(db, scope, plan)
     if saved and 'originalStartTime' in saved and saved['originalStartTime'] != occurrence:
@@ -186,6 +196,17 @@ def prepare(db, scope, item):
     if operation == 'update':
         if item.get('change') == 'after':
             raise ValueError('use followup then create')
+        # Private properties are readback evidence, never part of the patch.
+        private = private_properties(event).copy()
+        marker = private.get('pantheonRequest')
+        if 'pantheonRequest' in private and (not isinstance(marker, str) or not marker.strip()):
+            return {'ask': 'target'}
+        if saved and 'pantheonRequest' in saved:
+            if marker is not None and marker != saved['pantheonRequest']:
+                return {'ask': 'target'}
+            private['pantheonRequest'] = saved['pantheonRequest']
+        if private:
+            plan['private'] = private
         fields.update(change_window(original, item) if 'change' in item else interval(item))
         return classify(db, scope, item, plan, saved)
     return plan
@@ -208,14 +229,15 @@ def matches_identity(plan, event):
         return False
     if event.get('recurringEventId') != plan.get('series'):
         return False
-    try:
-        if original_start(event) != plan.get('originalStartTime'):
+    if not plan.get('series') or 'originalStartTime' in plan:
+        try:
+            if original_start(event) != plan.get('originalStartTime'):
+                return False
+        except (KeyError, TypeError, ValueError, OverflowError):
             return False
-    except (KeyError, TypeError, ValueError, OverflowError):
+    if plan['operation'] == 'create' and event.get('status') == 'cancelled':
         return False
-    if plan['operation'] == 'create':
-        return event.get('status') != 'cancelled' and matches_marker(fields, event)
-    return True
+    return matches_marker(plan, event)
 
 
 def matches_result(plan, event):
@@ -232,18 +254,19 @@ def matches_result(plan, event):
 
 
 def partial_evidence(plan, event):
-    """Identity and time matched. Require all category evidence on one readback."""
-    expected = plan['fields'] if 'classification' in plan else plan.get('observed')
-    if not expected:
-        return {}
+    """Identity and time matched. Check all remaining fields on one readback."""
+    expected = plan['fields'] if 'classification' in plan else plan.get('observed', {})
     evidence = {'time': 'verified'}
+    if 'private' in plan and not plan['private'].items() <= private_properties(event).items():
+        evidence['privateProperties'] = 'unknown'
     for name, key in [('summary', 'summary'), ('color', 'colorId')]:
         if key in expected:
             evidence[name] = 'verified' if event.get(key) == expected[key] else 'unknown'
     return evidence if 'unknown' in evidence.values() else {}
 
 
-def record_event(db, scope, plan, event_id):
+def record_event(db, scope, plan, event):
+    event_id = event['id']
     plan['fields']['eventId'] = event_id
     plan.pop('readbackId', None)
     plan.pop('evidence', None)
@@ -252,6 +275,9 @@ def record_event(db, scope, plan, event_id):
         choice = plan['classification'].copy()
         if 'originalStartTime' in plan:
             choice['originalStartTime'] = plan['originalStartTime']
+        marker = private_properties(event).get('pantheonRequest')
+        if isinstance(marker, str) and marker.strip():
+            choice['pantheonRequest'] = marker
         db.execute('INSERT OR REPLACE INTO event_categories VALUES (?,?,?,?,?)',
                    (*identity, json.dumps(choice)))
     elif plan['operation'] == 'delete':
@@ -308,7 +334,7 @@ def resolve(db, key, item, now, status, plan):
         if evidence:
             plan.update(evidence=evidence, readbackId=event_id)
         else:
-            record_event(db, key[:2], plan, event_id)
+            record_event(db, key[:2], plan, event)
             status = 'verified'
     db.execute(f'UPDATE operations SET status=?, plan=?, touched=? WHERE {KEY}',
                (status, json.dumps(plan), now, *key))

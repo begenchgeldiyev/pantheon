@@ -112,6 +112,72 @@ class CalendarTest(unittest.TestCase):
         normal = self.run_item('prepare', request='next', **self.lighthouse)
         self.classified_fields(normal, self.work)
 
+    def test_move_requires_original_marker_before_label_check_or_slot_release(self):
+        self.remember()
+        created = self.run_item('prepare', request='create', **self.lighthouse)
+        event = dict(self.classified_fields(created, self.work), id='one')
+        self.resolve_classified('create', event, self.work)
+        pending = self.prepare(event=event, minutes=60, ask=True, requireLabel=True)
+        self.assertNotIn('extendedProperties', pending['proposal'])
+        fields = self.classified_fields(self.run_item('confirm'), self.work)
+        self.assertEqual(fields, pending['proposal'])
+        moved = {**event, **fields}
+        slot = dict(start=event['start'], end=event['end'])
+        unknown = dict(status='unknown', lookup={'eventId': 'one'})
+        for properties in ({}, {'private': {'pantheonRequest': 'other'}}, {'private': None}):
+            with self.subTest(properties=properties):
+                wrong = dict(moved, extendedProperties=properties)
+                self.assertEqual(self.run_item('resolve', event=wrong), unknown)
+                self.assertEqual(self.run_item('status'), unknown)
+                self.assertEqual(self.run_item('confirm'), unknown)
+                self.assertEqual(self.prepare_mail(**slot)['status'], 'skipped')
+        self.assertEqual(self.run_item('resolve', event=moved)['labelStatus'], 'unknown')
+        self.assertEqual(self.prepare_mail(**slot)['status'], 'skipped')
+        self.resolve_classified('msg1', moved, self.work, verifiedLabel='work')
+        self.assertEqual(self.prepare_mail(**slot)['status'], 'ready')
+        conflict = dict(moved, extendedProperties={'private': {'pantheonRequest': 'other'}})
+        self.assertEqual(self.run_item('resolve', event=conflict), unknown)
+        self.assertEqual(self.prepare(request='later', event=conflict), {'ask': 'target'})
+        # A partial source cannot erase a previously verified marker.
+        partial = dict(moved)
+        del partial['extendedProperties']
+        again = self.classified_fields(self.prepare(request='later', event=partial), self.work)
+        self.assertEqual(self.run_item('resolve', request='later', event={**partial, **again}), unknown)
+        self.resolve_classified('later', {**moved, **again}, self.work)
+
+    def test_update_checks_only_observed_private_properties_without_writing_them(self):
+        for item, options in [('plain', {}), ('classified', dict(override=self.personal))]:
+            with self.subTest(item=item):
+                private = {'source': 'provider', 'note': 'keep'}
+                event = dict(self.reading, id=item, extendedProperties={'private': private})
+                fields = self.prepare(item=item, event=event, **options)['fields']
+                self.assertNotIn('extendedProperties', fields)
+                moved = dict(fields, id=item, summary=fields.get('summary', event['summary']))
+                for observed in ({}, {'source': 'provider'}, dict(private, note='changed')):
+                    wrong = dict(moved, extendedProperties={'private': observed})
+                    result = self.run_item('resolve', item=item, event=wrong)
+                    self.assertEqual(result['status'], 'unknown')
+                    self.assertEqual(result['time'], 'verified')
+                    self.assertEqual(result['privateProperties'], 'unknown')
+                    self.assertEqual(self.run_item('status', item=item), result)
+                matched = dict(moved, extendedProperties={'private': dict(private, extra='new')})
+                self.assertEqual(self.run_item('resolve', item=item, event=matched)['status'], 'verified')
+
+    def test_existing_occurrence_marker_binds_first_override_and_later_moves(self):
+        source = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'])
+        for marker in (None, '', 123):
+            invalid = dict(source, extendedProperties={'private': {'pantheonRequest': marker}})
+            self.assertEqual(self.prepare(event=invalid, scope='occurrence'), {'ask': 'target'})
+        event = dict(source, extendedProperties={'private': {'pantheonRequest': 'original'}})
+        move = self.prepare(event=event, scope='occurrence', override=self.personal)
+        moved = {**event, **self.classified_fields(move, self.personal, 'Чтение')}
+        wrong = dict(moved, extendedProperties={'private': {'pantheonRequest': 'other'}})
+        self.assertEqual(self.run_item('resolve', event=wrong), dict(status='unknown', lookup={'eventId': 'one'}))
+        self.resolve_classified('msg1', moved, self.personal)
+        self.assertEqual(self.prepare(request='later', event=wrong, scope='occurrence'), {'ask': 'target'})
+        self.classified_fields(self.prepare(request='later', event=moved, scope='occurrence'),
+                               self.personal, 'Чтение')
+
     def test_new_rule_and_replayed_old_instruction_leave_existing_events_alone(self):
         self.remember()
         ready = self.run_item('prepare', request='original', **self.lighthouse)
@@ -330,6 +396,47 @@ class CalendarTest(unittest.TestCase):
                 self.assertEqual(self.run_item('resolve', item=item, event=spurious),
                                  dict(status='unknown', lookup={'eventId': 'one'}))
                 self.resolve_classified('msg1', moved, self.work, item=item)
+
+    def test_legacy_recurring_confirm_and_unknown_reconcile_with_provider_original_start(self):
+        # The operations-only schema and revised plan produced by 13dfc9f.
+        fields = dict(eventId='one', start=self.reading['end'], end='2026-12-19T17:00:00+07:00')
+        original = dict(start=self.reading['start'], end=self.reading['end'])
+        plan = dict(operation='update', fields=fields, original=original, series='series', revision=1)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('''CREATE TABLE operations (
+                owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
+                PRIMARY KEY(owner, calendar, request, item))''')
+            for status in ('confirm', 'unknown'):
+                db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
+                           ('123', 'primary', status, 'a', status, json.dumps(plan), 100))
+        moved = dict(id='one', recurringEventId='series', originalStartTime={'dateTime': original['start']},
+                     start=fields['start'], end=fields['end'])
+        unknown = dict(status='unknown', lookup={'eventId': 'one'})
+        for request in ('confirm', 'unknown'):
+            with self.subTest(request=request):
+                self.assertEqual(self.run_item('status', request=request)['status'], request)
+                if request == 'confirm':
+                    self.assertEqual(self.run_item('confirm', request=request), {'ask': 'confirmation'})
+                    self.assertEqual(self.run_item('confirm', request=request, revision=1),
+                                     dict(status='ready', fields=fields))
+                self.assertEqual(self.run_item('confirm', request=request, revision=1), unknown)
+                for change in (dict(id='other'), dict(recurringEventId='other'), dict(end=fields['start'])):
+                    self.assertEqual(self.run_item('resolve', request=request, event={**moved, **change}), unknown)
+                    self.assertEqual(self.prepare_mail(request=request)['status'], 'skipped')
+                self.assertEqual(self.run_item('resolve', request=request, event=moved), {'status': 'verified'})
+                self.assertEqual(self.prepare_mail(request=request)['status'], 'ready')
+                self.assertNotIn('fields', self.run_item('confirm', request=request, revision=1))
+                self.assertNotIn('fields', self.prepare_mail(request=request))
+
+    def test_new_unclassified_recurring_plan_distinguishes_omitted_original_start(self):
+        event = dict(self.reading, recurringEventId='series')
+        self.prepare(event=event, scope='occurrence', ask=True, minutes=60)
+        moved = {**event, **self.run_item('confirm')['fields']}
+        unexpected = dict(moved, originalStartTime={'dateTime': event['start']})
+        self.assertEqual(self.run_item('resolve', event=unexpected)['status'], 'unknown')
+        self.assertEqual(self.prepare_mail()['status'], 'skipped')
+        self.assertEqual(self.run_item('resolve', event=moved)['status'], 'verified')
+        self.assertEqual(self.prepare_mail()['status'], 'ready')
 
     def test_confirmed_move_with_unverified_color_cannot_release_slot(self):
         self.remember()

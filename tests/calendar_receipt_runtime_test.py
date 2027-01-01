@@ -437,16 +437,17 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
             with self.subTest(state=state):
                 book = dict(id=f'book-{request}', summary='Чтение', start='2026-12-24T15:00:00+07:00',
                             end='2026-12-24T16:00:00+07:00')
-                move = self.call(request, body=body, item='move', action='prepare', operation='update',
+                source = dict(body=body, calendar=state)
+                move = self.call(request, **source, item='move', action='prepare', operation='update',
                                  event=book, change='move', minutes=60)
                 moved = {**book, **move['fields']}
-                verified = self.call(request, body=body, item='move', action='resolve', event=moved)
+                verified = self.call(request, **source, item='move', action='resolve', event=moved)
                 self.assertEqual(verified['status'], 'verified')
-                proposal = self.call(request, body=body, item='meal', action='prepare', operation='create',
+                proposal = self.call(request, **source, item='meal', action='prepare', operation='create',
                                      summary='Обед', start=book['start'], end=book['end'], dependsOn='move',
                                      ask=True, conflicts=[])
                 self.assertEqual(proposal['questionStatus'], 'accepted')
-                undo = dict(body='Перенеси «Чтение» на 15:00', item='undo')
+                undo = dict(calendar=state, body='Перенеси «Чтение» на 15:00', item='undo')
                 back = self.call(request + 1, **undo, action='stage', operation='update', event=moved,
                                  change='move', minutes=-60, events=[moved])
                 ref = dict(request=str(request + 1), item='undo')
@@ -456,10 +457,11 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 if state == 'verified':
                     settled = self.call(request + 1, **undo, action='settle', related=ref, event=book)
                     self.assertEqual(settled['status'], 'verified')
-                replay = self.call(request + 2, body='Да', reply=proposal['question'], action='confirm', conflicts=[])
+                replay = self.call(request + 2, calendar=state, body='Да', reply=proposal['question'],
+                                   action='confirm', conflicts=[])
                 self.assertEqual(replay['status'], 'skipped')
                 self.assertNotIn('fields', replay)
-                self.assertEqual(self.call(request, body=body, item='move', action='status'), verified)
+                self.assertEqual(self.call(request, **source, item='move', action='status'), verified)
 
     def test_linked_lunch_checks_later_verified_reading_even_with_a_delayed_snapshot(self):
         book = dict(id='book', summary='Чтение', etag='R1', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
@@ -637,6 +639,95 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
             self.assertNotEqual(stale.get('status'), 'ready')
             self.assertNotIn('fields', stale)
             self.assertNotIn('question', stale)
+
+    def assert_lunch_permission(self, request, question, events, *, calendar, allowed):
+        answer = dict(calendar=calendar, body='Да', reply=question, action='advance', events=events)
+        result = self.call(request + 1, **answer)
+        if allowed:
+            self.assertEqual((result['status'], result['write']), ('ready', dict(request=str(request), item='meal')))
+        else:
+            self.assertNotEqual(result.get('status'), 'ready')
+            self.assertNotIn('fields', result)
+            self.assertNotIn('question', result)
+        self.assertNotIn('fields', self.call(request + 1, **answer))
+
+    def move_call_earlier(self, request, call, *, rejected=False, calendar='primary'):
+        phone = dict(calendar=calendar, body='Перенеси «Звонок» на 12:40', item='phone')
+        move = self.call(request, **phone, action='prepare', operation='update', event=call,
+                         start='2026-12-24T12:40:00+07:00', end=call['end'])
+        self.assertEqual(move['status'], 'ready')
+        evidence = dict(rejected=True) if rejected else dict(event={**call, **move['fields'], 'etag': 'c2'})
+        result = self.call(request, **phone, action='resolve', **evidence)
+        self.assertEqual(result['status'], 'failed' if rejected else 'verified')
+
+    def test_direct_lunch_checks_a_call_moved_into_the_free_slot(self):
+        call = dict(id='call', summary='Звонок', etag='c1', start='2026-12-24T13:00:00+07:00',
+                    end='2026-12-24T14:00:00+07:00')
+        lunch = dict(body='с 1230до1300 обед', item='meal')
+        plan = self.call(52, **lunch, action='stage', operation='create', summary='Обед', events=[call],
+                         start='2026-12-24T12:30:00+07:00', end=call['start'])
+        self.assertEqual(plan['conflicts'], [])
+        self.move_call_earlier(54, call)
+        delayed = self.call(52, **lunch, action='advance', related=dict(request='52', item='meal'),
+                            revision=plan['revision'], events=[call])
+        self.assertEqual(delayed['status'], 'stale')
+        self.assertNotIn('fields', delayed)
+
+    def test_lunch_reply_rechecks_verified_and_restaged_call_changes(self):
+        for index, case in enumerate(('verified', 'rejected', 'restaged', 'unchanged')):
+            with self.subTest(case=case):
+                request = 52 + 4 * index
+                call = dict(id=f'call-{index}', summary='Звонок', etag='c1',
+                            start='2026-12-24T13:00:00+07:00', end='2026-12-24T14:00:00+07:00')
+                lunch = dict(calendar=case, body='с 1230до1310 обед', item='meal')
+                stage = dict(lunch, action='stage', operation='create', summary='Обед',
+                             start='2026-12-24T12:30:00+07:00', end='2026-12-24T13:10:00+07:00')
+                plan = self.call(request, **stage, events=[call])
+                self.assertEqual(plan['conflicts'], [dict(start=call['start'], end=stage['end'])])
+                asked = self.call(request, **lunch, action='advance', related=dict(request=str(request), item='meal'),
+                                  revision=plan['revision'], events=[call])
+                self.assertEqual(asked['questionStatus'], 'accepted')
+                if case in ('verified', 'rejected'):
+                    self.move_call_earlier(request + 2, call, rejected=case == 'rejected', calendar=case)
+                else:
+                    earlier = dict(call, start='2026-12-24T12:40:00+07:00', etag='c2')
+                    repeated = self.call(request, **stage, events=[earlier if case == 'restaged' else call])
+                    self.assertNotIn('fields', repeated)
+                    self.assertNotIn('question', repeated)
+                self.assert_lunch_permission(request, asked['question'], [call], calendar=case,
+                                             allowed=case in ('rejected', 'unchanged'))
+
+    def test_lunch_reply_rechecks_evidence_after_reading_settles(self):
+        half = '2026-12-24T12:30:00+07:00'
+        for index, case in enumerate(('restored', 'changed', 'verified', 'unchanged')):
+            with self.subTest(case=case):
+                request = 52 + 4 * index
+                book = dict(id=f'book-{index}', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+                call = dict(id=f'call-{index}', summary='Звонок', etag='c1', start=book['end'],
+                            end='2026-12-24T14:00:00+07:00')
+                cut = self.call(request - 1, calendar=case, body='Чтение до 1230', item='cut', action='stage',
+                                operation='update', event=book, events=[book, call], start=book['start'], end=half)
+                lunch = dict(calendar=case, body='с 1230до1310 обед', item='meal')
+                plan = self.call(request, **lunch, action='stage', operation='create', summary='Обед', start=half,
+                                 end='2026-12-24T13:10:00+07:00', events=[book, call], revision=cut['revision'],
+                                 related=dict(request=str(request - 1), item='cut'))
+                advance = dict(lunch, action='advance', related=dict(request=str(request), item='meal'))
+                asked = self.call(request, **advance, revision=plan['revision'], events=[book, call])
+                answer = dict(calendar=case, body='Да', reply=asked['question'])
+                first = self.call(request + 1, **answer, action='advance', events=[book, call])
+                short = {**book, **first['fields'], 'etag': 'R2'}
+                settled = self.call(request + 1, **answer, action='settle', related=first['write'], event=short)
+                self.assertIn('Проверено — Чтение 12:00–12:30', settled['summary'])
+                if case == 'verified':
+                    self.move_call_earlier(request + 2, call, calendar=case)
+                else:
+                    fresh = [book if case == 'restored' else short,
+                             dict(call, etag='c2') if case == 'changed' else call]
+                    checked = self.call(request, **advance, revision=settled['revision'], events=fresh)
+                    self.assertNotIn('fields', checked)
+                    self.assertNotIn('question', checked)
+                self.assert_lunch_permission(request, asked['question'], [short, call], calendar=case,
+                                             allowed=case == 'unchanged')
 
     def test_lost_group_question_cannot_be_resubmitted_or_confirmed(self):
         finalize = self.stage_conflicting_correction()

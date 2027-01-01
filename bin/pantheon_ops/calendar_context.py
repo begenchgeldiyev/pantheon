@@ -245,9 +245,14 @@ def same_target(plan, other):
 
 def same_occurrence(plan, other):
     # Once a create has an ID, later moves can also refer to its occurrence.
+    return (plan['fields']['eventId'] == other['fields']['eventId']
+            and compatible_occurrence(plan, other.get('series'), other.get('originalStartTime')))
+
+
+def compatible_occurrence(plan, series, original):
     # A missing occurrence detail cannot establish that the target is distinct.
-    return plan['fields']['eventId'] == other['fields']['eventId'] and all(
-        not plan.get(k) or not other.get(k) or plan[k] == other[k] for k in ('series', 'originalStartTime'))
+    return ((not series or not plan.get('series') or plan['series'] == series)
+            and (not original or not plan.get('originalStartTime') or plan['originalStartTime'] == original))
 
 
 def repeated_target(db, key, account, plan):
@@ -329,7 +334,10 @@ def prepare(db, scope, item):
     if operation == 'create':
         fields = {**interval(item), 'summary': identifier(item['summary']),
                   'extendedProperties': {'private': {'pantheonRequest': uuid.uuid4().hex}}}
-        return classify(db, scope, item, {'operation': operation, 'fields': fields})
+        plan = dict(operation=operation, fields=fields)
+        if item.get('action') == 'stage' or item.get('ask'):
+            plan['sourceOrder'] = verification_count(db, scope)
+        return classify(db, scope, item, plan)
     if operation not in ('update', 'delete'):
         raise ValueError('unsupported operation')
     event = item.get('event')
@@ -500,6 +508,10 @@ def matches_latest(db, scope, plan, event):
     latest = latest_verified(db, scope, plan)
     if not latest or latest.get('verifiedOrder', 0) <= observation_order(plan):
         return True
+    return matches_verified(latest, event)
+
+
+def matches_verified(latest, event):
     return (matches_identity(latest, event) and matches_result(latest, event)
             and not partial_evidence(latest, event)
             and ('verifiedEtag' not in latest or event.get('etag') == latest['verifiedEtag'])
@@ -781,6 +793,25 @@ class Group:
         pending = [m.ref for m in self.members if m.status in ('staged', 'unknown')]
         return [pair for pair in json.loads(encoded) if pair[0] in pending or pair[1] in pending]
 
+    def checked_snapshot(self, db, events, now, *, promoting=False):
+        """Check consent even when this observation cannot itself grant a write."""
+        current = snapshot_conflicts(db, self.members, events)
+        if current is None:
+            return None
+        if self.single_conflicts is not None:
+            # Only external conflicts, sorted by ID. Successful promotion can
+            # still ask about the new grid after retiring the old question.
+            if [other[1] for _, other, _ in json.loads(current)] != self.single_conflicts:
+                if not promoting:
+                    return None
+                self.stale_target(db, now)
+            return current
+        if self.pending_conflicts(current) != self.pending_conflicts(self.conflicts):
+            if self.approved or db.execute('''SELECT 1 FROM calendar_group_questions
+                                               WHERE group_id=? AND progress=?''', (self.id, self.revision)).fetchone():
+                return None
+        return current
+
     def response(self, now, status=None):
         conflicts = self.pending_conflicts(self.conflicts)
         windows = [window for _, _, window in conflicts]
@@ -871,6 +902,48 @@ def current_target(db, member, event, window):
             and plan_marker(plan) == private_properties(event).get('pantheonRequest'))
 
 
+def external_evidence_current(db, members, busy, *, single=False):
+    """A delayed snapshot must account for later moves into or out of a pending interval."""
+    pending = [m for m in members if m.status == 'staged']
+    if not pending:
+        return True
+    oldest = min(observation_order(m.plan) for m in pending)
+    rows = db.execute("""SELECT status, plan FROM operations WHERE owner=? AND calendar=?
+                         AND (status='unknown' OR (status='verified'
+                              AND coalesce(json_extract(plan, '$.verifiedOrder'), 0)>?))
+                         ORDER BY json_extract(plan, '$.verifiedOrder') DESC, rowid DESC""",
+                      (*pending[0].key[:2], oldest))
+    targets = {m.fields.get('eventId', m.plan.get('readbackId')) for m in members}
+    seen = {}
+    for status, encoded in rows:
+        plan = json.loads(encoded)
+        target = plan['fields'].get('eventId', plan.get('readbackId'))
+        # A pending create without a provider ID is not a known external
+        # occurrence. Group targets were already checked by current_target.
+        if not target or target in targets:
+            continue
+        if status == 'verified':
+            # Only the last result for an occurrence describes its current slot.
+            previous = seen.setdefault(target, [])
+            if any(same_occurrence(plan, newer) for newer in previous):
+                continue
+            previous.append(plan)
+        event, observed = busy.get(target, (None, None))
+        if single and status == 'unknown' and not event:
+            continue  # Single replies supply only their listed conflicts.
+        result = plan['fields'] if plan['operation'] != 'delete' else None
+        original = plan.get('original') if status == 'unknown' else None
+        if not any((status == 'unknown' or plan.get('verifiedOrder', 0) > observation_order(m.plan))
+                   and any(window and overlap(m.fields, window) for window in (observed, result, original))
+                   for m in pending):
+            continue
+        if event and not compatible_occurrence(plan, event.get('recurringEventId'), original_start(event)):
+            continue
+        if status == 'unknown' or not matches_verified(plan, event):
+            return False
+    return True
+
+
 def snapshot_conflicts(db, members, events):
     try:
         return compare_snapshot(db, members, events)
@@ -911,6 +984,8 @@ def compare_snapshot(db, members, events):
                 return None
         final.append((m.ref, interval(m.fields)))
 
+    if not external_evidence_current(db, members, busy):
+        return None
     conflicts = []
     telegram = any(m.plan.get('telegramAccount') for m in members)
     external = [([key, event_evidence(event) if telegram else window], window)
@@ -969,7 +1044,19 @@ def linked_request(db, key, item, now, existing):
     if action == 'stage' and existing:
         if existing[3] != account or json.loads(existing[1]).get('photoReceipt'):
             return {'ask': 'target'}
-        group, _ = find_group(db, key)
+        group, pos = find_group(db, key)
+        # A replay cannot replace the receipt or issue a write. It can still
+        # bring fresh evidence for the current plan, including its first stage.
+        if (group and 'events' in item and not group.expired(now)
+                and not any(m.status == 'failed' for m in group.members)
+                and any(m.status == 'staged' for m in group.members)):
+            if 'revision' in item:
+                current = type(item['revision']) is int and item['revision'] == group.revision
+            else:
+                current = len(group.members) == 1 and 'related' not in item and 'replaces' not in item
+            if (current and group.members[pos].plan.get('scheduleHint') == item.get('scheduleHint')
+                    and group.checked_snapshot(db, item['events'], now) is None):
+                return group.stale_target(db, now)
         return group.response(now) if group else {'status': existing[0]}
     if ('related' in item and 'replaces' in item) or 'dependsOn' in item:
         return UNKNOWN
@@ -1046,17 +1133,9 @@ def stage(db, group, member, key, item, now):
     # Check the approved targets before preparation can ask for clarification
     # or refuse a replacement. Only a current revision reaches this point.
     if (group.approved or account or group.id is None) and any(m.status == 'staged' for m in group.members):
-        current = snapshot_conflicts(db, group.members, item.get('events'))
-        claimed = account and db.execute('''SELECT 1 FROM calendar_group_questions
-                                            WHERE group_id=? AND progress=?''', (group.id, group.revision)).fetchone()
-        if current is None or (claimed and group.pending_conflicts(current) != group.pending_conflicts(group.conflicts)):
+        current = group.checked_snapshot(db, item.get('events'), now, promoting=True)
+        if current is None:
             return group.stale_target(db, now)
-        if group.single_conflicts is not None:
-            # A single has only external conflicts, sorted by provider ID.
-            # Retire its question even if preparation below asks for details.
-            # A successful promotion can still ask about the new final grid.
-            if [other[1] for _, other, _ in json.loads(current)] != group.single_conflicts:
-                group.stale_target(db, now)
         if replacing and member.status != 'unknown' and item.get('operation') == 'update':
             event = item.get('event')
             if not matches_identity(member.plan, event) or event.get('status') == 'cancelled':
@@ -1207,27 +1286,23 @@ def advance(db, group, item, now):
     # Consume exactly one permission. A changed conflict invalidates the shown
     # revision, including when approved was supplied on this very call.
     answer = group.response(now)
-    if answer['status'] == 'unknown' and group.approved and any(m.status == 'staged' for m in group.members):
-        conflicts = snapshot_conflicts(db, group.members, item.get('events'))
-        if conflicts is None or group.pending_conflicts(conflicts) != group.pending_conflicts(group.conflicts):
-            group.stale_target(db, now)
-            return group.response(now)
-    if group.id is None or answer['status'] not in ('staged', 'confirm'):
+    observing = answer['status'] == 'unknown' and group.approved and any(m.status == 'staged' for m in group.members)
+    if group.id is None or (not observing and answer['status'] not in ('staged', 'confirm')):
+        return answer
+    conflicts = group.checked_snapshot(db, item.get('events'), now)
+    if conflicts is None:
+        stale = group.stale_target(db, now)
+        return group.response(now) if observing else stale
+    if observing:
         return answer
     telegram = item.get('telegram')
     reply = telegram and 'replyTo' in telegram
-    claimed = None
     if telegram and not reply:
         claimed = db.execute('''SELECT progress FROM calendar_group_questions
                                 WHERE group_id=? AND request=?''', (group.id, item['request'])).fetchone()
         if group.approved or (claimed and claimed[0] != group.revision):
             return group.response(now, 'stale')
-    conflicts = snapshot_conflicts(db, group.members, item.get('events'))
-    if conflicts is None:
-        return group.stale_target(db, now)
     if group.pending_conflicts(conflicts) != group.pending_conflicts(group.conflicts):
-        if reply or claimed:
-            return group.stale_target(db, now)
         group.conflicts, group.approved = conflicts, False
         group.save(db)
         answer = group.response(now)
@@ -1549,6 +1624,11 @@ def handle_operation(db, key, item, now):
             blocked = pending_change(db, scope, plan, item, granting=True)
             if blocked:
                 return blocked
+            if reply and plan['operation'] != 'delete':
+                busy = {event['id']: (event, interval(event)) for event in item['conflicts']}
+                if not external_evidence_current(db, [Member(key, 'staged', plan, touched)], busy, single=True):
+                    db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
+                    return {'ask': 'confirmation'}
             if (('originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice'])
                     or (reply and plan['operation'] == 'update' and not matches_latest(db, scope, plan, item['event']))
                     or not bind_identity(db, scope, plan, confirming=True)):

@@ -2402,6 +2402,125 @@ class CalendarTest(unittest.TestCase):
         self.assertIn('12:15–12:20', question['question'])
         self.assertNotIn('fields', question)
 
+    def test_delayed_conflict_checks_newer_calendar_writes_before_grant(self):
+        call = dict(self.call, etag='c1')
+        changed = dict(call, **self.window('12:40', '14:00'), etag='c2')
+        for case in ('moved', 'etag', 'pending', 'rejected', 'elsewhere', 'moved-in', 'other-calendar'):
+            with self.subTest(case=case):
+                self.db = self.root / f'conflict-{case}.sqlite'
+                visible = case != 'moved-in'
+                self.events = [call] if visible else []
+                self.anchor = dict(self.lunch, related=self.lunch, telegram=self.peer)
+                plan = self.run_item('stage', telegram=self.peer, **self.lunch, operation='create', summary='Обед',
+                                     events=self.events, **self.window('12:30', '13:10'))
+                reply = self.plan_reply(plan) if visible else None
+                source = dict(call, **self.window('15:00', '16:00')) if not visible else call
+                if case == 'elsewhere':
+                    source = dict(source, id='other', **self.window('15:00', '16:00'))
+                moved = dict(source, etag='c2') if case in ('etag', 'elsewhere') else changed
+                key = dict(telegram=self.peer, request='change', calendar='other' if case == 'other-calendar' else 'primary')
+                self.assertEqual(self.run_item('prepare', **key, operation='update', event=source,
+                                               start=moved['start'], end=moved['end'])['status'], 'ready')
+                if case != 'pending':
+                    outcome = dict(rejected=True) if case == 'rejected' else dict(event=moved)
+                    self.assertEqual(self.run_item('resolve', **key, **outcome)['status'],
+                                     'failed' if case == 'rejected' else 'verified')
+                result = self.reply(reply, 'advance', events=self.events) if reply else self.finalize(plan)
+                valid = case in ('rejected', 'elsewhere', 'other-calendar')
+                self.assertEqual(result['status'], 'ready' if valid else 'stale')
+                replay = self.reply(reply, 'advance', events=self.events) if reply else self.finalize(plan)
+                self.assertNotIn('fields', replay)
+
+    def test_single_conflict_cannot_survive_delayed_reply_restage_or_promotion(self):
+        call = dict(self.call, etag='c1')
+        meal = dict(operation='create', summary='Обед', **self.window('12:30', '13:10'))
+        for case in ('reply', 'restage', 'promote'):
+            with self.subTest(case=case):
+                self.db = self.root / f'conflict-single-{case}.sqlite'
+                reply = self.linked(**meal, conflicts=[call])
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute("UPDATE operations SET plan=json_remove(plan,'$.sourceOrder')")
+                if case == 'restage':
+                    self.run_item('stage', telegram=self.peer, **meal, events=[dict(call, etag='c2')])
+                else:
+                    move = self.prepare(request='later', event=call, minutes=-20)
+                    moved = dict(call, **move['fields'], etag='c2')
+                    self.assertEqual(self.run_item('resolve', request='later', event=moved)['status'], 'verified')
+                if case == 'promote':
+                    group = self.run_item('stage', **self.latest, telegram=self.peer, related=self.first, revision=0,
+                                          events=[call], operation='create', summary='Почта', **self.window('14:00', '15:00'))
+                    self.assertEqual(group['status'], 'stale')
+                self.assertNotIn('fields', self.reply(reply, conflicts=[call]))
+                self.assertEqual(self.run_item('status', telegram=self.peer)['status'], 'stale')
+
+    def test_only_latest_external_occurrence_affecting_unsettled_work_can_revoke_consent(self):
+        call = dict(self.call, recurringEventId='r', originalStartTime=self.call['start'])
+        for case in ('different-occurrence', 'moved-back-out', 'settled-only'):
+            with self.subTest(case=case):
+                self.db = self.root / f'other-{case}.sqlite'
+                old = dict(call, id='old', **self.window('12:10', '12:20'))
+                plan = self.telegram_plan(call, old)
+                reply = self.plan_reply(plan)
+                move = self.reply(reply, 'advance', events=self.events)
+                self.events[0] = dict(self.book, **move['fields'])
+                self.reply(reply, 'settle', related=self.first, event=self.events[0])
+                source = dict(call, originalStartTime=self.book['start'])
+                if case == 'moved-back-out':
+                    source = dict(call, id='other', **self.window('14:00', '15:00'))
+                elif case == 'settled-only':
+                    source = old
+                delta = {'different-occurrence': -20, 'moved-back-out': -80, 'settled-only': -5}[case]
+                later = self.prepare(request='later', event=source, scope='occurrence', minutes=delta)
+                moved = dict(source, **later['fields'], etag='c2')
+                self.assertEqual(self.run_item('resolve', request='later', event=moved)['status'], 'verified')
+                if case == 'moved-back-out':
+                    self.prepare(request='back', event=moved, scope='occurrence', minutes=-delta)
+                    self.assertEqual(self.run_item('resolve', request='back', event=source)['status'], 'verified')
+                self.assertEqual(self.reply(reply, 'advance', events=self.events)['write'], self.latest)
+
+    def test_current_non_reply_observation_after_settlement_revokes_only_changed_consent(self):
+        for case in ('target', 'conflict', 'same', 'stale-revision'):
+            with self.subTest(case=case):
+                self.db = self.root / f'observation-{case}.sqlite'
+                plan = self.telegram_plan(self.call)
+                reply = self.plan_reply(plan)
+                move = self.reply(reply, 'advance', events=self.events)
+                self.events[0] = dict(self.book, **move['fields'], etag='R2')
+                checked = self.reply(reply, 'settle', related=self.first, event=self.events[0])
+                fresh = self.events.copy()
+                if case == 'target':
+                    fresh[0] = self.book
+                elif case != 'same':
+                    fresh[1] = dict(self.call, etag='C2')
+                current = self.finalize(plan if case == 'stale-revision' else checked, events=fresh, at=104)
+                self.assertNotIn('fields', current)
+                invalid = case in ('target', 'conflict')
+                self.assertEqual(current['revision'], checked['revision'] + int(invalid))
+                result = self.reply(reply, 'advance', events=self.events, at=105)
+                self.assertEqual('fields' in result, not invalid)
+
+    def test_repeated_stage_rechecks_current_consent_without_reissuing(self):
+        for case in ('changed', 'same', 'old', 'foreign'):
+            with self.subTest(case=case):
+                self.db = self.root / f'repeat-{case}.sqlite'
+                self.events = [self.call]
+                self.anchor = dict(self.lunch, related=self.lunch, telegram=self.peer)
+                args = dict(self.lunch, telegram=self.peer, operation='create', summary='Обед',
+                            **self.window('12:30', '13:10'))
+                plan = self.run_item('stage', **args, events=self.events)
+                reply = self.plan_reply(plan)
+                if case == 'old':
+                    args['revision'] = 0
+                if case == 'foreign':
+                    args['telegram'] = dict(self.peer, account='foreign')
+                fresh = [dict(self.call, **self.window('12:40', '14:00'), etag='c2')]
+                repeat = self.run_item('stage', **args, events=self.events if case == 'same' else fresh)
+                self.assertNotIn('fields', repeat)
+                self.assertNotIn('question', repeat)
+                replay = self.reply(reply, 'advance', events=self.events)
+                self.assertEqual('fields' in replay, case != 'changed')
+                self.assertNotIn('fields', self.reply(reply, 'advance', events=self.events))
+
     def test_conflict_drift_during_unknown_revokes_consent_but_keeps_reply_readback(self):
         call = dict(self.call, etag='v1')
         reply = self.plan_reply(self.telegram_plan(call))

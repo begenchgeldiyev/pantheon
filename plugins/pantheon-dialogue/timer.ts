@@ -120,6 +120,8 @@ function confirmed(stdout: string, name: string, owner: string, deadline: number
     detail: 'commits to the destination conversation; sends one external notification',
   })) return false;
   const job = wrapped ? result.job : result;
+  // cronAddResultReadView puts the preview only on the outer result.
+  if (wrapped && job?.deliveryPreview !== undefined) return false;
   return typeof job?.id === 'string' && /^\S+$/.test(job.id) && job.name === 'main--' + name &&
     job.agentId === 'main' && job.enabled === true && job.deleteAfterRun === true && !job.reauthorizationRequired &&
     (job.sessionTarget === undefined || job.sessionTarget === 'isolated') && !job.error && !job.warning &&

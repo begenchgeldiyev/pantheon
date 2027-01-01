@@ -37,6 +37,10 @@ const job = {
   payload: { kind: 'command', argv: ['/bin/cat'], input: 'Время вышло!' },
   delivery: { mode: 'announce', channel: 'telegram', to: '123' },
 };
+const preview = {
+  label: 'announce -> telegram:123',
+  detail: 'commits to the destination conversation; sends one external notification',
+};
 let home: string, dir: string, marker: string;
 
 function source(id = 1): Origin {
@@ -200,10 +204,6 @@ test('mismatched or incomplete native jobs never confirm or retry', async () => 
 
 test.each(['raw', 'wrapped'])('a present delivery preview must resolve the owner announcement (%s job)', async shape => {
   const result = shape === 'wrapped' ? { created: true, job } : job;
-  const preview = {
-    label: 'announce -> telegram:123',
-    detail: 'commits to the destination conversation; sends one external notification',
-  };
   reply({ ...result, deliveryPreview: preview });
   let id = 1;
   expect(await run(id)).toBe(success);
@@ -218,6 +218,18 @@ test.each(['raw', 'wrapped'])('a present delivery preview must resolve the owner
     expect(await run(id)).toBeUndefined();
   }
   expect(calls()).toHaveLength(id);
+});
+
+test.each([
+  ['wrong recipient', { ...preview, label: 'announce -> telegram:321' }, undefined],
+  ['unavailable', { ...preview, detail: 'delivery preview unavailable: private diagnostic' }, undefined],
+  ['unavailable despite valid outer preview', { ...preview, detail: 'delivery preview unavailable: private diagnostic' }, preview],
+  ['matching owner', preview, undefined],
+])('a nested delivery preview on a wrapped job never confirms or retries (%s)', async (_, nested, outer) => {
+  reply({ created: true, job: { ...job, deliveryPreview: nested }, deliveryPreview: outer });
+  expect(await run()).toBe(uncertain);
+  expect(await freshProcess()).toBeNull();
+  expect(calls()).toHaveLength(1);
 });
 
 test('only an unambiguous creation result on a clean exit confirms a timer', async () => {

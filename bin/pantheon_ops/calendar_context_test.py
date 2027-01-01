@@ -771,6 +771,84 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.run_item('confirm', item='other')['status'], 'ready')
         self.assertEqual(self.run_item('confirm', request='other', item='mail')['status'], 'ready')
 
+    def test_separate_return_move_blocks_dependent_create_and_old_confirmation(self):
+        for mode in ('telegram', 'operator', 'legacy'):
+            with self.subTest(mode=mode):
+                self.db = self.root / f'return-{mode}.sqlite'
+                origin = dict(telegram=self.peer) if mode == 'telegram' else {}
+                move = self.prepare(**origin, event=self.reading, minutes=60)
+                moved = dict(self.reading, **move['fields'])
+                self.run_item('resolve', **origin, event=moved)
+                proposal = self.prepare_mail(**origin, ask=True, conflicts=[])
+                if mode == 'telegram':
+                    self.assertEqual(self.bind(proposal, item='mail'), {'status': 'bound'})
+                    reply = dict(self.peer, replyTo='20', question=proposal['question'])
+                if mode == 'legacy':
+                    with closing(sqlite3.connect(self.db)) as db, db:
+                        db.execute("UPDATE operations SET plan=json_remove(plan,'$.dependsOn') WHERE item='mail'")
+
+                def confirm():
+                    if mode == 'telegram':
+                        return self.reply(reply, at=100, conflicts=[])
+                    return self.run_item('confirm', item='mail')
+
+                back = self.run_item('stage', **origin, **self.latest, events=[moved], operation='update',
+                                     event=moved, change='move', minutes=-60)
+                write = self.run_item('advance', **origin, **self.latest, related=self.latest,
+                                      revision=back['revision'], events=[moved])
+                self.assertEqual(write['status'], 'ready')
+                self.assertNotIn('fields', confirm())
+                self.assertNotIn('fields', self.prepare_mail(**origin, item='new', summary='Сверка'))
+                done = self.run_item('settle', **origin, **self.latest, related=self.latest, event=self.reading)
+                self.assertEqual(done['status'], 'verified')
+                self.assertNotIn('fields', confirm())
+                self.assertNotIn('fields', self.prepare_mail(**origin, item='new', summary='Сверка'))
+                self.assertEqual(self.run_item('status', **origin)['status'], 'verified')
+
+    def test_dependency_uses_latest_verified_occurrence_and_ignores_rejected_returns(self):
+        event = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'])
+        first = self.prepare(event=event, scope='occurrence', minutes=60)
+        moved = dict(event, **first['fields'])
+        self.run_item('resolve', event=moved)
+        self.assertEqual(self.prepare_mail(ask=True)['status'], 'confirm')
+        undo = self.prepare(request='return', event=moved, scope='occurrence', minutes=-60)
+        self.assertEqual(undo['status'], 'ready')
+        self.assertNotIn('fields', self.run_item('confirm', item='mail'))
+        self.run_item('resolve', request='return', rejected=True)
+        other = dict(moved, recurringEventId='other')
+        self.assertEqual(self.prepare(request='other', event=other, scope='occurrence', minutes=-60)['status'], 'ready')
+        self.assertEqual(self.run_item('confirm', item='mail')['status'], 'ready')
+
+    def test_dependency_uses_verification_order_when_staging_order_differs(self):
+        returned = self.window('15:00', '16:00')
+        moved = dict(self.reading, **self.window('16:00', '17:00'))
+        # Stage the return first, then issue and verify it after the freeing
+        # move. All timestamps are identical and the pending row is older.
+        back = self.run_item('stage', **self.latest, events=[moved], operation='update', event=moved, **returned)
+        self.verify_move()
+        self.assertEqual(self.prepare_mail(ask=True)['status'], 'confirm')
+        write = self.run_item('advance', **self.latest, related=self.latest, revision=back['revision'], events=[moved])
+        self.assertEqual(self.settle(write, event=self.reading)['status'], 'verified')
+        self.assertNotIn('fields', self.run_item('confirm', item='mail'))
+        self.verify_move(item='again', minutes=120)
+        self.assertEqual(self.run_item('confirm', item='mail')['status'], 'ready')
+
+    def test_rejected_cross_date_correction_reports_each_date(self):
+        for origin in ({}, dict(telegram=self.peer)):
+            with self.subTest(origin=origin):
+                self.db = self.root / f'dates-{bool(origin)}.sqlite'
+                move = self.prepare(**origin, event=self.book, change='shorten', minutes=30)
+                moved = dict(self.book, **move['fields'])
+                self.run_item('resolve', **origin, event=moved)
+                edit = self.run_item('stage', **origin, **self.latest, replaces=self.first, revision=0,
+                                     operation='update', event=moved, events=[moved],
+                                     start='2026-12-20T15:00:00+07:00', end='2026-12-20T16:00:00+07:00')
+                write = self.run_item('advance', **origin, **self.latest, related=self.latest,
+                                      revision=edit['revision'], events=[moved])
+                failed = self.run_item('settle', **origin, **self.latest, related=write['write'], rejected=True)
+                self.assertIn('Проверено — Чтение 19.12.2026 12:00–12:30', failed['summary'])
+                self.assertIn('Отклонено — Чтение 20.12.2026 15:00–16:00', failed['summary'])
+
     def test_lost_create_holds_correction_until_marker_readback(self):
         pair = self.stage_pair()
         first = self.advance(pair)
@@ -1592,9 +1670,13 @@ class CalendarTest(unittest.TestCase):
                     self.assertEqual(self.run_item('resolve', request=request, event={**moved, **change}), unknown)
                     self.assertEqual(self.prepare_mail(request=request)['status'], 'skipped')
                 self.assertEqual(self.run_item('resolve', request=request, event=moved), {'status': 'verified'})
-                self.assertEqual(self.prepare_mail(request=request)['status'], 'ready')
+                if request == 'confirm':
+                    # The other legacy receipt for this same occurrence is still uncertain.
+                    self.assertEqual(self.prepare_mail(request=request)['status'], 'skipped')
                 self.assertNotIn('fields', self.run_item('confirm', request=request, revision=1))
-                self.assertNotIn('fields', self.prepare_mail(request=request))
+        for request in ('confirm', 'unknown'):
+            self.assertEqual(self.prepare_mail(request=request)['status'], 'ready')
+            self.assertNotIn('fields', self.prepare_mail(request=request))
 
     def test_legacy_recurring_readback_binds_marker_to_reconciled_occurrence(self):
         fields = self.legacy_recurring_plans('unknown')
@@ -2186,6 +2268,60 @@ class CalendarTest(unittest.TestCase):
         self.assertNotIn('target', self.reply(old, 'context'))
         self.assertNotIn('fields', self.run_item('advance', **self.lunch, related=self.first,
                                                   revision=group['revision'], events=[self.book], approved=True))
+
+    def test_failed_promotion_invalidates_only_current_pending_single(self):
+        source = dict(self.book, etag='v1')
+        for index, changed in enumerate((dict(etag='v2'), dict(status='cancelled'), dict(summary='Другое'))):
+            with self.subTest(changed=changed):
+                self.db = self.root / f'promotion-{index}.sqlite'
+                reply = self.linked(event=source, change='shorten', minutes=30)
+                args = dict(self.lunch, telegram=self.peer, related=self.first, operation='create',
+                            summary='Обед', events=[dict(source, **changed)], **self.window('12:30', '13:00'))
+                self.run_item('stage', **args, revision=1)
+                self.assertEqual(self.reply(reply, 'context')['status'], 'confirm')
+                self.assertEqual(self.run_item('stage', **args, revision=0)['status'], 'stale')
+                self.assertEqual(self.run_item('status', telegram=self.peer)['status'], 'stale')
+                self.assertNotIn('fields', self.reply(reply, event=source, conflicts=[]))
+
+    def test_conflict_drift_during_unknown_revokes_consent_but_keeps_reply_readback(self):
+        call = dict(self.call, etag='v1')
+        reply = self.plan_reply(self.telegram_plan(call))
+        move = self.reply(reply, 'advance', events=self.events)
+        changed = self.reply(reply, 'advance', events=[self.book, dict(call, etag='v2')])
+        self.assertEqual(changed['write'], move['write'])
+        self.assertEqual(changed['lookup'], {'eventId': self.book['id']})
+        self.assertNotIn('fields', self.reply(reply, 'advance', events=self.events))
+        timeout = self.reply(reply, 'settle', related=move['write'], error='timeout')
+        self.assertEqual(timeout['lookup'], changed['lookup'])
+        self.events[0] = dict(self.book, **move['fields'])
+        checked = self.reply(reply, 'settle', related=move['write'], event=self.events[0])
+        self.assertIn('Проверено — Чтение 12:00–12:30', checked['summary'])
+        self.assertEqual(self.run_item('status', telegram=self.peer)['status'], 'verified')
+        self.assertNotIn('fields', self.reply(reply, 'advance', events=self.events))
+        self.assertNotIn('fields', self.finalize(checked, at=104))
+
+    def test_linked_classified_create_accepts_exact_long_rendered_summary(self):
+        title = 'А' * 256
+        args = dict(telegram=self.peer, operation='create', events=[], override=self.work, requireLabel=True,
+                    **self.window('12:00', '12:30'))
+        with self.assertRaises(ValueError):
+            self.run_item('stage', **args, summary=title + 'Б')
+        first = self.run_item('stage', **args, summary=title)
+        anchor = dict(self.lunch, telegram=self.peer)
+        pair = self.run_item('stage', **anchor, related=self.first, revision=first['revision'], events=[],
+                             operation='create', summary='Обед', **self.window('12:30', '13:00'))
+        write = self.run_item('advance', **anchor, related=self.lunch, revision=pair['revision'], events=[])
+        actual = dict(write['fields'], id='one')
+        self.assertEqual(actual['summary'], '[work] ' + title)
+        check = dict(anchor, related=write['write'], requireLabel=True)
+        wrong = self.run_item('settle', **check, event=dict(actual, summary=actual['summary'].lower()))
+        self.assertEqual(wrong['summaryStatus'], 'unknown')
+        pending = self.run_item('settle', **check, event=actual, readbackToken='token')
+        self.assertEqual(pending['labelStatus'], 'unknown')
+        done = self.run_item('settle', **check, event=actual, readbackToken='token', verifiedLabel='work')
+        self.assertEqual(done['labelStatus'], 'verified')
+        next_write = self.run_item('advance', **anchor, related=self.lunch, revision=done['revision'], events=[actual])
+        self.assertEqual(next_write['write'], self.lunch)
 
     def test_pre_group_telegram_question_and_issued_write_survive_upgrade(self):
         question = self.linked(event=self.book, change='shorten', minutes=30)

@@ -431,6 +431,72 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertEqual(self.call(61, **dependent)['status'], 'ready')
         self.assertNotIn('fields', self.call(61, **dependent))
 
+    def test_dependent_reply_cannot_reuse_a_slot_after_a_separate_return_move(self):
+        body = 'Перенеси «Чтение» на 16:00 и добавь «Обед» в 15:00'
+        for request, state in [(1, 'unknown'), (4, 'verified')]:
+            with self.subTest(state=state):
+                book = dict(id=f'book-{request}', summary='Чтение', start='2026-12-24T15:00:00+07:00',
+                            end='2026-12-24T16:00:00+07:00')
+                move = self.call(request, body=body, item='move', action='prepare', operation='update',
+                                 event=book, change='move', minutes=60)
+                moved = {**book, **move['fields']}
+                verified = self.call(request, body=body, item='move', action='resolve', event=moved)
+                self.assertEqual(verified['status'], 'verified')
+                proposal = self.call(request, body=body, item='meal', action='prepare', operation='create',
+                                     summary='Обед', start=book['start'], end=book['end'], dependsOn='move',
+                                     ask=True, conflicts=[])
+                self.assertEqual(proposal['questionStatus'], 'accepted')
+                undo = dict(body='Перенеси «Чтение» на 15:00', item='undo')
+                back = self.call(request + 1, **undo, action='stage', operation='update', event=moved,
+                                 change='move', minutes=-60, events=[moved])
+                ref = dict(request=str(request + 1), item='undo')
+                write = self.call(request + 1, **undo, action='advance', related=ref,
+                                  revision=back['revision'], events=[moved])
+                self.assertEqual(write['write'], ref)
+                if state == 'verified':
+                    settled = self.call(request + 1, **undo, action='settle', related=ref, event=book)
+                    self.assertEqual(settled['status'], 'verified')
+                replay = self.call(request + 2, body='Да', reply=proposal['question'], action='confirm', conflicts=[])
+                self.assertEqual(replay['status'], 'skipped')
+                self.assertNotIn('fields', replay)
+                self.assertEqual(self.call(request, body=body, item='move', action='status'), verified)
+
+    def test_failed_link_invalidates_the_original_single_question(self):
+        for index, change in enumerate([dict(etag='v2'), dict(status='cancelled'), dict(summary='Другое')]):
+            with self.subTest(change=change):
+                request = 1 + 3 * index
+                book = dict(id=f'book-{index}', summary='Чтение', etag='v1', start=CREATE['end'],
+                            end='2026-12-24T13:00:00+07:00')
+                half = '2026-12-24T12:30:00+07:00'
+                proposal = self.call(request, body='Сократи «Чтение» до 12:30', item='cut', action='prepare',
+                                     operation='update', event=book, start=book['start'], end=half,
+                                     ask=True, conflicts=[])
+                self.assertEqual(proposal['questionStatus'], 'accepted')
+                stale = self.call(request + 1, body='с 1230до1300 обед', item='lunch', action='stage',
+                                  operation='create', summary='Обед', start=half, end=book['end'],
+                                  related=dict(request=str(request), item='cut'), revision=0, events=[dict(book, **change)])
+                self.assertEqual(stale['status'], 'stale')
+                replay = self.call(request + 2, body='Да', reply=proposal['question'], action='confirm',
+                                   event=book, conflicts=[])
+                self.assertNotEqual(replay.get('status'), 'ready')
+                self.assertNotIn('fields', replay)
+
+    def test_rejected_cross_date_correction_keeps_the_verified_date(self):
+        book = dict(id='book', summary='Чтение', start='2026-12-19T12:00:00+07:00', end='2026-12-19T13:00:00+07:00')
+        cut = self.call(1, body='Чтение до 1230', action='prepare', operation='update',
+                        event=book, start=book['start'], end='2026-12-19T12:30:00+07:00')
+        short = {**book, **cut['fields']}
+        self.assertEqual(self.call(1, body='Чтение до 1230', action='resolve', event=short)['status'], 'verified')
+        body = 'Перенеси «Чтение» на 20 декабря с 15:00 до 16:00'
+        plan = self.call(2, body=body, action='stage', operation='update', event=short, events=[short],
+                         replaces=dict(request='1', item='one'), revision=0,
+                         start='2026-12-20T15:00:00+07:00', end='2026-12-20T16:00:00+07:00')
+        write = self.call(2, body=body, action='advance', related=dict(request='2', item='one'),
+                          revision=plan['revision'], events=[short])
+        failed = self.call(2, body=body, action='settle', related=write['write'], rejected=True)
+        self.assertIn('Проверено — Чтение 19.12.2026 12:00–12:30', failed['summary'])
+        self.assertIn('Отклонено — Чтение 20.12.2026 15:00–16:00', failed['summary'])
+
     def test_unrelated_turn_cannot_settle_an_unknown_reading_update(self):
         group = self.stage_conflicting_correction()
         sources = [(72, 'random', 'нет, обед до 1310'), (73, 'other', 'Добавь «Ужин» на 18:00'),
@@ -536,6 +602,45 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertEqual((done['item'], done['status']), ('extend', 'verified'))
         self.assertIn('12:30–13:10', done['summary'])
         self.assertNotIn('fields', self.call(4, **answer, action='advance', events=[moved, meeting, meal]))
+
+    def test_changed_conflict_while_reading_is_unknown_revokes_only_remaining_consent(self):
+        finalize = self.stage_conflicting_correction()
+        book, meeting = finalize['events']
+        answer = dict(body='Да', reply=self.call(3, **finalize)['question'])
+        first = self.call(4, **answer, action='advance', events=[book, meeting])
+        changed = self.call(4, **answer, action='advance', events=[book, dict(meeting, etag='v2')])
+        self.assertNotIn('fields', changed)
+        self.assertEqual((changed['status'], changed['write'], changed['lookup']),
+                         ('unknown', first['write'], {'eventId': book['id']}))
+        moved = {**book, **first['fields'], 'etag': 'book-v2'}
+        settled = self.call(4, **answer, action='settle', related=first['write'], event=moved)
+        self.assertIn('Проверено — Чтение 12:00–12:30', settled['summary'])
+        replay = self.call(4, **answer, action='advance', events=[moved, meeting])
+        self.assertNotEqual(replay.get('status'), 'ready')
+        self.assertNotIn('fields', replay)
+        self.assertNotIn('question', replay)
+
+    def test_classified_title_at_input_limit_can_be_verified_and_release_lunch(self):
+        title = 'А' * 256
+        create = dict(CREATE, action='stage', events=[], override=WORK)
+        invalid = self.call(1, body=f'Добавь «{title}А» в 11:00', **dict(create, summary=title + 'А'))
+        self.assertNotIn(invalid.get('status'), ('staged', 'confirm', 'ready'))
+        work = self.call(2, body=f'Добавь «{title}» в 11:00', **dict(create, summary=title))
+        lunch = dict(body='Добавь «Обед» в 12:00', item='lunch')
+        pair = self.call(3, **lunch, action='stage', operation='create', summary='Обед', events=[],
+                         start=CREATE['end'], end='2026-12-24T13:00:00+07:00',
+                         related=dict(request='2', item='one'), revision=work['revision'])
+        advance = dict(lunch, action='advance', related=dict(request='3', item='lunch'))
+        first = self.call(3, **advance, revision=pair['revision'], events=[])
+        event = dict(first['fields'], id='work')
+        self.assertEqual(event['summary'], '[work] ' + title)
+        settle = dict(lunch, action='settle', related=first['write'])
+        partial = self.call(3, **settle, event=dict(event, summary=event['summary'][:256]))
+        self.assertEqual(partial['status'], 'unknown')
+        checked = self.call(3, **settle, event=event)
+        self.assertEqual((checked['status'], checked.get('labelStatus')), ('staged', 'verified'))
+        second = self.call(3, **advance, revision=checked['revision'], events=[event])
+        self.assertEqual((second['status'], second['write']), ('ready', advance['related']))
 
     def test_linked_settle_checks_label_before_releasing_slot(self):
         self.call(1, action='remember', project=CREATE['project'], classification=WORK)

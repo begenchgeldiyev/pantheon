@@ -463,6 +463,10 @@ def partial_evidence(plan, event):
 def record_event(db, scope, plan, event):
     event_id = event['id']
     plan['fields']['eventId'] = event_id
+    # Verified receipts are permanent. Their order can differ from staging
+    # order, and several writes can settle in the same second.
+    plan['verifiedOrder'] = db.execute("""SELECT count(*) + 1 FROM operations
+                                        WHERE owner=? AND calendar=? AND status='verified'""", scope).fetchone()[0]
     plan.pop('readbackId', None)
     plan.pop('evidence', None)
     identity = (*scope, event_id, plan.get('series') or '')
@@ -630,6 +634,20 @@ def dependency_error(db, key, item, *, reserve=False):
     if (instant(moved['start']) < instant(original['end'])
             and instant(original['start']) < instant(moved['end'])):
         return 'slot_not_freed'
+    # A separate request can move the same occurrence back, without ever
+    # linking to this receipt. Check the latest readback and any pending write.
+    if pending_change(db, key[:2], plan, item, granting=True, linked=True):
+        return 'unverified_dependency'
+    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
+                         AND json_extract(plan, '$.fields.eventId')=?
+                         ORDER BY json_extract(plan, '$.verifiedOrder') DESC, rowid DESC""",
+                      (*key[:2], moved['eventId']))
+    for encoded, in rows:
+        latest = json.loads(encoded)
+        if same_target(plan, latest):
+            if latest['operation'] == 'update' and overlap(original, latest['fields']):
+                return 'slot_not_freed'
+            break
     return None
 
 
@@ -701,16 +719,23 @@ class Group:
         # Only called after checking the supplied revision. A late reply must
         # never revoke consent for a newer plan.
         if self.id is None:
+            # A single proposal is only staged in memory until promotion.
+            if self.members:
+                db.execute(f"UPDATE operations SET status='stale' WHERE {KEY} AND status='confirm'",
+                           self.members[0].key)
             return {'status': 'stale'}
         pending = next((m for m in self.members if m.status == 'staged'), None)
         if pending:
-            if self.approved and not self.pending_conflicts(self.conflicts):
+            in_flight = any(m.status == 'unknown' for m in self.members)
+            if self.approved and (in_flight or not self.pending_conflicts(self.conflicts)):
                 # The original consent may have been requested by a now
                 # verified member. Reconfirm this interrupted plan once.
                 pending.plan['ask'] = True
                 db.execute(f'UPDATE operations SET plan=? WHERE {KEY}', (json.dumps(pending.plan), *pending.key))
             self.approved = False
-            self.save(db)
+            # Keep the bound Reply usable for lookup and settlement only.
+            # Once the outstanding write settles its progress stops here.
+            self.save(db, progress=in_flight)
         return self.response(now, 'stale')
 
     def pending_conflicts(self, encoded):
@@ -736,18 +761,17 @@ class Group:
             state = 'staged'
         labels = {'staged': 'В плане', 'unknown': 'Не проверено', 'failed': 'Отклонено',
                   'verified': 'Проверено'}
-        parts = []
-        display = group_times
-        if any(m.plan.get('telegramAccount') for m in self.members):
-            days = {instant(m.fields[k]).date() for m in self.members for k in ('start', 'end')}
-            if len(days) == 1:
-                parts.append(next(iter(days)).strftime('%d.%m.%Y'))
-            else:
-                display = times
+        entries = []
         for m in self.members:
             if m.status == 'failed' and 'previousVerifiedTitle' in m.plan:
-                parts.append(f"Проверено — {m.plan['previousVerifiedTitle']} {display(m.plan['original'])}")
-            parts.append(f'{labels[m.status]} — {m.title} {display(m.fields)}')
+                entries.append(('Проверено', m.plan['previousVerifiedTitle'], m.plan['original']))
+            entries.append((labels[m.status], m.title, m.fields))
+        days = {instant(window[k]).date() for _, _, window in entries for k in ('start', 'end')}
+        display = times if len(days) > 1 else group_times
+        parts = []
+        if len(days) == 1 and any(m.plan.get('telegramAccount') for m in self.members):
+            parts.append(next(iter(days)).strftime('%d.%m.%Y'))
+        parts.extend(f'{label} — {title} {display(window)}' for label, title, window in entries)
         if state == 'confirm':
             for _, other, window in conflicts:
                 name = other[1].get('summary') if isinstance(other, list) else None
@@ -943,7 +967,7 @@ def linked_request(db, key, item, now, existing):
                 member.status = status
                 member.touched = now
                 if group.id is not None:
-                    group.save(db, progress=True)
+                    group.save(db, progress=group.approved)
             if 'summary' in result:
                 result['summaryStatus'] = result.pop('summary')
             # A failed historical check affects only the evidence for this call.
@@ -978,7 +1002,7 @@ def stage(db, group, member, key, item, now):
     account = item.get('telegram', {}).get('account')
     # Check the approved targets before preparation can ask for clarification
     # or refuse a replacement. Only a current revision reaches this point.
-    if (group.approved or account) and any(m.status == 'staged' for m in group.members):
+    if (group.approved or account or group.id is None) and any(m.status == 'staged' for m in group.members):
         current = snapshot_conflicts(db, group.members, item.get('events'))
         claimed = account and db.execute('''SELECT 1 FROM calendar_group_questions
                                             WHERE group_id=? AND progress=?''', (group.id, group.revision)).fetchone()
@@ -1134,6 +1158,11 @@ def advance(db, group, item, now):
     # Consume exactly one permission. A changed conflict invalidates the shown
     # revision, including when approved was supplied on this very call.
     answer = group.response(now)
+    if answer['status'] == 'unknown' and group.approved and any(m.status == 'staged' for m in group.members):
+        conflicts = snapshot_conflicts(db, group.members, item.get('events'))
+        if conflicts is None or group.pending_conflicts(conflicts) != group.pending_conflicts(group.conflicts):
+            group.stale_target(db, now)
+            return group.response(now)
     if group.id is None or answer['status'] not in ('staged', 'confirm'):
         return answer
     telegram = item.get('telegram')
@@ -1175,7 +1204,11 @@ def advance(db, group, item, now):
 def event_evidence(event):
     if event.get('status') == 'cancelled' or event.get('recurrence'):
         raise ValueError('inactive or ambiguous event')
-    snapshot = {'id': identifier(event['id']), 'summary': identifier(event['summary']), **interval(event)}
+    # A provider summary includes any category prefix added to the input title.
+    summary = event['summary']
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError('missing event summary')
+    snapshot = {'id': identifier(event['id']), 'summary': summary, **interval(event)}
     for field in ('etag', 'recurringEventId', 'colorId', 'status'):
         if field in event:
             snapshot[field] = identifier(event[field])
@@ -1484,7 +1517,7 @@ def handle_operation(db, key, item, now):
         if status == 'unknown' and result['status'] != 'unknown':
             group, _ = find_group(db, key)
             if group and group.id is not None:
-                group.save(db, progress=True)
+                group.save(db, progress=group.approved)
         return result
     if action == 'followup':
         if fresh and status == 'confirm' and plan['operation'] == 'update' and item.get('correction') is True:

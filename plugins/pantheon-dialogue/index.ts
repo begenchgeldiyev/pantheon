@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugin-sdk/plugin-entry';
 import { Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
+import { answerLimits, parseLimits } from './limits.ts';
 import { hasTimerMarker, reserveTimer, scheduleTimer, timerSeconds } from './timer.ts';
 import { formatVoice, voiceCommand, type Reply, type Selection, type Speech } from './voice.ts';
 
@@ -16,8 +17,6 @@ const route = 'agent:zeus:main';
 // Native normalization interprets silence tokens before the reply hook runs.
 // Keep selected words out of that path and leave a safe notice if the hook is absent.
 const formatUnavailable = 'Не удалось подготовить ответ в выбранном формате.';
-const unavailable = 'Лимиты сейчас недоступны.';
-const commands = new Set(['лимиты', 'лимиьы', 'лимиы', 'kbvbns', '/limits']);
 type Context = { senderId?: string; sessionKey?: string; messageId?: string; accountId?: string;
   conversationId?: string; channelId?: string };
 type Message = Context & { content: string; channel?: string; isGroup?: boolean; body?: string; [origin]?:Origin };
@@ -49,33 +48,10 @@ function ownerChat() {
 
 async function limits() {
   const { stdout } = await promisify(execFile)(homedir() + '/bin/ai-limits', [], {
+    env: { ...process.env, LIMITS_TZ: 'Asia/Tomsk' },
     timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 16384, encoding: 'utf8',
   });
   return stdout;
-}
-
-// Reconstruct only report lines. The helper also prints provider diagnostics.
-function formatLimits(raw: string) {
-  const lines = raw.trim().split(/\r?\n/);
-  const time = lines.shift()?.match(/^\*\*Осталось лимитов · ((?:[01]\d|2[0-3]):[0-5]\d)\*\*$/)?.[1];
-  if (!time) return unavailable;
-  const output = [`Лимиты · ${time}`];
-  let quota = false;
-  let resets = false;
-  for (const line of lines) {
-    if (!line || /^[—─-]+$/.test(line)) continue;
-    if (/^\*\*[\p{L}\d ._()+/-]{1,72}\*\*$/u.test(line)) {
-      resets = line === '**Сбросы**';
-      output.push(line);
-    } else if (resets && /^[\p{L}\d ._()+/-]{1,72} — \d+$/u.test(line)) output.push(line);
-    else if (line.startsWith('Недоступно · ')) output.push('Недоступно');
-    else if (/^[\p{L}\d ._·()+/-]{1,72} — осталось (?:100|\d{1,2})%(?: · сброс (?:в \d\d:\d\d|[а-я]{2} \d{1,2} [а-я]{3,10}))?$/u.test(line)) {
-      output.push(line);
-      quota = true;
-    } else return unavailable;
-  }
-  const text = output.join('\n');
-  return quota && text.length <= 3800 ? text : unavailable;
 }
 
 export class Dialogue {
@@ -152,7 +128,9 @@ export class Dialogue {
     const raw = trusted && originalCommand(source.message, owner, source.transcript);
     const standalone = trusted && standaloneTimerSource(source.message);
     const seconds = standalone && typeof raw === 'string' ? timerSeconds(raw) : undefined;
-    if (this.notes?.accepts(command)) {
+    // The first message after expiry still belongs to Notes for its one-time notice.
+    const forNotes = this.notes?.accepts(command);
+    if (forNotes) {
       // Check the voice envelope even without a transcript. The placeholder is never parsed as a command.
       const voiceNote = standalone && source.message.voice && originalCommand(source.message, owner, 'voice');
       if (trusted && (voiceNote || seconds !== undefined)) {
@@ -184,13 +162,12 @@ export class Dialogue {
         return text && current() ? { handled: true, text } : { handled: true };
       }
     }
-    const quota = commands.has(command) && !this.notes?.collecting();
-    if (!quota && !this.notes?.accepts(command)) return;
+    const quota = forNotes ? undefined : parseLimits(event.content);
+    if (!quota && !forNotes) return;
     this.remember(key);
-    let text: string | undefined;
-    if (quota) {
-      try { text = formatLimits(await this.read()); } catch { text = unavailable; }
-    } else text = await this.notes?.capture(command, event.content, event.body);
+    const text = quota
+      ? await answerLimits(quota, this.read)
+      : await this.notes?.capture(command, event.content, event.body);
     if (!text) return { handled: true };
     return owner === this.identity() ? { handled: true, text } : { handled: true };
   }

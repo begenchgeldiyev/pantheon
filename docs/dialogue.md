@@ -351,10 +351,9 @@ Collection refuses to start on the configured portfolio account or its additiona
 accounts when `verifiedIsolation` is active. Keep portfolio isolation intact;
 use a separately reviewed unfiltered deployment for notes. Limits remain available.
 
-- `Лимиты` or `/limits` runs the operator's fixed `~/bin/ai-limits` with no
-  arguments. Verify its Russian report format and `LIMITS_TZ=Asia/Tomsk`.
-  A 15-second timeout, malformed output or an unavailable helper produces a
-  short notice. Mixed requests follow normal routing.
+- `Лимиты`, `Лиммиты`, `/limits` and «Какие у меня лимиты?» request a
+  [limits report](#subscription-limits). Mixed instructions and questions
+  about purchase limits follow normal routing.
 - `Собирай заметки` starts a draft. Send text or individual uncaptioned voice
   notes with Telegram preflight transcription configured. Use separate text
   messages for `Готово` and `Отмена`. During capture even `Лимиты` is note text.
@@ -362,6 +361,79 @@ use a separately reviewed unfiltered deployment for notes. Limits remain availab
   up to 100 fragments / 16,000 serialized characters. If summary generation
   fails, retry `Готово`. The plugin stores drafts only in memory; cancellation,
   restart and 30 idle minutes discard them. Normal channel retention still applies.
+
+### Subscription limits
+
+Use the owner's private Telegram conversation with Zeus. These shortcuts
+work with or without [profile controls](vision-profiles.md). They are
+unavailable in shared chats. Try three separate messages outside note capture.
+
+1. «Какие у меня лимиты?» requests the overview. With profile controls it
+   shows tracked subscriptions, active markers, available reset counts and
+   notices about newly discovered connections. Long reports show the time
+   zone once in the heading. If the reply still exceeds 3,800 characters,
+   Zeus stops after a complete line and adds a shortening notice. Ask about
+   one subscription for more detail.
+2. «А недельный у подписки А во сколько сбросится?» selects just the weekly
+   period for А. Use the display name, even when the inventory maps it to a
+   different helper label via `quotaName`.
+3. «Цифра выглядит неверно, перепроверь только А» requests another report
+   and shows only А. A helper invocation alone cannot confirm a fresh reading.
+
+In either follow-up, two capitalized Latin words and an optional version
+can go unquoted, as in `GPT Team` or `GPT Team 2.0`. Quote other multiword
+names, as in `Перепроверь только «Мой план»`. Quote names with an internal
+`+`, such as `«A+B»`. A trailing `+` needs no quotes (`GPT+`). Without
+profile controls, quote slash-separated names too, as in
+`Недельный лимит у «GPT/Team 2.0»`.
+
+Each accepted request runs the operator's fixed `~/bin/ai-limits` once with
+`LIMITS_TZ=Asia/Tomsk`, no arguments, a 15-second timeout and a 16,384-byte
+output limit. The plugin filters the aggregate locally. No message text
+goes to a shell or to the helper. Ambiguous names, duplicate report blocks,
+missing periods and helper failures leave the affected readings unconfirmed.
+The overview can still show a unique reset count when the quota is unavailable.
+Legacy rows keep a valid reset even when the percentage is unknown, and a
+valid percentage even when the reset is unknown. Later periods remain readable.
+
+Profile controls remember each connection's latest display name and any
+distinct helper label in the private profile file. Both names still count
+when checking for ambiguity, even if a hidden or untracked connection
+disappears. Only missing tracked connections get a notice. Without a saved
+helper label, the display name serves as the label.
+Keep credentials and connection details out of report labels and diagnostics.
+
+The helper can return the existing Russian report or a version 1 JSON object
+on stdout. For example, this reading and its reset fall on different dates
+in Tomsk.
+
+```json
+{
+  "version": 1,
+  "subscriptions": [{
+    "name": "А",
+    "periods": [{
+      "period": "Неделя", "remaining": 72,
+      "reset": "2026-12-10T19:45:00Z",
+      "observedAt": "2026-12-10T16:45:00Z", "source": "fresh"
+    }],
+    "resets": 2
+  }]
+}
+```
+
+`remaining` is a percentage. Supply exact instants with `Z` or an explicit
+UTC offset. Here the observation was at `10.12.2026 23:45 Asia/Tomsk` and
+the reset is at `11.12.2026 02:45 Asia/Tomsk`. A date-only `reset`
+(`YYYY-MM-DD`) or a legacy «сброс чт 10 дек» carries «точного времени нет».
+A legacy «сброс в 01:23» has no known date. Omit unknown timestamps.
+Neither the legacy report clock nor the time of formatting supplies a
+missing `observedAt`.
+
+Set `source` per period to `fresh` for a new reading, `cached` for a cached
+value or `failed` when verification failed. Missing or unrecognized provenance
+and legacy reports leave freshness unknown. The reply shows the available
+evidence without forwarding provider diagnostics.
 
 ### Short timers
 

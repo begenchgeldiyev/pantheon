@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual, promisify } from 'node:util';
+import { answerLimits, parseLimits, quotaLabel, type LimitsQuery } from './limits.ts';
 
 const agents = { zeus:'Зевс', main:'Гермес', seneca:'Сенека' };
 type Agent = keyof typeof agents;
@@ -30,6 +31,7 @@ type Decision = { id:string; generation:string; prompt:string; expires:number; s
 type State = { version:1; revision:number; profiles:Record<Agent,Profile>; blocked?:boolean; switching?:boolean;
   shared?:{mode:'common'|'individual';primary:Profile;reserves:Profile[];paused:boolean;calendarEnabled:boolean};
   labels?:Record<string,string>;
+  quotaLabels?:Record<string,string>;
   removing?:Pick<Profile,'connectionId'|'generation'>;
   tracking:Record<string,'tracked'|'hidden'|'stopped'|'ignored'>; pending:Record<string,Decision>; seen:string[] };
 type Adapter = (op:'verify'|'remove', subject:Partial<Profile>)=>Promise<boolean>;
@@ -84,27 +86,31 @@ function validate(rows:Connection[]) {
   return rows;
 }
 
-function report(s:State,rows:Connection[],raw:string) {
-  const blocks=new Map<string,string[]>(), resets=new Map<string,string>();
-  let name='';
-  for (const line of raw.split(/\r?\n/)) {
-    const header=line.match(/^\*\*(.+)\*\*$/)?.[1];
-    if (header) { name=header; blocks.set(name,[]); continue; }
-    const reset=line.match(/^(.{1,72}) — (\d{1,5})$/);
-    if (name==='Сбросы' && reset) resets.set(reset[1],reset[2]);
-    else if (/^[\p{L}\d ._·()+/-]{1,72} — осталось (?:100|\d{1,2})%(?: · сброс (?:в \d\d:\d\d|[а-я]{2} \d{1,2} [а-я]{3,10}))?$/u.test(line)) blocks.get(name)?.push(line);
-  }
-  const time=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit',timeZone:'Asia/Tomsk'}).format();
-  const lines=[`Лимиты · ${time} Томск`], counts:string[]=[];
-  for (const r of rows.filter(r=>s.tracking[r.id]==='tracked')) {
-    const key=r.quotaName??r.name;
-    const unique=rows.filter(x=>(x.quotaName??x.name)===key).length===1;
-    const quotas=unique && blocks.get(key);
-    lines.push(`${r.name}${usage(s,r.id).length?' · активна':''}`, ...((quotas && quotas.length)?quotas:['Недоступно']));
-    if (unique && resets.has(key)) counts.push(`${r.name} — ${resets.get(key)}`);
-  }
-  if(counts.length) lines.push('Сбросы',...counts);
+function missingIds(known:Record<string,string>,rows:Connection[]) {
+  const present=new Set(rows.map(r=>r.id));
+  return Object.keys(known).filter(id=>!present.has(id));
+}
+
+function connectionNotices(s:State,rows:Connection[]) {
+  const lines=missingIds(s.tracking,rows).filter(id=>s.tracking[id]==='tracked')
+    .map(id=>`${s.labels?.[id]??'Подписка'} · подключение недоступно`);
+  for(const r of rows) if(!s.tracking[r.id]) lines.push(`Новое подключение: «Отслеживай ${r.name}» или «Игнорируй ${r.name}».`);
   return lines;
+}
+
+function report(s:State,rows:Connection[],query:LimitsQuery,read:()=>Promise<string>,scope?:Set<string>) {
+  // Even a missing, untracked connection can share a cached reading's label.
+  const inventory=rows.map(({id,name,quotaName})=>({
+    name,quotaName,active:query.kind==='all' && usage(s,id).length>0,
+    tracked:s.tracking[id]==='tracked' && (!scope || scope.has(id)),
+  }));
+  for(const id of missingIds(s.labels??{},rows)) {
+    const name=s.labels?.[id];
+    if(typeof name==='string')inventory.push({name,quotaName:s.quotaLabels?.[id],active:false,tracked:false});
+  }
+  const frame=scope ? {heading:'Гестия · лимиты подключений целиком'}
+    : query.kind==='all' ? {notices:connectionNotices(s,rows)} : {};
+  return answerLimits(query,read,inventory,frame);
 }
 
 const normalize = (text:string) => text.trim().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
@@ -133,9 +139,10 @@ function standaloneName(arg:string,inventory:()=>Connection[]) {
 }
 
 function parse(text:string) {
+  const query=parseLimits(text);
+  if(query)return {op:'limits',arg:'',query};
   const input=normalize(text);
   const cmd=input.toLowerCase();
-  if (/^(лимиты|лимиьы|лимиы|kbvbns|\/limits|покажи лимиты)$/.test(cmd)) return {op:'limits',arg:''};
   if (/^(подписки|\/subscriptions|покажи подписки)$/.test(cmd)) return {op:'subscriptions',arg:''};
   if (/^(модели|\/models|покажи модели)$/.test(cmd)) return {op:'models',arg:''};
   if (/^(?:покажи )?лимиты гестии$/.test(cmd))return {op:'sharedLimits',arg:''};
@@ -219,7 +226,12 @@ export class Controls {
       const rows=validate(this.inventory());
       s.tracking??=Object.fromEntries(rows.filter(r=>initial.includes(r.name)).map(r=>[r.id,'tracked']));
       s.labels??={};
-      for (const row of rows) s.labels[row.id]=row.name;
+      for (const row of rows) {
+        s.labels[row.id]=row.name;
+        const label=quotaLabel(row);
+        if(label && label!==row.name) (s.quotaLabels??={})[row.id]=label;
+        else delete s.quotaLabels?.[row.id];
+      }
       s.seen??=[]; s.pending??={};
       for (const [key,value] of Object.entries(s.pending)) if(value.expires<=Date.now())delete s.pending[key];
       return await fn(s,rows);
@@ -259,9 +271,7 @@ export class Controls {
       if(op==='sharedLimits') {
         if(!s.shared)return unavailable;
         const ids=new Set(sharedProfiles(s).map(p=>p.connectionId));
-        const tracking={...s.tracking};
-        for(const id of Object.keys(tracking))if(!ids.has(id))tracking[id]='hidden';
-        return ['Гестия · лимиты подключений целиком',...report({...s,tracking},rows,await limits().catch(()=>''))].join('\n');
+        return report(s,rows,{kind:'all'},limits,ids);
       }
       if(op==='permission') {
         if(!s.shared || !owner())return unavailable;
@@ -276,14 +286,14 @@ export class Controls {
         if(JSON.stringify(readPrivate(this.file))!==JSON.stringify(s))return unavailable;
         return `Гестия: ${change.paused?'пауза':'пауза владельца снята'}, календарь ${change.calendarEnabled?'включён':'отключён'}.`;
       }
-      if(op==='subscriptions'||op==='limits') {
-        const lines=op==='limits'?report(s,rows,await limits().catch(()=>'')):rows.map(r=>{
+      if(intent.query)return report(s,rows,intent.query,limits);
+      if(op==='subscriptions') {
+        const lines:string[]=[];
+        for(const r of rows) {
           const used=usage(s,r.id).join(', ');
-          return `${r.name} (${r.id}) · ${s.tracking[r.id]==='tracked'?'в лимитах':'скрыта'} · ${used||'не используется'}`;
-        });
-        for(const [id,tracking] of Object.entries(s.tracking)) if(tracking==='tracked' && !rows.some(r=>r.id===id))
-          lines.push(`${s.labels?.[id]??id} · подключение недоступно`);
-        for(const r of rows) if(!s.tracking[r.id]) lines.push(`Новое подключение: «Отслеживай ${r.name}» или «Игнорируй ${r.name}».`);
+          lines.push(`${r.name} (${r.id}) · ${s.tracking[r.id]==='tracked'?'в лимитах':'скрыта'} · ${used||'не используется'}`);
+        }
+        lines.push(...connectionNotices(s,rows));
         return lines.join('\n').slice(0,3800)||'Нет подключений.';
       }
       if(op==='switch'||op==='shared'||op==='reserves') return this.switch(s,rows,arg,intent.cmd!,owner,effective,op);

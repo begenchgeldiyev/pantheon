@@ -1,4 +1,8 @@
-import { expect, test } from 'bun:test';
+import { expect, jest, mock, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Origin } from './controls';
 import { Dialogue } from './index';
 
 const ctx = { channelId: 'telegram', senderId: '123', conversationId: '123', accountId: 'personal', sessionKey: 'agent:zeus:main' };
@@ -78,6 +82,63 @@ test('limits inside a draft is a fragment, not a command', async () => {
   expect(await send('Лимиты')).toEqual({ handled: true });
   await send('Готово');
   expect(prompt).toContain('["Лимиты"]');
+});
+
+test.each([
+  ['missing', 'deadline'],
+  ['forwarded', 'timer'],
+  ['original', 'deadline'],
+])('expired draft consumes a limits query once with %s origin after %s', async (kind, expiry) => {
+  const dir = mkdtempSync(join(tmpdir(), 'notes-'));
+  const previous = process.env.PANTHEON_PROFILE_FILE;
+  try {
+    const file = join(dir, 'profiles.json');
+    const active = { connectionId: 'a', generation: 'g1', provider: 'fixture', route: 'pantheon-a', model: 'test', effort: 'high' };
+    writeFileSync(file, JSON.stringify({ version: 1, revision: 1, profiles: { zeus: active, main: active, seneca: active },
+      tracking: { a: 'tracked', b: 'hidden' } }), { mode: 0o600 });
+    writeFileSync(join(dir, 'connections.json'), JSON.stringify([
+      { id: 'a', name: 'А', generation: 'g1', models: [] },
+      { id: 'b', name: 'Скрытая', generation: 'g1', models: [] },
+    ]), { mode: 0o600 });
+    process.env.PANTHEON_PROFILE_FILE = file;
+    jest.useFakeTimers();
+    let now = 0;
+    const read = mock(async () => '**Осталось лимитов · 12:00**\n**А**\nНеделя — осталось 72%\n**Скрытая**\nНеделя — осталось 81%');
+    const plugin = new Dialogue(ctx.accountId, () => ctx.senderId, read, async () => ({ text: '1. Пункт' }), () => now);
+    const send = (id: number, content: string, provenance = 'original') => {
+      const source: Origin = {
+        account: ctx.accountId, session: ctx.sessionKey, effective: () => false,
+        send: async () => { throw Error('Unexpected prompt'); },
+        message: { message_id: id, from: { id: 123 }, chat: { type: 'private', id: 123 }, text: content,
+          ...(provenance === 'forwarded' ? { forward_origin: {} } : {}) },
+      };
+      return plugin.dispatch({ content, isGroup: false, messageId: String(id),
+        [Symbol.for('pantheon.telegram.origin')]: provenance === 'missing' ? undefined : source }, ctx);
+    };
+    const query = 'Перепроверь только Скрытая';
+    await send(1, start);
+    expect(await send(2, query)).toEqual({ handled: true });
+    // Cover both a fired timer and a deadline reached before the callback runs.
+    if (expiry === 'timer') jest.advanceTimersByTime(1800000);
+    else now += 1800000;
+    expect((await send(3, query, kind))?.text).toContain('Заметки удалены');
+    expect(await send(3, query, kind)).toEqual({ handled: true });
+    expect(await send(4, query, 'missing')).toBeUndefined();
+    expect(await send(5, query, 'forwarded')).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    const hidden = await send(6, query);
+    expect(hidden?.text).toContain('недоступны');
+    expect(hidden?.text).not.toMatch(/Скрытая|81%|72%/);
+    const overview = await send(7, 'Лимиты');
+    expect(overview?.text).toContain('72%');
+    expect(overview?.text).not.toMatch(/Скрытая|81%/);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    jest.useRealTimers();
+    if (previous === undefined) delete process.env.PANTHEON_PROFILE_FILE;
+    else process.env.PANTHEON_PROFILE_FILE = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('portfolio ingress on the same account prevents promising a draft it can intercept', async () => {

@@ -93,13 +93,15 @@ for (const [name,text,fields,check] of [
   ['a text Reply','Добавь это в календарь',{reply_to_message:rehearsal},textRoute],
   ['an unrelated photo Reply','Добавь в календарь',photoReply(39),unavailable],
 ]) {
-  for (const failure of ['missing','unreadable']) {
+  for (const failure of ['missing','unreadable','null','{}','{"groups":false}','{"groups":[null]}',
+    '{"groups":[{"photos":{"messageIds":"140"}}]}']) {
     test(`${name} supersedes the active album while the index is ${failure}`, t => {
       for (const request of requests) {
         const {dir,turn,upload,media} = fixture(t);
         assert.deepEqual(upload().media,media);
         const index = hideIndex(dir);
         if (failure==='unreadable') mkdirSync(index); // EISDIR even as root
+        else if (failure!=='missing') writeFileSync(index,failure);
         check(turn(44,text,fields));
         if (failure==='unreadable') {
           check(turn(45,request));

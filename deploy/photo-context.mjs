@@ -52,8 +52,12 @@ export function photoContext({dir, account, owner, message, messageId, current, 
       (!reply || (String(reply.chat?.id) === owner && (!reply.chat.type || reply.chat.type === 'private')));
     const textReply = reply && trusted && plainTextReply(reply);
     const prior = selectionIntents.get(path);
-    try { state = JSON.parse(readFileSync(path,'utf8')); }
-    catch (e) {
+    try {
+      state = JSON.parse(readFileSync(path,'utf8'));
+      if (!Array.isArray(state?.groups) || !state.groups.every(g => g?.id != null &&
+          Array.isArray(g.photos?.messageIds) && Array.isArray(g.photos.factIndexes) &&
+          Array.isArray(g.media) && Array.isArray(g.hashes))) throw Error('invalid photo index');
+    } catch (e) {
       // A missing index may be temporary, even when the directory is gone.
       if (!current && trusted && !media.length && text.trim() &&
           (reply ? textReply : !followup || prior === 'text')) {

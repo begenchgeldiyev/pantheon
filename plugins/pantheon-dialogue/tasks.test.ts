@@ -185,6 +185,24 @@ for (const voice of [false, true]) {
     });
   }
 
+  for (const command of [
+    'Покажи, что осталось по Маяку и Атласу',
+    'В задачи проекта Орион добавь импорт по Маяку и Атласу',
+  ]) {
+    test(`«${command}» asks once when only the compound project exists (${voice ? 'voice' : 'text'})`, async () => {
+      const f = fixture();
+      const show = 'Покажи все задачи проекта «Маяк и Атлас»';
+      await f.reply('В задачи проекта «Маяк и Атлас» добавь поиск', voice);
+      const before = await f.reply(show, voice);
+      once(before, 'маяк и атлас', 'поиск');
+      const question = await f.reply(command, voice);
+      expect(question.split('?')).toHaveLength(2);
+      expect(question).not.toContain('поиск');
+      expect(await f.reply(show, voice)).toBe(before);
+      expect(await f.reply('Покажи все задачи проекта Орион', voice)).toContain('такого проекта в списке задач нет');
+    });
+  }
+
   test(`single-project titles stay editable (${voice ? 'voice' : 'text'})`, async () => {
     const f = fixture();
     const show = 'Покажи все задачи проекта «Проект А»';

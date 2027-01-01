@@ -20,10 +20,12 @@ const tooLong = 'Слишком длинный список. Изменения 
 const spaces = (text: string) => text.replace(/[\t\p{Zs}]+/gu, ' ');
 const key = (text: string) => spaces(text).toLowerCase().replace(/ё/g, 'е');
 const same = (a: string, b: string) => key(a) === key(b);
+const dativeEnding = /[бвгджзклмнпрстфхцчшщ]$/u;
+const projectSeparator = /( *[,/&+] *| (?:и|а также) )/iu;
 
 function projectNames(name: string, dative: boolean) {
   const base = key(name);
-  return dative && /[бвгджзклмнпрстфхцчшщ]$/u.test(base) ? [base, base + 'у'] : [base];
+  return dative && dativeEnding.test(base) ? [base, base + 'у'] : [base];
 }
 
 function unquote(text: string) {
@@ -40,7 +42,7 @@ function resolveProjectTarget(command: Extract<Command, { project?: string }>): 
   if (project === undefined) return command;
   const name = unquote(project);
   const quoted = name !== project.trim();
-  const ambiguous = !quoted && /[,/&+]| (?:и|а также) /iu.test(name);
+  const ambiguous = !quoted && projectSeparator.test(name);
   if (command.op === 'show' && (quoted || ambiguous)) {
     return { ...command, project: name, target: quoted ? 'quoted' : 'ambiguous' };
   }
@@ -134,12 +136,17 @@ function unclearName(text: string, field: 'project' | 'task') {
     /^проект(?:а|е|у|ом)?$/u.test(word) && i + 1 < words.length && (i > 0 || field === 'task'));
 }
 
-// Match the entire phrase because a saved name can itself contain « и ».
+// Keep separators literal and allow each part of «Маяк и Атлас» to inflect
+// independently. Neither part alone is a mention of the saved project.
 function mentionsProject(text: string, projects: Project[], except?: string) {
   const phrase = key(text);
   const word = String.raw`[\p{L}\p{M}\p{N}_]`;
-  return projects.some(p => (except === undefined || !same(p.name, except)) && projectNames(p.name, true).some(name =>
-    new RegExp(`(?<!${word})${RegExp.escape(name)}(?!${word})`, 'u').test(phrase)));
+  return projects.some(p => {
+    if (except !== undefined && same(p.name, except)) return false;
+    const pattern = key(p.name).split(projectSeparator)
+      .map(part => RegExp.escape(part) + (dativeEnding.test(part) ? 'у?' : '')).join('');
+    return new RegExp(`(?<!${word})${pattern}(?!${word})`, 'u').test(phrase);
+  });
 }
 
 function apply(state: State, cmd: Command, raw: string): { text?: string; changed?: boolean } | undefined {

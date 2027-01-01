@@ -13,8 +13,25 @@ Stage the gateway and plugin together. `hestia` operation `photo` takes
 `{subject:"fried_rice"}` for a public example, or adds `count:2` or `count:3`
 for an album. The subject must name a reviewed `terms` key or a built-in
 [dish](../deploy/image-reply.mjs). Add missing dishes to `terms` using public
-names only. If the meal is ambiguous, ask which one. The tool prepares the
-attachment; a successful tool result is not delivery evidence.
+names only. If the meal is ambiguous, ask which one. Tool success confirms
+preparation only.
+
+After a list of dishes, resolve «Дай фотографии» from the current topic.
+Use `photo` with `{subjects:["shrimp_pasta","chicken_teriyaki","shawarma"]}`
+for «паста с креветками», «курица терияки с рисом» and «домашняя шаурма».
+`subjects` accepts 1–6 distinct reviewed keys and no other arguments.
+
+- For 4–6 dishes, skip lookup and number the original choices. Ask for 1–3
+  by number or name. Resolve «2 и 5» against that list in the same topic.
+  For longer lists or unsupported dishes, ask a specific question using
+  names from the list.
+- For 1–3 dishes, look up one Wikimedia Commons example per dish. Reply
+  in the original topic with one Telegram photo or an album for multiple
+  matches. Caption each example with the dish name and original file page
+  link. Name any missing dishes or briefly say if none were found.
+
+Never substitute generated images or search URLs. Omit link lists from
+both the reply text and any appended sources.
 
 Allow HTTPS to `commons.wikimedia.org`, `thumb.wikimedia.org` and `upload.wikimedia.org` for public
 examples. No search key is needed. The optional `generate:true` path needs

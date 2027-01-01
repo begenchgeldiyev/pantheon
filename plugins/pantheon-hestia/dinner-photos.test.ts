@@ -5,7 +5,7 @@ import {Bridge,type Settings} from './bridge.ts';
 import {start} from './index.ts';
 import {Providers} from './providers.ts';
 
-const settings:Settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'],terms:{tea:'чай'},
+const defaults:Settings={account:'test',forum:'-100111',bot:'33',pair:['11','22'],terms:{tea:'чай'},
   topics:{general:'General'},watchRules:[]};
 const dishes=[
   ['shrimp_pasta','паста с креветками','shrimp pasta'],['chicken_teriyaki','курица терияки с рисом','chicken teriyaki with rice'],
@@ -21,7 +21,8 @@ const hook=(key:string)=>Reflect.get(globalThis,Symbol.for('pantheon.'+key));
 let gateway:Awaited<ReturnType<typeof start>>;
 afterEach(()=>gateway?.stop());
 
-async function fixture(missing:number[]=[],format:'messages'|'responses'='messages',allowResearch=false){
+async function fixture(missing:number[]=[],format:'messages'|'responses'='messages',allowResearch=false,terms:Record<string,string>={}){
+  const settings={...defaults,terms:{...defaults.terms,...terms}};
   const queries:string[]=[],unexpected:string[]=[];
   async function commons(url:string){
     const u=new URL(url);
@@ -82,7 +83,7 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
     gateway=await start({run:async request=>{runs.push(request);return {runId:request.idempotencyKey,sessionKey:request.sessionKey}}},provider,bridge);
   }finally{spy.mockRestore()}
 
-  let id=100;
+  let id=100,prompt='';
   const history=new Map<string,{role:string;content:string;call?:object}[]>();
   async function turn(text:string,reply?:string,call?:object,topic=34,runtime=false){
     sent.length=0;
@@ -92,13 +93,14 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
       async()=>({answer:'Смотрите здесь',sources:[{url:'https://example.org/research'}],untrusted:true}));
     await gateway.idle();
     const {sessionKey,idempotencyKey:runId,message,extraSystemPrompt}=runs.shift()!;
+    prompt=extraSystemPrompt;
     expect(sessionKey).toEndWith(':topic:'+topic);
     const ctx={agentId:'hestia',sessionKey,runId};
     const past=history.get(sessionKey)??[];
     const user={role:'user',content:[{type:'input_text',text:message}]};
     const prior=format==='responses'?past.flatMap(({role,content,call},i):Record<string,unknown>[]=>{
       if(role==='tool')return [
-        {type:'function_call',name:'hestia',call_id:String(i),arguments:JSON.stringify(call)},
+        ...(call?[{type:'function_call',name:'hestia',call_id:String(i),arguments:JSON.stringify(call)}]:[]),
         {type:'function_call_output',call_id:String(i),output:content},
       ];
       return [{type:'message',role,content:[{type:role==='assistant'?'output_text':'input_text',text:content}]}];
@@ -186,7 +188,7 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
       expect(sent[1].body.text).not.toMatch(/прикрепить не получилось|нажмите|паста с креветками/iu);
     }
   }
-  return {turn,suggest,photos,sent,queries,expectChoices,askSix};
+  return {turn,suggest,photos,sent,queries,expectChoices,askSix,history,get prompt(){return prompt}};
 }
 
 test('dinner list then «Дай фотографии» uploads one Commons example per dish in suggestion order',async()=>{
@@ -317,6 +319,66 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
 
 for(const format of ['messages','responses'] as const){
   const reaction={op:'reaction',args:{emoji:'👍'}};
+  test(`${format} a clarification result alone still identifies unambiguous dishes`,async()=>{
+    const f=await fixture([],format);
+    await f.turn(bare,links,{op:'photo',args:{subjects:six.map(i=>dishes[i][0])}});
+    f.expectChoices(six);
+    const tool=[...f.history.values()][0].find(item=>item.role==='tool')!;
+    delete tool.call;
+    await f.turn('2 и 5',links);
+    await f.photos([0,1]);
+  });
+
+  test(`${format} ignores keys whose order does not match the recorded question`,async()=>{
+    const f=await fixture([],format,false,{wrap:dishes[2][1]});
+    const subjects=six.map(i=>dishes[i][0]);
+    await f.turn(bare,links,{op:'photo',args:{subjects}});
+    f.expectChoices(six);
+    const tool=[...f.history.values()][0].find(item=>item.role==='tool')!;
+    tool.call={op:'photo',args:{subjects:subjects.toReversed()}};
+    await f.turn('2 и 5','Записала числа.');
+    expect(f.queries).toEqual([]);
+    expect(f.sent.map(x=>x.body.text)).toEqual(['Записала числа.']);
+  });
+
+  for(const [alias,index] of [['old_shrimp',0],['wrap',2]] as const){
+    test(`${format} replays the exact clarification keys despite a duplicate label for ${alias}`,async()=>{
+      const f=await fixture([],format,false,{[alias]:dishes[index][1]});
+      await f.suggest(six);
+      const hidden=alias==='old_shrimp'?links:'Какие 1–3 блюда показать на фото? Укажите названия или номера.\n'+numbered([5,4,1,3]);
+      const [photo,later]=await f.turn(bare,hidden,[
+        {op:'photo',args:{subjects:six.map(i=>dishes[i][0])}},
+        {op:'photo',args:{subjects:['pizza']}},
+      ]);
+      expect(photo.status).toBe('clarify');
+      expect(later.status).toBe('denied');
+      f.expectChoices(six);
+      if(alias==='wrap')await f.turn('2 и 5',links);
+      else{
+        const [early,wrong,selected]=await f.turn('2 и 5',links,[reaction,
+          {op:'photo',args:{subjects:[alias,'chicken_teriyaki']}},
+          {op:'photo',args:{subjects:['shrimp_pasta','chicken_teriyaki']}},
+        ]);
+        expect([early.status,wrong.status,selected.status]).toEqual(['denied','denied','ok']);
+      }
+      await f.photos([0,1]);
+      expect(f.queries).toEqual([0,1].map(i=>dishes[i][2]+' filetype:bitmap'));
+    });
+  }
+
+  test(`${format} a search-only fourth suggestion preserves the model's photo question without lookup`,async()=>{
+    const spaghetti='спагетти (с сыром)';
+    const f=await fixture([],format,false,{spaghetti});
+    await f.turn('Что на ужин?',numbered([0,1,2])+'\n4. '+spaghetti);
+    const question='Какие 1–3 блюда показать по номеру или названию, кроме спагетти с сыром?';
+    await f.turn(bare,question);
+    expect(f.sent.map(x=>x.body.text)).toEqual([question]);
+    expect(f.queries).toEqual([]);
+    const [search,photos]=f.prompt.split('Дополнительно для photo: ');
+    expect(search).toContain(spaghetti);
+    expect(JSON.parse(photos)).not.toHaveProperty('spaghetti');
+  });
+
   for(const [scenario,choices,missing,hidden] of [
     ['hit',[2],[],undefined],
     ['hit with a different hidden list',[2],[],numbered([0,1])],

@@ -124,6 +124,10 @@ function asksForPhotos(text:string){
 
 const photoQuestion='Какие 1–3 блюда показать на фото? Укажите названия или номера.';
 
+function renderPhotoQuestion(requests:{name:string}[]){
+  return photoQuestion+'\n'+requests.map(({name},i)=>`${i+1}. ${name}`).join('\n');
+}
+
 function historyText(value:unknown):string{
   if(typeof value==='string')return value.trim();
   if(!Array.isArray(value))return '';
@@ -163,7 +167,8 @@ function dishList(text:string,terms:Record<string,string>){
   return keys;
 }
 
-function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>){
+function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>,
+    resolveSubjects:(args:unknown)=>{name:string}[]|undefined){
   const labels=new Set(Object.values(terms).map(name=>name.toLowerCase()));
   function intent(value:unknown):'ask'|string[]|undefined{
     if(typeof value!=='string')return;
@@ -212,14 +217,18 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
       }
       if(!recorded&&(item.type==='function_call_output'||item.role==='tool')){
         const result=historyResult(historyText(item.output??item.content));
-        if(result?.status==='clarify')recorded=fromQuestion(result.data?.question);
-        // A completed subjects call replaces the assistant text, even on a miss.
-        // Recover the full selection from that call, including any missing dishes.
         const call=item.role==='tool'?item.call:calls.get(item.call_id);
         const keys=call?.args?.subjects;
-        if(call?.op==='photo'&&(result?.status==='failed'||result?.status==='ok'&&result.data?.attached>0)&&
-            Array.isArray(keys)&&keys.length>=1&&keys.length<=3&&new Set(keys).size===keys.length&&
-            keys.every(key=>typeof key==='string'&&Object.hasOwn(terms,key)))recorded=keys;
+        const requests=call?.op==='photo'&&Array.isArray(keys)?resolveSubjects(call.args):undefined;
+        if(result?.status==='clarify'){
+          // Different keys can share a label. Only reverse the names when the call is absent.
+          const question=result.data?.question;
+          if(!call)recorded=fromQuestion(question);
+          else if(requests&&requests.length>3&&renderPhotoQuestion(requests)===question)recorded=keys;
+        }else if(requests&&requests.length<=3&&(result?.status==='failed'||result?.status==='ok'&&result.data?.attached>0)){
+          // A completed selection replaces assistant text, including on a partial or total miss.
+          recorded=keys;
+        }
       }
     }
     if(recorded){
@@ -266,7 +275,9 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   // module cache so scheduled checks see the gateway's live config and revocations.
   const {scheduledResearch,scheduledCurrent,scheduledAuthority,forumQuotaSource}=createRequire(boundary)(boundary);
   const {photoRequests,illustrate,meals}=createRequire(boundary)('./pantheon-image-reply.mjs');
-  const photoTerms={...meals,...settings.terms};
+  const resolveSubjects=(args:unknown)=>photoRequests(args,{},settings.terms);
+  const photoTerms=Object.fromEntries(Object.entries<string>({...meals,...settings.terms})
+    .filter(([key])=>resolveSubjects({subjects:[key]})));
   const {processingReaction}=createRequire(boundary)('./pantheon-telegram-reactions.mjs');
   if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
@@ -395,7 +406,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       const history=body.input.slice(0,index+1).filter((item:Message,i:number)=>
         item.role!=='user'||body.input[i-1]?.role!=='user');
       history.pop();
-      const {pending,photoOnly}=photoFollowup(entry.msg,history,photoTerms);
+      const {pending,photoOnly}=photoFollowup(entry.msg,history,photoTerms,resolveSubjects);
       run.photoQuestionPending=pending;
       run.photoOnly=photoOnly;
     }
@@ -430,8 +441,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     if(requests){
       if(Object.hasOwn(args,'subjects'))run.photoOnly??={};
       if(requests.length>3){
-        const choices=requests.map(({name}:{name:string},i:number)=>`${i+1}. ${name}`);
-        const question=photoQuestion+'\n'+choices.join('\n');
+        const question=renderPhotoQuestion(requests);
         run.photos=[];
         run.photoNote=question;
         return {status:'clarify',data:{question}};

@@ -7,8 +7,8 @@ import {cancelled,flightFields,flightQuestion,flightResult,flightSummary,normali
 
 type Draft={topic:string;fields:Fields;after:number;issued:number;expires:number;code?:string;claimed?:boolean;pending?:Pending};
 type Variant={fields:Fields};
-type Pending={remaining:number;variants:Variant[];edit?:{draft:Draft;variant:Variant};revision?:Decision};
-type Decision={flight:Flight;draft?:Draft;trip?:boolean;consumed?:boolean;choice?:{pending?:Pending;variant?:Variant};photo?:boolean};
+type Pending={remaining:number;variants:Variant[];edit?:{draft:Draft;variant:Variant};revision?:Decision;deferred?:Decision};
+type Decision={flight:Flight;draft?:Draft;trip?:boolean;consumed?:boolean;choice?:{pending?:Pending;variant?:Variant};photo?:boolean;ending?:boolean};
 const silent={clarify:''};
 const rejected={clarify:'Что изменить в параметрах перелёта?'};
 const lifetime=600000;
@@ -331,9 +331,8 @@ export class FlightDrafts {
     if(--pending.remaining)return;
     delete current.pending;
     const {edit,revision}=pending;
-    if(!edit)return;
-    if(!revision||edit.draft.after>current.after)this.drafts.set(id,edit.draft);
-    else{
+    if(edit&&(!revision||edit.draft.after>current.after))this.drafts.set(id,edit.draft);
+    else if(edit&&revision){
       // Replace the provisional version, so even a previously admitted
       // confirmation cannot refer to a different set of fields.
       const draft={...current,fields:edit.variant.fields,code:undefined};
@@ -341,6 +340,23 @@ export class FlightDrafts {
       revision.draft=draft;
       this.drafts.set(id,draft);
     }
+    // The winning turn may already have finished without a reply. Only
+    // carry its summary, never its permissions, on the last payload.
+    const reply=pending.deferred;
+    if(reply?.draft&&reply.draft===this.drafts.get(id)){
+      this.decisions.set(turn,{flight:reply.flight,draft:reply.draft,photo});
+      reply.flight=silent;
+    }
+  }
+
+  deferReply(turn:TrustedTurn,closing=false){
+    const decision=this.decisions.get(turn);
+    // Closing a turn after its reply was submitted must not queue it again.
+    if(!decision?.flight.clarify||!decision.draft||closing&&decision.ending)return;
+    decision.ending=true;
+    const current=this.drafts.get(key(turn)),pending=current?.pending;
+    if(!pending||decision.draft!==current&&decision.draft!==pending.edit?.draft)return;
+    if(!pending.deferred?.draft||decision.draft.after>pending.deferred.draft.after)pending.deferred=decision;
   }
 
   allows(turn:TrustedTurn,op:string){

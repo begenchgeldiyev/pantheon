@@ -200,6 +200,7 @@ export class Bridge {
   }
   close(turn:TrustedTurn){
     this.resolvePhotoChoice(turn,false);
+    this.flights.deferReply(turn,true);
     this.turns.delete(turn);
   }
   async current(turn:TrustedTurn,research?:Research){
@@ -310,7 +311,11 @@ export class Bridge {
     return !!proposal&&typeof proposal==='object'&&'op' in proposal&&
       (op==='reminder.list'||op===proposal.op&&(!args||isDeepStrictEqual(args,proposal.args)));
   }
-  flight(turn:TrustedTurn){return this.turns.has(turn)?this.flights.flight(turn):undefined}
+  flight(turn:TrustedTurn,ending=false){
+    if(!this.turns.has(turn))return;
+    if(ending)this.flights.deferReply(turn);
+    return this.flights.flight(turn);
+  }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
     const flight=this.flights.flight(turn,!signal.aborted);

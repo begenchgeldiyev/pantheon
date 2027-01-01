@@ -379,12 +379,15 @@ async function questions(t,status,names){
     {settings,ready:async()=>true,check:async()=>({count:3,members:['11','22','33']}),synthesize:async()=>Buffer.from('voice'),
       status,send:async(target,part)=>{sent.push({target,part});return 'sent';}},bridge);
   t.after(()=>gateway.stop());
-  async function begin(input,research){
+  async function begin(input,research,deferPayload=false){
     const previous=ctx;
     await globalThis[Symbol.for('pantheon.telegram.admission')]('test',input,research);
     await gateway.idle();
     if(ctx===previous)return null; // Rejected updates never get the previous turn's tool.
     const active=ctx;
+    return deferPayload?()=>payload(active):payload(active);
+  }
+  async function payload(active){
     assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](active,{input:[{role:'user',content:'x'}]}));
     const tool=gateway.tool(active);
     assert.equal(gateway.tool({...active,sessionKey:'agent:zeus:main'}),undefined);
@@ -1298,10 +1301,10 @@ async function alfaFlow(t){
   const queries=[];
   const research=async(q,g)=>{queries.push(q);return evidence(g,'air')};
   let id=940;
-  const open=(text,{actor=11,topic=34,extra={}}={})=>{
+  const open=(text,{actor=11,topic=34,extra={},deferPayload=false}={})=>{
     const input=update(++id,text,actor,topic);
     Object.assign(input.message,extra);
-    return begin(input,research);
+    return begin(input,research,deferPayload);
   };
   async function reply(text,options){
     const before=sent.length;
@@ -1367,6 +1370,29 @@ test('Alfa: collect only the destination, revise the date and search exactly the
   for(const op of ['budget.list','calendar.list','watch.list'])
     assert.deepEqual((await check.call(op,{})).data.items,[],op);
   await check.end('NO_REPLY');
+});
+
+test('Alfa: overlapping numeric passenger and date edits produce one proposal in either completion order',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  const expected=[];
+  for(const [actor,dateFirst] of [[11,false],[22,true]]){
+    await reply(kazan,{actor});
+    const old=confirmation(await reply('В Сочи',{actor}));
+    const before=sent.length;
+    const count=await open('3',{actor,deferPayload:true});
+    const date=await open('Нет, на 19 мая',{actor,deferPayload:true});
+    for(const payload of dateFirst?[date,count]:[count,date])await (await payload()).end('NO_REPLY');
+    assert.equal(sent.length-before,1,dateFirst?'date first':'count first');
+    const summary=sent.at(-1).part.text;
+    assert.match(summary,/Казань → Сочи.*2027-05-19.*взрослых: 3.*эконом.*без багажа/u);
+    const current=confirmation(summary);
+    assert.notEqual(current,old);
+    await blocked(old,{actor});
+    assert.deepEqual(queries,expected);
+    await reply(current,{actor});
+    expected.push(sochiQuery.replace('взрослых: 2','взрослых: 3'));
+    assert.deepEqual(queries,expected);
+  }
 });
 
 test('Alfa: a quoted destination leaves a guarded draft with only the new request’s public fields',async t=>{

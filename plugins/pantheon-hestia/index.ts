@@ -347,9 +347,11 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const run=ctx.runId && runs.get(ctx.runId);
     return run && !run.ending && !stopped && ctx.agentId==='hestia' && ctx.sessionKey===run.entry.turn.sessionKey?run:undefined;
   }
-  function runDelivery(ctx:Context,run:Run,audio?:Buffer){
+  function runDelivery(ctx:Context,run:Run,audio?:Buffer,summary?:string){
     return bridge.delivery(async(target,part)=>{
       if(find(ctx)!==run||!await bridge.current(run.entry.turn,run.entry.research)||find(ctx)!==run)return 'failed';
+      // Another edit can arrive during the delivery checks or the photo upload.
+      if(summary&&part.kind!=='photo'&&bridge.flight(run.entry.turn,true)?.clarify!==summary)return 'failed';
       return provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
     });
   }
@@ -571,7 +573,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         const result=await act(ctx,run,{op:'photo',args:{subjects:run.photoOnly.subjects}});
         if(result.status==='denied')return;
       }
-      const flight=run.photoOnly||run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
+      const reply=aborted||event.pantheonInterrupted?undefined:bridge.flight(turn,true);
+      const flight=run.photoOnly||run.photos?undefined:reply;
       if(flight?.query&&!run.evidence&&!run.failed){
         const result=await act(ctx,run,{op:'search',args:{kind:'flights'}});
         if(result.status!=='ok'&&result.status!=='failed')return;
@@ -592,6 +595,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         text=photoQuestion;
       }
       if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
+      // A genuine photo choice can also settle a different, earlier edit.
+      if(run.photoOnly?.subjects&&reply?.clarify)text=[text,reply.clarify].filter(Boolean).join('\n\n');
       if(!text&&!run.photos?.length){
         if(outcome==='done')outcome='silent';
         return;
@@ -608,7 +613,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
         else parts.push({kind:'text',text:url});
       }
-      const receipt=await deliver(turn.origin,parts,runDelivery(ctx,run,audio));
+      const receipt=await deliver(turn.origin,parts,runDelivery(ctx,run,audio,reply?.clarify));
       if(receipt.status==='failed')outcome='failed';
     } finally {run.ending=true;await run.status.finish(outcome);finish(ctx.runId!)}
   }

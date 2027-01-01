@@ -1392,6 +1392,26 @@ test('Alfa: a quoted destination leaves a guarded draft with only the new reques
   }
 });
 
+test('Alfa: a multiword country revokes pending approval and requires a destination city',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const old=confirmation(await reply('В Сочи'));
+  const pending=await open(old);
+  await blocked('В Шри Ланку');
+  assert.equal(sent.at(-1).part.text,'Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+  await pending.end('NO_REPLY');
+  await blocked(old);
+  await blocked('В Коломбо');
+  const current=confirmation(sent.at(-1).part.text);
+  assert.notEqual(current,old);
+  assert.deepEqual(queries,[]);
+  await reply(current);
+  assert.deepEqual(queries,[sochiQuery.replace('Сочи','Коломбо').replace('05-19','05-18')]);
+  const check=await open('Покажи расходы');
+  assert.deepEqual((await check.call('budget.list',{})).data.items,[]);
+  await check.end('NO_REPLY');
+});
+
 test('Alfa: a ticket gift, shopping list and dated purchase preserve the pending flight proposal',async t=>{
   const {open,reply,blocked,sent,queries}=await alfaFlow(t);
   async function run(text,op,args,actor=11){

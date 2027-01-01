@@ -184,7 +184,7 @@ export class FlightDrafts {
     participant=participant.slice(start);
     const request=withoutTripLabel(participant);
     const words=replyWords(text),versions=words.match(version),attempted=attemptedConfirmation(words,!!versions);
-    const initial=attempted?undefined:flightFields(request,names);
+    const initial=attempted?undefined:flightFields(request,names,participant!==raw);
     // participantText validates mask ranges only. Malformed formatting
     // alongside a valid mask must not make the turn eligible either.
     const plainEntities=entities.every(e=>typeof e?.type==='string'&&e.type&&e.type!=='code'&&e.type!=='pre'&&

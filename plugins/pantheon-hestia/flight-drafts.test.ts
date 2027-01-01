@@ -5,6 +5,7 @@ import type {Research} from './research.ts';
 
 const names={'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],
   'новосибирска':['city_ovb','Новосибирск'],'сингапур':['country_sg','Сингапур'],
+  'шри ланку':['country_lk','Шри-Ланка'],'южную корею':['country_kr','Южная Корея'],
   'сочи':['city_aer','Сочи'],'москву':['city_mow','Москва'],'москва':['city_mow','Москва'],
   'казань':['city_kzn','Казань'],'томска':['city_tof','Томск'],'коломбо':['city_cmb','Коломбо']} as const;
 const settings:Settings={account:'test',forum:'-100111',pair:['11','22'],bot:'33',topics:{},terms:{tea:'чай'},watchRules:[]};
@@ -277,6 +278,9 @@ for(const [incomplete,choice,question,answer,summary,query] of [
   [start.replace(' из Казани',''),'Из Томска в Сочи или в Коломбо',
     'Вылет — Томск, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?',
     'В Коломбо',tomskSummary,tomskQuery],
+  [start,'Из Томска в Неизвестноград или в Коломбо',
+    'Вылет — Томск, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?',
+    'В Коломбо',tomskSummary,tomskQuery],
   [start.replace(' из Казани',''),'Из Томска или из Казани в Коломбо',
     'Прибытие — Коломбо, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Откуда летим?',
     'Из Томска',tomskSummary,tomskQuery],
@@ -317,6 +321,8 @@ for(const [incomplete,choice,question,answer,summary,query] of [
 for(const [route,question,answer] of [
   ['из Томска в Коломбо или из Томска в Сочи','Куда летим?','В Коломбо'],
   ['из Томска в Коломбо или из Казани в Коломбо','Откуда летим?','Из Томска'],
+  ['из Томска в Сингапур или в Коломбо','Куда летим?','В Коломбо'],
+  ['из Томска или из Неизвестнограда в Коломбо','Откуда летим?','Из Томска'],
 ]){
   test(`initial route choices keep the shared city: ${route}`,async()=>{
     const {open,response,blocked,search,queries}=await fixture();
@@ -420,6 +426,24 @@ test('a trailing alternative or rejected date keeps the fare and asks only for d
 const missingCount='Казань → Сочи, Альфа-Тревел, 2027-05-18, эконом, без багажа. Сколько взрослых?';
 const noCount=complete.replace(', двое взрослых','');
 const forAdults=(text:string,count:string)=>text.replace('05-19','05-18').replace('взрослых: 2','взрослых: '+count);
+
+for(const [actor,type,span,question,answer,count] of [
+  [11,'blockquote','эконом','Казань → Сочи, Альфа-Тревел, 2027-05-18, взрослых: 2, без багажа. '+classQuestion,'Эконом','2'],
+  [22,'text_link','двое взрослых',missingCount,'Трое взрослых','3'],
+] as const){
+  test(`a Telegram ${type} over ${span} preserves the remaining fare fields`,async()=>{
+    const {open,response,blocked,search,queries}=await fixture(actor);
+    const entity={type,offset:complete.indexOf(span),length:span.length};
+    const first=await open(complete,{entities:[type==='text_link'?{...entity,url:'https://example.org'}:entity]});
+    await blocked(first);
+    expect(response(first)).toBe(question);
+    const edit=await open(answer);
+    await blocked(edit);
+    expect(response(edit)).toContain(forAdults(itinerary,count));
+    expect((await search(await open(approval(response(edit))))).status).toBe('ok');
+    expect(queries).toEqual([forAdults(expected,count)]);
+  });
+}
 
 test('short passenger replies use the same counts as labelled replies and require confirmation',async()=>{
   const {bridge,open,reply,response,blocked,search,queries,calls}=await fixture();
@@ -561,13 +585,15 @@ test('an unparsed retraction blocks dispatch but unrelated instructions do not r
 for(const [correction,replaced] of [
   ['Нет, не в Сочи, а в Коломбо',true],['Не в Сочи, а Коломбо',true],['Нет, не Сочи, а Коломбо',true],
   ['Нет, не в Сочи',false],['Не в Сочи, а в Неизвестноград',false],
+  ['В Шри Ланку',false],['В Южную Корею',false],
 ] as const){
   test(`a rejected destination cannot authorize the old route: ${correction}`,async()=>{
-    const {open,reply,blocked,response,search,queries}=await fixture();
+    const {bridge,open,reply,blocked,response,search,queries}=await fixture();
     await reply(start);
     const old=approval(await reply('В Сочи'));
     const pending=await open(old);
     const edit=await open(correction);
+    expect(bridge.allowed(edit,'budget.add')).toBeFalse();
     await blocked(edit);
     await blocked(pending);
     await blocked(await open(old));

@@ -57,6 +57,10 @@ _Avoid_: message author, gift giver
 The part of a purchase a participant funded. A gift explicitly made for that purchase counts towards the giver's contribution, leaving the remainder for the payer.
 _Avoid_: payment to the seller, balance owed
 
+**Outstanding cashback**:
+The part of a purchase's promised cashback a participant still expects to receive. It falls as money arrives and ends when the participant reports a final payment or cancellation.
+_Avoid_: original promise, received cashback, discount at checkout
+
 **Active trip**:
 The trip either participant has chosen for new purchases in one topic. Both participants' reported purchases there count towards it unless they specify otherwise. Changing or ending the active trip does not move previous purchases.
 _Avoid_: planned expense, booking

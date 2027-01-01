@@ -1,10 +1,11 @@
-import { expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { expect, mock, spyOn, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OwnerReports, privateRetryLedger, webhook } from "./index";
-import { answer, type Query } from "./queries";
+import { accepts, answer, type Query } from "./queries";
 
 test("comparison starts both periods together and renders the current period first", async () => {
   const current = Promise.withResolvers<{ visitors: number }>();
@@ -295,7 +296,6 @@ test("the latest visitor can have zero questions even when another visitor asked
   expect(response.text).toContain("нет записанных вопросов");
 });
 test("GitHub follow-up keeps the first project and its original reporting period", async () => {
-  const { answer, accepts } = await import("./queries");
   const a = { path: "/projects/1", name: "A", views: 12, github: 2, visitors: 5 },
     b = { path: "/projects/2", name: "B", views: 10, github: 3, visitors: 4 };
   const first = await answer("Какой проект самый просматриваемый вчера?", async () => ({ ranking: [a, b] }));
@@ -312,6 +312,400 @@ test("GitHub follow-up keeps the first project and its original reporting period
   expect(next.text).toContain("2 из 5");
   expect(next.text).toContain("40%");
   expect(next.text).not.toContain("3 из 4");
+});
+
+const zeusMention = { type: "text_mention", offset: 0, length: 4, user: { id: 456, is_bot: true, first_name: "Zeus" } };
+function messageVariants(text: string, entities?: unknown[]) {
+  const { update_id, message } = update(text);
+  const { text: caption, ...media } = message;
+  return [message.chat, { type: "supergroup", id: -100 }].flatMap((chat) =>
+    [
+      { ...message, chat, entities },
+      { ...media, chat, caption, caption_entities: entities, photo: [{ file_id: "fixture" }] },
+    ].flatMap((value) => [
+      { update_id, message: value },
+      { update_id, edited_message: value },
+    ]),
+  );
+}
+
+const formats = ["\u200b", "\u200e", "\u2060"];
+const formatCommands = formats.flatMap((mark) => [
+  mark + "/status", "/st" + mark + "atus file.txt", "/status" + mark + ", статистика сайта",
+]);
+const bomCommands = ["/new\ufeff/tmp", "/reset\ufeff/var/log", "/status\ufeff/tmp, статистика сайта"];
+const argumentCommands = [
+  ...["/копировать a.txt /tmp/b.txt", "/unknown-name copy a.txt ./b.txt",
+    "/копировать a.txt C:/Temp/b.txt", "/копировать a.txt C:\\Temp\\b.txt", "/копировать a.txt \\\\server\\share\\b.txt",
+    "/выгрузить a.txt https://example.org/b",
+    "/копировать a.txt .\\b.txt", "/копировать a.txt ..\\b.txt", "/копировать a.txt \\b.txt",
+    "/выгрузить a.txt file:/tmp/b.txt", "/выгрузить a.txt mailto:admin@example.org",
+    "/unknown-name get «report.pdf»", "/unknown-name get “report.pdf”"]
+    .flatMap((text) => [text, text + ", статистика сайта"]),
+  "@fixture_bot: /portfolio статистика сайта",
+  '/unknown-name get "report.pdf"', '/unknown-name get "report.pdf", статистика сайта',
+  "/unknown-name get 'relative/file.txt'", "/unknown-name get --path=report.pdf", "/unknown-name get -f report.pdf",
+];
+const mentionArguments = [["/new", "/tmp"], ["/new", ".pdf"], ["/reset", "/var/log"], ["/n\u200bew", "/tmp"]];
+const spacedPaths = [
+  "/Program Files/Docs/report.pdf", "/Program\\ Files/Docs/report.pdf", "/Мои документы/отчёт.pdf",
+  "/Reports (2026)/statement.pdf", "/C++ Files/Docs/report.pdf", "/Trip [final]/map.png", "/Budget (Q1) [draft].pdf",
+  "/Music 🎵/song.mp3", "/Music\\ 🎵/song.mp3", "/Счета ₽/июнь.pdf",
+];
+const paragraph = (text: unknown) => ({ type: "paragraph", text });
+const status = { type: "bot_command", text: "/status", bot_command: "/status" };
+function richVariants(blocks: unknown[]) {
+  const { update_id, message } = update("");
+  const { text: _, ...base } = message;
+  return [message.chat, { type: "supergroup", id: -100 }].flatMap((chat) => {
+    const rich = { ...base, chat, rich_message: { blocks } };
+    return [{ update_id, message: rich }, { update_id, edited_message: rich }];
+  });
+}
+
+function mentionApi() {
+  const peer = { kind: "group", id: "-100" };
+  const config = {
+    agents: { entries: {
+      zeus: { identity: { name: "Зевс" } },
+      other: { default: true, groupChat: { mentionPatterns: ["^Муза,?\\s+", "^👩\u200d💻\\s+", "^Д-р А\\. Б\\s+"] } },
+    } },
+    bindings: [{ agentId: "zeus", match: { channel: "telegram", accountId: "personal", peer } }],
+    channels: { telegram: { accounts: { personal: { groups: { "-100": { topics: { "8": { agentId: "other" } } } } } } } },
+  };
+  const resolveAgentRoute = mock((args: { channel: string; accountId: string; peer: typeof peer; parentPeer?: typeof peer }) => {
+    const match = config.bindings[0].match;
+    return { agentId: args.channel === match.channel && args.accountId === match.accountId &&
+      args.peer.kind === peer.kind && (args.parentPeer ?? args.peer).id === peer.id ? "zeus" : "other" };
+  });
+  const buildMentionRegexes = mock((cfg: typeof config, agentId: string) => {
+    expect(cfg).toBe(config);
+    return agentId === "zeus" ? [/(?<!\p{L})Зевс(?!\p{L})/iu] :
+      cfg.agents.entries.other.groupChat.mentionPatterns.map((source) => new RegExp(source, "i"));
+  });
+  return { config, runtime: { channel: { routing: { resolveAgentRoute }, mentions: { buildMentionRegexes } } } };
+}
+
+function groupUpdate(body: Record<string, unknown>, id = -100, edited = false) {
+  const { update_id, message: { text: _, ...base } } = update("");
+  return { update_id, [edited ? "edited_message" : "message"]: { ...base, chat: { type: "supergroup", id }, ...body } };
+}
+
+test("configured group mentions expose commands before any private processing, including edits", async () => {
+  const api = mentionApi();
+  const identity = mock(() => owner);
+  const lookup = mock(async () => ({ visitors: 1 }));
+  const send = mock(async () => {});
+  const ledger = { has: mock(() => false), reserve: mock(() => true) };
+  const relay = mock(async () => 200);
+  const reports = new OwnerReports(identity, lookup, "personal", send, ledger);
+  const handler = webhook(reports, "personal", () => webhookSecret, relay, api as never);
+  expect(await post(handler, groupUpdate({ text: "/help" }))).toBe(200);
+  expect(api.runtime.channel.routing.resolveAgentRoute).not.toHaveBeenCalled();
+  for (const edited of [false, true]) {
+    for (const text of ["Муза. /new", "Му\u200bза. /status@fixture_bot", "Муза... /reset",
+      "Муза .… /new", "Муза…./new", "Муза. 💬 /new", "Д-р А. Б... /reset", "👩\u200d💻. /new"]) {
+      for (const body of [{ text }, { caption: text }, { rich_message: { blocks: [paragraph(text)] } }])
+        expect(await post(handler, groupUpdate({ ...body, is_topic_message: true, message_thread_id: 8 }, -100, edited))).toBe(200);
+    }
+    for (const [id, name] of [[-100, "Зе\u200bвс"], [-200, "Му\u200bза,"]] as const) {
+      for (const command of ["/new", "/status@fixture_bot", "/unknown-name"]) {
+        const text = name + " " + command;
+        for (const body of [{ text }, { caption: text }, { rich_message: { blocks: [paragraph(text)] } }])
+          expect(await post(handler, groupUpdate(body, id, edited))).toBe(200);
+      }
+      const address = "💬\u200e " + name + "\ufeff\u{e0001}";
+      const entities = [{ ...zeusMention, length: 3 }, { type: "bot_command", offset: address.length, length: 7 }];
+      for (const body of [
+        { text: address + "/custom file.txt", entities },
+        { caption: address + "/custom file.txt", caption_entities: entities },
+        { rich_message: { blocks: [paragraph([{ type: "text_mention", text: "💬\u200e" }, " " + name + "\ufeff\u{e0001}",
+          { type: "bot_command", text: "/custom" }, " file.txt"])] } },
+      ]) expect(await post(handler, groupUpdate(body, id, edited))).toBe(200);
+    }
+    for (const command of [
+      "/help", "/status", "/status@fixture", "/stop", "/new", "/reset", "/limits", "/limits@fixture", "/статус!",
+    ]) {
+      for (const body of [
+        { text: "Зевс " + command },
+        { caption: "зевс! " + command },
+        { rich_message: { blocks: [paragraph(["Зе", { type: "bold", text: "вс" }, " " + command])] } },
+      ]) expect(await post(handler, groupUpdate(body, -100, edited))).toBe(200);
+    }
+  }
+  for (const input of [
+    groupUpdate({ text: "Зевс, /new" }),
+    groupUpdate({ caption: "Зе\u200bвс, /status@fixture_bot" }, -100, true),
+    groupUpdate({ rich_message: { blocks: [paragraph(["Зевс 💬️：", status])] } }),
+    groupUpdate({ text: "Зевс /status, статистика сайта" }),
+    groupUpdate({ text: "Зевс /st\u200batus file.txt" }),
+    groupUpdate({ text: "Зевс Зевс /new", chat: { type: "group", id: -100 } }),
+    groupUpdate({ text: "Зевс /custom file.txt", entities: [{ type: "bot_command", offset: 5, length: 7 }] }),
+    groupUpdate({ text: "Анна Зевс /new", entities: [zeusMention] }),
+    groupUpdate({ rich_message: { blocks: [paragraph(["Зевс ", { type: "text_mention", text: "Анна" }, " ", status])] } }),
+    groupUpdate({ text: "  Муза, /help" }, -200),
+    groupUpdate({ text: "Муза. /custom file.txt", entities: [{ type: "bot_command", offset: 6, length: 7 }] }, -200),
+    groupUpdate({ rich_message: { blocks: [paragraph(["Муза. ", { type: "bot_command", text: "/custom", bot_command: "/custom" }, " file.txt"])] } }, -200),
+    groupUpdate({ caption: "Му\u200bза：/help" }, -200),
+    groupUpdate({ text: "👩\u200d💻, /new" }, -200),
+    groupUpdate({ text: "👩\u200d💻 /new" }, -200),
+    groupUpdate({ text: "Му\u200bза, /new\ufeff/tmp" }, -200),
+    groupUpdate({ text: "Зевс /stop", is_topic_message: true, message_thread_id: 7 }),
+    groupUpdate({ text: "Муза, /reset", is_topic_message: true, message_thread_id: 8 }),
+  ]) expect(await post(handler, input)).toBe(200);
+  for (const effect of [identity, lookup, send, ledger.has, ledger.reserve, relay])
+    expect(effect).not.toHaveBeenCalled();
+  expect(api.runtime.channel.routing.resolveAgentRoute).toHaveBeenCalledWith(expect.objectContaining({
+    cfg: api.config, accountId: "personal", channel: "telegram",
+    peer: { kind: "group", id: "-100:topic:7" }, parentPeer: { kind: "group", id: "-100" },
+  }));
+});
+
+test("group mention projection preserves ordinary text and respects chat, topic and account boundaries", async () => {
+  const api = mentionApi();
+  const reports = new OwnerReports(() => owner, async () => ({}), "personal", sendPrivate, memoryRetryLedger());
+  const relay = mock(async (_body: string, _key: string) => 200);
+  const handler = webhook(reports, "personal", () => webhookSecret, relay, api as never);
+  for (const input of [
+    ...["Зевс, поясни /status", "Зевс, /tmp/example.txt", "Анна, /reset", "💬 /status", "— /new",
+      "Зевс поясни /status", "Зевс /tmp/example.txt", "Зевс /My Report.pdf", "поясни /help",
+      "Зе\u200bвс поясни /status", "Зе\u200bвс /custom file.txt", "Зе\u200bвс /new/file",
+      "Зе\u200bвс https://example.org/help", "Му\u200bза, /new", "Зе\ufeffвс /new",
+      "Муза, /help", "Зевс https://example.org/help"].map((text) => groupUpdate({ text })),
+    groupUpdate({ text: "Зе\u200bвс /docs@alice/file", entities: [{ type: "mention", offset: 11, length: 6 }] }),
+    groupUpdate({ text: "💬\u200e Зе\u200bвс\ufeff\u{e0001}/custom file.txt", entities: [{ ...zeusMention, length: 3 }] }),
+    update('@fixture_bot: "../README" существует?'),
+    groupUpdate({ text: "Зевс, «./src» — это каталог?" }),
+    groupUpdate({ caption: "Муза. [../README]", is_topic_message: true, message_thread_id: 8 }, -100, true),
+    ...["./file", "../file", "`./src`", "“../README”", "~/file", ".\\file", "/tmp/example.txt", "поясни /status", "/custom file.txt"]
+      .flatMap((path) => ["Муза ", "Муза... "].map((prefix) => groupUpdate({ text: prefix + path }, -200))),
+    groupUpdate({ text: "Зе\u200bвс /new" }, -200),
+    groupUpdate({ caption: "Зевс /new/file" }),
+    groupUpdate({ rich_message: { blocks: [paragraph(["Зевс поясни ", status])] } }, -100, true),
+    groupUpdate({ text: "Зевс /help" }, -200),
+    groupUpdate({ text: "Зевс /help", is_topic_message: true, message_thread_id: 8 }),
+    update("Зевс /help"),
+    update("Лимиты"),
+  ]) {
+    expect(await post(handler, input)).toBe(200);
+    expect(JSON.parse(relay.mock.calls.at(-1)![0])).toEqual(input);
+  }
+  const other = webhook(reports, "second", () => webhookSecret, relay, api as never);
+  const input = groupUpdate({ text: "Зевс /help" });
+  expect(await post(other, input)).toBe(200);
+  expect(JSON.parse(relay.mock.calls.at(-1)![0])).toEqual(input);
+});
+
+test("registered account webhooks use the SDK mention and routing helpers", async () => {
+  const plugin = (await import("./index")).default;
+  const api = mentionApi();
+  const home = mkdtempSync(join(tmpdir(), "portfolio-webhook-"));
+  const homedir = spyOn(os, "homedir").mockReturnValue(home);
+  const fetch = spyOn(globalThis, "fetch").mockRejectedValue(Error("unexpected relay"));
+  try {
+    const directory = join(home, ".config/pantheon");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "portfolio-webhook-personal"), webhookSecret, { mode: 0o600 });
+    writeFileSync(join(directory, "portfolio-webhook-second"), "y".repeat(36), { mode: 0o600 });
+    const routes = new Map<string, ReturnType<typeof webhook>>();
+    plugin.register({
+      ...api, pluginConfig: { account: "personal", additionalAccounts: ["second"], verifiedIsolation: true },
+      registerHttpRoute: ({ path, handler }: { path: string; handler: ReturnType<typeof webhook> }) => routes.set(path, handler),
+      on() {},
+    } as never);
+    expect(await post(routes.get("/portfolio/telegram/personal")!, groupUpdate({ text: "Зевс /help" }))).toBe(200);
+    expect(await post(routes.get("/portfolio/telegram/second")!, groupUpdate({ text: "Муза, /stop" }), "y".repeat(36))).toBe(200);
+    expect(api.runtime.channel.mentions.buildMentionRegexes).toHaveBeenCalledTimes(2);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+    homedir.mockRestore();
+    rmSync(home, { recursive: true });
+  }
+});
+
+test("the webhook acknowledges commands before owner lookup, retry storage or relay", async () => {
+  const identity = mock(() => owner);
+  const lookup = mock(async () => ({ visitors: 1 }));
+  const send = mock(async () => {});
+  const ledger = { has: mock(() => false), reserve: mock(() => true) };
+  const relay = mock(async () => 200);
+  const reports = new OwnerReports(identity, lookup, "default", send, ledger);
+  const handler = webhook(reports, "default", () => webhookSecret, relay);
+  expect(await post(handler, update("/portfolio"), "invalid")).toBe(403);
+  for (const text of [
+    ...formatCommands,
+    ...bomCommands,
+    ...argumentCommands,
+    "/status /tmp",
+    "/new file.txt",
+    "/unknown-name /tmp/file",
+    "/limits file.txt",
+    "/models file.txt",
+    "/subscriptions file.txt",
+    "/portfolio file.txt",
+    "/portfolio",
+    "/portfolio@bot",
+    "/status статистика сайта",
+    "/status, статистика сайта",
+    "/помощь",
+    "/лимиты@имя_бота",
+    "/статус@имя_бота, статистика сайта",
+    "/हिंदी-२",
+    "/cafe\u0301_7!",
+    "/status! статистика сайта",
+    "/status@имя_бота？ статистика сайта",
+    "/custom-name。статистика сайта",
+    "/stop…",
+    "/stop@fixture_bot…",
+    "/status! /lost+found/report.txt",
+    "/stop@fixture_bot… /notes[1].txt",
+    "/custom-name:/C++/guide.pdf",
+    "/status@имя_бота:notes.txt",
+    " /STOP@fixture_bot！？\nстатистика сайта",
+    "  @bot /custom-name@имя_бота:статистика сайта",
+    "/limits!",
+    "@alice @fixture_bot /new",
+  ]) {
+    const { update_id, message } = update(text);
+    const { text: caption, ...media } = message;
+    const channel = { ...media, chat: { type: "channel", id: -101 }, caption };
+    for (const input of [
+      ...messageVariants(text),
+      { update_id, business_message: message },
+      { update_id, edited_business_message: message },
+      { update_id, channel_post: channel },
+      { update_id, edited_channel_post: channel },
+    ]) {
+      expect(await post(handler, input)).toBe(200);
+    }
+  }
+  for (const input of [
+    ...argumentCommands.flatMap((text) => messageVariants(text, [{ type: "code", offset: 0, length: text.length }])),
+    ...argumentCommands.flatMap((text) => messageVariants("Zeus " + text, [zeusMention])),
+    ...bomCommands.flatMap((text) => messageVariants("Zeus " + text, [zeusMention])),
+    ...mentionArguments.flatMap(([name, arg]) => messageVariants(name + "Анна" + arg, [{ ...zeusMention, offset: name.length }])),
+    ...formats.flatMap((mark) => messageVariants("/status" + mark + ", статистика сайта", [
+      { type: "bot_command", offset: 0, length: 7 },
+    ])),
+    ...messageVariants("/custom file.txt", [{ type: "bot_command", offset: 0, length: 7 }]),
+    ...messageVariants("Zeus —/portfolio статистика сайта", [zeusMention]),
+    ...messageVariants("@fixture_bot: /reset", [{ type: "mention", offset: 0, length: 12 }]),
+    ...messageVariants("Zeus /status, статистика сайта", [zeusMention]),
+    ...messageVariants("/statusАнна, статистика сайта", [{ ...zeusMention, offset: 7 }]),
+    ...messageVariants("/status.Анна, статистика сайта", [{ ...zeusMention, offset: 8 }]),
+    ...messageVariants("Zeus /stop.Анна", [
+      { ...zeusMention, offset: 12, length: 3 },
+      zeusMention,
+      { ...zeusMention, offset: 11, length: 3 },
+    ]),
+    ...messageVariants("Zeus 💬 Зевс /stop@fixture_bot…", [zeusMention, { ...zeusMention, offset: 5, length: 7 }]),
+    ...messageVariants("@alice @fixture_bot /reset", [
+      { type: "mention", offset: 0, length: 6 },
+      { type: "mention", offset: 7, length: 12 },
+    ]),
+  ]) expect(await post(handler, input)).toBe(200);
+  for (const blocks of [
+    ...argumentCommands.map((text) => [paragraph(text)]),
+    ...formatCommands.map((text) => [paragraph(text)]),
+    ...bomCommands.flatMap((text) => [
+      [paragraph(text)], [paragraph([{ type: "text_mention", text: "Zeus" }, " " + text])],
+    ]),
+    ...mentionArguments.map(([name, arg]) => [paragraph([name, { type: "text_mention", text: "Анна" }, arg])]),
+    [paragraph([{ type: "bot_command", text: "/custom", bot_command: "/custom" }, " file.txt"])],
+    [paragraph(status)],
+    [paragraph("/unknown-name")],
+    [paragraph(["/", { type: "bold", text: "status" }, "@имя_бота, статистика сайта"])],
+    [paragraph([{ type: "text_mention", text: "Zeus" }, "：/new"])],
+    [paragraph([{ type: "text_mention", text: "Zeus" }, " /new"])],
+    [paragraph(["/stop.", { type: "text_mention", text: "Анна" }])],
+    [paragraph("/статус@имя_бота, статистика сайта")],
+    [{ type: "photo", caption: { text: status } }],
+    [{ type: "details", blocks: [{ type: "slideshow", blocks: [{ type: "video", caption: { credit: "/reset" } }] }] }],
+    [{ type: "divider" }, { type: "list", items: [{ label: "", blocks: [paragraph("/stop…")] }] }],
+    [{ type: "table", cells: [[{ text: ["/st", { type: "italic", text: "op" }] }]] }],
+    [{ type: "buttons", buttons: [{ text: "/help" }] }],
+  ]) {
+    for (const input of richVariants(blocks)) expect(await post(handler, input)).toBe(200);
+  }
+  const mixed = update("статистика сайта");
+  expect(await post(handler, { ...mixed, message: { ...mixed.message, rich_message: { blocks: [paragraph(status)] } } })).toBe(200);
+  expect(await post(handler, { ...mixed, message: { ...mixed.message, rich_message: {} } })).toBe(200);
+  for (const effect of [identity, lookup, send, ledger.has, ledger.reserve, relay])
+    expect(effect).not.toHaveBeenCalled();
+  expect(accepts("/portfolio")).toBe(false);
+  expect(accepts("/portfolio@bot")).toBe(false);
+});
+
+test("ordinary messages, paths, URLs and confirmation callbacks still reach the gateway", async () => {
+  const forwarded: unknown[] = [];
+  const reports = new OwnerReports(() => owner, async () => ({}), "default", sendPrivate, memoryRetryLedger());
+  const handler = webhook(reports, "default", () => webhookSecret, async (body) => {
+    forwarded.push(JSON.parse(body));
+    return 200;
+  });
+  for (const text of [
+    "Лимиты",
+    "Что значит /portfolio@bot?",
+    "Поясни /stop…",
+    "/portfolio/index.html",
+    "/tmp/name",
+    "/file.ext",
+    "/stop@fixture_bot.txt",
+    "/tmp/a.txt сравни с /tmp/b.txt",
+    "/notes.txt поясни «/status»",
+    "/My Report.pdf поясни /stop…",
+    "https://example.org/status",
+  ]) {
+    const input = update(text);
+    expect(await post(handler, input)).toBe(200);
+    expect(forwarded.at(-1)).toEqual(input);
+  }
+  for (const text of [...spacedPaths, "/new/file", "/lost+found/report.txt", "/C++/guide.pdf", "/notes[1].txt", "/a,b/README", "/draft(2).отчёт"]) {
+    for (const input of messageVariants(text)) {
+      expect(await post(handler, input)).toBe(200);
+      expect(forwarded.at(-1)).toEqual(input);
+    }
+  }
+  for (const input of [
+    ...spacedPaths.flatMap((text) => messageVariants(text, [{ type: "code", offset: 0, length: text.length }])),
+    ...messageVariants("Zeus поясни /status", [zeusMention]),
+    ...messageVariants("Zeus /notes[1].txt", [zeusMention]),
+    ...messageVariants("Zeus /new", [{ ...zeusMention, offset: -1, length: 5 }]),
+    ...messageVariants("/stop.Анна", [{ ...zeusMention, offset: 6, length: 5 }]),
+    ...messageVariants("/отчёт.Анна.pdf", [{ ...zeusMention, offset: 7 }]),
+    ...messageVariants("/My Files/@alice/file", [{ type: "mention", offset: 10, length: 6 }]),
+    ...messageVariants("/docs@alice/file", [{ type: "mention", offset: 5, length: 6 }]),
+    ...messageVariants("Что значит /статусАнна?", [{ ...zeusMention, offset: 18 }]),
+  ]) {
+    expect(await post(handler, input)).toBe(200);
+    expect(forwarded.at(-1)).toEqual(input);
+  }
+  for (const blocks of [
+    ...spacedPaths.map((text) => [paragraph(text)]),
+    [paragraph(["/Program Files/Docs/report.pdf ", status])],
+    [paragraph("Лимиты")],
+    [paragraph(["Что значит ", status, "?"])],
+    [paragraph(["/C", { type: "bold", text: "++/guide.pdf" }])],
+    [paragraph(["/отчёт.", { type: "text_mention", text: "Анна" }, ".pdf"])],
+    [{ type: "photo", caption: { text: "/notes[1].txt", credit: status } }],
+    [{ type: "details", summary: "https://example.org/help", blocks: [paragraph(status)] }],
+    [{ type: "list", items: [{ label: "Пример", blocks: [paragraph("/reset")] }] }],
+    [{ type: "buttons", buttons: [{ text: "Подтвердить", data: "/status" }] }],
+  ]) {
+    for (const input of richVariants(blocks)) {
+      expect(await post(handler, input)).toBe(200);
+      expect(forwarded.at(-1)).toEqual(input);
+    }
+  }
+  const { update_id, message } = update("/status");
+  const { chat, date, message_id, from } = message;
+  const callback = { id: "button", data: "/confirm", from };
+  const rich = { ...message, text: undefined, rich_message: { blocks: [paragraph(status)] } };
+  for (const origin of [message, rich]) {
+    expect(await post(handler, { update_id, callback_query: { ...callback, message: origin } })).toBe(200);
+    expect(forwarded.at(-1)).toEqual({ update_id, callback_query: { ...callback, message: { chat, date, message_id } } });
+  }
 });
 
 test("only authenticated sanitized owner updates reach the native webhook", async () => {

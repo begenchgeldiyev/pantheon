@@ -6,6 +6,7 @@ import {mkdirSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {createImageRpcFixture} from './native-image-rpc.mjs';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
+import {Readable} from 'node:stream';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -20,11 +21,48 @@ registerHooks({
     if(url.endsWith('/'+filename('bot-message-B569oFnK.mjs')))
       return {...result,source:String(result.source)+`\nexport { buildTelegramMessageContext ${december?', telegramSessionStoreRuntime, dispatchTelegramMessage':''} };`};
     if(url.endsWith('/'+filename('agent-runner-run-3xhrTB12.mjs')))
-      return {...result,source:String(result.source)+'\nexport { prepareReplyAgentPayloads, resolveFollowupDeliveryDecision, resolveFollowupCompletion, handleReplyAgentRunError, handleAgentExecutionError, deliverFollowupDecision };'};
+      return {...result,source:String(result.source)+`\nexport { prepareReplyAgentPayloads, resolveFollowupDeliveryDecision, resolveFollowupCompletion, handleReplyAgentRunError, handleAgentExecutionError, deliverFollowupDecision${december?', createAgentRunEventHandler, settleAgentFallbackCycle':''} };`};
+    if(december && url.endsWith('/agent-turn-service-BScNfuRP.mjs'))
+      return {...result,source:String(result.source)+'\nexport { buildAgentSessionPatch };'};
+    if(december && url.endsWith('/get-reply-j5D7YrnK.mjs'))
+      return {...result,source:String(result.source)+'\nexport { handleInlineActions };'};
+    if(december && url.endsWith('/failure-alerts-AOg0EKP1.mjs'))
+      return {...result,source:String(result.source)+'\nexport { buildFailureAlertPayload };'};
+    if(december && url.endsWith('/approval-handler.runtime-AhbQ1KDy.mjs'))
+      return {...result,source:String(result.source).replace('await sendTypingTelegram(', 'await globalThis.fixtureApprovalTyping(')
+        .replace('await sendDurableMessageBatch(', 'await globalThis.fixtureApprovalBatch(')};
+    if(december && url.endsWith('/server-aux-handlers-DvBa2nR5.mjs'))
+      return {...result,source:String(result.source)+'\nexport { createExecApprovalForwarder };'};
+    if(december && url.endsWith('/exec-approval-forwarder.runtime-BkOnSPo7.mjs'))
+      // Supply an empty session snapshot. Native target resolution still uses the turn origin.
+      return {...result,source:String(result.source).replace('export{resolveExecApprovalSessionTargetAsync,sendDurableMessageBatchCore};',`
+        export {resolveTarget as resolveExecApprovalSessionTargetAsync,record as sendDurableMessageBatchCore};
+        function resolveTarget(e){return resolveExecApprovalSessionTargetAsync({...e,sessionDelivery:{}})}
+        function record(e){return globalThis.fixtureApprovalBatch(e)}`)};
+    if(december && url.endsWith('/bash-tools-D4gAMicm.mjs'))
+      return {...result,source:String(result.source)+'\nexport { buildExecApprovalPendingToolResult };'};
+    if(december && url.endsWith('/embedded-agent-subscribe-BSGhqxNz.mjs'))
+      return {...result,source:String(result.source)+'\nexport { emitToolResultOutput };'};
+    if(december && url.endsWith('/agentsapi-attempt-D-bEx7Fl.mjs')){
+      // Invoke just the real startup deadline callback without creating a client or starting a timer.
+      const callback=String(result.source).match(/timeoutMs:12e4,settlementTimeoutMs:3e4,signal:p\.signal,onTimeout:(\(\)=>\{.*?p\.abort\(C\)\})/s);
+      assert.ok(callback);
+      return {...result,source:String(result.source)+'\nexport function startupTimeout(){let C;const p=new AbortController();('+callback[1]+')();return p.signal.reason}'};
+    }
+    if(december && url.endsWith('/server-cron-CSOf2-r2.mjs')){
+      // Keep native "last" resolution. Supply session data and record the announcement offline.
+      const session='inheritSessionThread:e.inheritSessionThread,boundConversationKey:a.conversationKey';
+      const send='sendCronAnnouncePayloadStrict({deps:e.deps,cfg:r,agentId:n,jobId:e.job.id';
+      const source=String(result.source);
+      assert.ok(source.includes(session)&&source.includes(send));
+      return {...result,source:source.replace(session,session+',sessionContext:e.deps.sessionContext')
+        .replace(send,send.replace('sendCronAnnouncePayloadStrict','e.deps.recordAlert'))+
+        '\nexport { sendGatewayCronFailureAlertUnderAdmission };'};
+    }
     if(url.endsWith('/'+filename('embedded-agent-BgECZgbU.mjs')))
-      return {...result,source:String(result.source)+'\nexport { completeEmbeddedRun, resolveEmbeddedRunTerminalTimeout };'};
+      return {...result,source:String(result.source)+`\nexport { completeEmbeddedRun, resolveEmbeddedRunTerminalTimeout${december?', handleRetryLimitExhaustion, recoverEmbeddedRunOverflow':''} };`};
     if(url.endsWith('/'+filename('transport-status-DiKPKDxR.mjs')))
-      return {...result,source:String(result.source)+'\nexport { createTelegramCallbackRouter };'};
+      return {...result,source:String(result.source)+`\nexport { createTelegramCallbackRouter ${december?', createTelegramIngressMonitor':''} };`};
     // Keep native tool and queue preparation. Replace only the transport
     // boundaries so no message action opens a gateway connection.
     if(december && url.endsWith('/route-reply-T6z4XRpg.mjs'))
@@ -46,6 +84,7 @@ registerHooks({
     return result;
   },
   resolve(spec,context,next) {
+    if(spec==='./queries'&&context.parentURL?.endsWith('/pantheon-portfolio/index.ts'))return next('./queries.ts',context);
     return next(['./controls','./notes','./voice'].includes(spec) && context.parentURL?.endsWith('/pantheon-dialogue/index.ts') ? spec+'.ts' : spec,context);
   },
 });
@@ -64,6 +103,165 @@ const {prepareReplyAgentPayloads,resolveFollowupDeliveryDecision,resolveFollowup
 const {t:stateKey}=await load('reply-operation-run-state-BQata21S.mjs');
 const {n:bindReplyInputChannel}=await load('host-private-capabilities-eTr803c9.mjs');
 const {o:buildFailure}=await load('agent-runner-failure-reply-CxNfPykt.mjs');
+
+test('Telegram system prompts keep persona and approval advice without chat commands',{skip:!december},async()=>{
+  const {t:build,n:buildParts}=await load('system-prompt-config-Dwr6GhtX.mjs');
+  const config={commands:{native:false},channels:{telegram:{commands:{native:false}}}};
+  const options={config,workspaceDir:tmpdir(),toolNames:['exec','message'],nativeCommandGuidanceLines:['Try /plugin'],
+    sandboxInfo:{enabled:true,elevated:{allowed:true,fullAccessAvailable:false,defaultLevel:'ask'}}};
+  for(const [agentId,chatType,template,advice] of [
+    ['zeus','direct','gods/zeus','«Лимиты»'],
+    ['hestia','group','shared-agent-template/hestia','Не предлагай команды со слешем'],
+  ]){
+    const content=readFileSync(new URL(`../${template}/AGENTS.md`,import.meta.url),'utf8');
+    const params={...options,runtimeInfo:{agentId,channel:'telegram',chatType,capabilities:['inlineButtons']},
+      contextFiles:[{path:'AGENTS.md',content}]};
+    const {systemPrompt,turnEnvironment}=await buildParts(params);
+    for(const prompt of [await build(params),systemPrompt+'\n'+turnEnvironment]){
+      assert.ok(prompt.includes(advice));
+      assert.match(prompt,/Reasoning=off; hidden unless on\/stream\./);
+      assert.match(prompt,/Current elevated level: ask/);
+      assert.match(prompt,/native card or buttons/);
+      assert.doesNotMatch(prompt,/(?:^|[\s`])\/(?:reasoning|status|approve|update|openclaw|elevated|plugin)\b/);
+      assert.ok(prompt.includes('https://github.com/openclaw/openclaw'));
+    }
+  }
+  const note='Keep /status in https://example.org/status and /status/log.txt';
+  assert.ok((await build({...options,runtimeInfo:{channel:'telegram'},extraSystemPrompt:note})).includes(note));
+  const cli=await build({...options,runtimeInfo:{channel:'cli'},promptSurface:'cli_backend'});
+  assert.match(cli,/Toggle \/reasoning; \/status shows when enabled\./);
+  for(const command of ['`/approve`','`/update`','`/openclaw`','/elevated on','Try /plugin'])assert.ok(cli.includes(command),command);
+});
+
+test('fresh Hestia topic suppresses command advice without a delivery channel',{skip:!december},async()=>{
+  const {buildAgentSessionPatch}=await load('agent-turn-service-BScNfuRP.mjs');
+  const {t:resolvePrompt}=await load('runtime-prompt-CHjs4wZX.mjs');
+  const {t:build,n:buildParts}=await load('system-prompt-config-Dwr6GhtX.mjs');
+  const config={agents:{entries:{hestia:{}}},channels:{telegram:{commands:{native:false,nativeSkills:false}}}};
+  const content=readFileSync(new URL('../shared-agent-template/hestia/AGENTS.md',import.meta.url),'utf8');
+  // Hestia starts a new topic with subagent.run({sessionKey,deliver:false}).
+  const sessionKey='agent:hestia:telegram:group:-100111:topic:34';
+  const {patch,isNewSession}=await buildAgentSessionPatch({cfg:config,sessionAgentId:'hestia',
+    canonicalSessionKey:sessionKey,explicitSessionKey:sessionKey,now:Date.now(),resetPolicy:{},
+    normalizedSpawned:{},storePath:join(tmpdir(),'sessions.json')});
+  assert.ok(isNewSession);
+  assert.equal(patch.delivery.kind,'none');
+  const {runtimeInfo}=await resolvePrompt({config,agentId:'hestia',sessionKey,sessionId:patch.sessionId,
+    preparedSessionEntry:patch,workspaceDir:tmpdir(),preparedRepoRoot:null,preparedGitCoauthorPrompt:null});
+  assert.equal(runtimeInfo.channel,undefined);
+  const options={config,workspaceDir:tmpdir(),runtimeInfo,toolNames:['exec','message'],
+    nativeCommandGuidanceLines:['Try /plugin'],contextFiles:[{path:'AGENTS.md',content}]};
+  const {systemPrompt,turnEnvironment}=await buildParts(options);
+  for(const prompt of [await build(options),systemPrompt+'\n'+turnEnvironment]){
+    assert.match(prompt,/Не предлагай команды со слешем/);
+    assert.deepEqual(prompt.match(/(?:^|[\s`])\/(?:reasoning|status|approve|update|openclaw|plugin)\b/g),null);
+    assert.match(prompt,/native card or buttons/);
+  }
+  for(const other of [{channel:'discord'},{sessionKey:'agent:hestia:main'},{sessionKey:sessionKey+':child'}]){
+    const prompt=await build({...options,runtimeInfo:{...runtimeInfo,...other}});
+    assert.match(prompt,/Toggle \/reasoning; \/status shows when enabled\./);
+    assert.ok(prompt.includes('`/approve`'));
+  }
+});
+
+test('installed skill with a filename and no command entity stays inert on Telegram',{skip:!december},async t=>{
+  const workspaceDir=mkdtempSync(join(tmpdir(),'telegram-skill-'));
+  const dir=join(workspaceDir,'skills','fileprobe');
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'SKILL.md'),'---\nname: fileprobe\ndescription: Fixture only\nuser-invocable: true\ncommand-dispatch: tool\ncommand-tool: fakeprobe\n---\nFixture only\n');
+  const accountId='default',agentId='zeus',text='/fileprobe report.pdf';
+  const cfg={agents:{entries:{zeus:{default:true,workspace:workspaceDir,identity:{name:'Зевс'}}}},
+    channels:{telegram:{allowFrom:['123'],commands:{native:false,nativeSkills:false}}},
+    commands:{ownerAllowFrom:['telegram:123'],native:false,nativeSkills:false}};
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');
+  setConfig(cfg);
+  t.after(()=>{clear();rmSync(workspaceDir,{recursive:true,force:true});});
+  const {a:prepare}=await load('chat-commands-YWJsqdRG.mjs');
+  const skillCommands=await prepare({cfg,agentId,workspaceDir});
+  assert.equal(skillCommands.find(c=>c.name==='fileprobe')?.dispatch?.toolName,'fakeprobe');
+  const message={text,chat:{type:'private',id:123},from:{id:123,is_bot:false},message_id:7};
+  const dm={update_id:99,message};
+  const edit={update_id:100,edited_message:{...message,text:undefined,caption:'Зевс, /FILEPROBE report.pdf',
+    chat:{type:'supergroup',id:-100111},photo:[{file_id:'fixture'}]}};
+  // Masking the mention separates the installed command from its .pdf argument.
+  const entities=[{type:'text_mention',offset:10,length:4,user:{id:345,is_bot:false,first_name:'Анна'}}];
+  const masked={update_id:101,message:{...message,text:'/fileprobeАнна.pdf',entities}};
+  const commands=[dm,edit,masked,
+    {update_id:102,message:{...masked.message,text:'/fileprobeАнна.pdf, статистика сайта'}},
+    {update_id:103,edited_message:{...message,text:undefined,caption:masked.message.text,caption_entities:entities,
+      photo:[{file_id:'fixture'}]}},
+    {update_id:104,message:{...message,text:undefined,rich_message:{blocks:[{type:'paragraph',
+      text:['/fileprobe',{type:'text_mention',text:'Анна',user_id:345},'.pdf']}]}}}];
+  await t.test('polling, webhook and queue restart',async()=>{
+    const {createTelegramIngressMonitor:monitor}=await load('transport-status-DiKPKDxR.mjs');
+    const {t:createQueue}=await load('ingress-queue-DfM2j_UN.mjs');
+    const open=()=>createQueue({channelId:'telegram',accountId,stateDir:workspaceDir});
+    const queue=open(),seen=[];
+    for(const update of [dm,masked]){
+      const updateId=update.update_id;
+      await queue.enqueue(String(updateId).padStart(16,'0'),{version:1,updateId,receivedAt:Date.now(),update},{laneKey:'telegram:123'});
+    }
+    const ingress=monitor({queue:open(),accountId,getConfig:()=>cfg,onError:assert.fail,
+      dispatch:async update=>{seen.push(update);return {kind:'completed'};}});
+    ingress.start();
+    try {
+      await ingress.waitForIdle();
+      assert.deepEqual(seen,[]);
+      assert.deepEqual(await queue.listUnsettled(),{pending:[],claims:[]});
+      for(const update of commands)assert.deepEqual(await ingress.admit(update),{kind:'ignored'});
+      assert.deepEqual(await ingress.admitBatch(commands),commands.map(()=>({kind:'ignored'})));
+      const ordinary={update_id:105,message:{...message,text:'/My Report.pdf'}};
+      assert.equal((await ingress.admit(ordinary)).kind,'durable');
+      await ingress.waitForIdle();
+      assert.deepEqual(seen,[ordinary]);
+    } finally {await ingress.stop();}
+  });
+  await t.test('portfolio rejects before owner lookup or relay',async()=>{
+    const {webhook,OwnerReports}=await import('../plugins/pantheon-portfolio/index.ts');
+    const secret='x'.repeat(32),calls=[];
+    const reports=new OwnerReports(()=>{calls.push('owner');return '123';},assert.fail,accountId,assert.fail,
+      {has(){calls.push('ledger');return false;},reserve:assert.fail});
+    const handler=webhook(reports,accountId,()=>secret,async body=>{calls.push(JSON.parse(body));return 200;},
+      {config:cfg,runtime:createRuntime()});
+    const post=async update=>{
+      const req=Object.assign(Readable.from([Buffer.from(JSON.stringify(update))]),{method:'POST',
+        headers:{'x-telegram-bot-api-secret-token':secret}});
+      const res={end(){}};
+      await handler(req,res);
+      assert.equal(res.statusCode,200);
+    };
+    for(const update of commands)await post(update);
+    const {admitTelegram}=await load('pantheon-telegram-boundary.mjs');
+    const {t:refresh}=await load('refresh-state-DQEO5OFV.mjs');
+    const next=join(workspaceDir,'skills','nextprobe');
+    mkdirSync(next);
+    writeFileSync(join(next,'SKILL.md'),'---\nname: nextprobe\ndescription: Fixture only\n---\nFixture only\n');
+    refresh({workspaceDir});
+    const added={...dm,message:{...message,text:'/nextprobe report.pdf'}};
+    await post(added);
+    assert.equal(await admitTelegram(cfg,accountId,added),false);
+    assert.deepEqual(calls,[]);
+    for(const text of ['/My Report.pdf','/My Report.pdf поясни /fileprobe','/fileprobe/file','поясни /fileprobe']){
+      const ordinary={...dm,message:{...message,text}};
+      await post(ordinary);
+      assert.deepEqual(calls.at(-1),ordinary);
+      assert.equal(await admitTelegram(cfg,accountId,ordinary),true);
+    }
+  });
+  await t.test('inline actions independently ignore Telegram slash skills',async()=>{
+    const {handleInlineActions}=await load('get-reply-j5D7YrnK.mjs');
+    async function run(channel){
+      const ctx={Provider:channel,Surface:channel,OriginatingChannel:channel,ChatType:'direct',SenderId:'123',
+        To:channel+':123',From:channel+':123',AccountId:accountId,Body:text};
+      return handleInlineActions({ctx,sessionCtx:ctx,cfg,agentId,workspaceDir,sessionKey:'agent:zeus:main',
+        model:'fixture',provider:'fixture',typing:{cleanup(){}},skillCommands,allowTextCommands:true,
+        command:{rawBodyNormalized:text,commandBodyNormalized:text,isAuthorizedSender:true,senderIsOwner:true,
+          channelId:channel,senderId:'123'},directives:{},cleanedBody:text});
+    }
+    assert.equal((await run('telegram')).kind,'continue');
+    assert.match((await run('discord')).reply.text,/Tool not available: fakeprobe/);
+  });
+});
 
 // The embedded SDK can finish silently while the outer Telegram runner still
 // creates an interactive failure. Exercise both immediate and queued decisions.
@@ -772,7 +970,9 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
   const ownerCases=[{output:'NO_REPLY'},{output:''},{output:'Готово.',reply:'Готово.'},
     {output:'Не удалось перенести встречи: календарь отклонил изменения.',reply:'Не удалось перенести встречи: календарь отклонил изменения.'},
     {handoff:'accepted'},{handoff:'rejected',reply:'Передача отклонена.'},{handoff:'pending'},{output:'NO_REPLY',throwsAfterAcceptance:true},
-    {handoff:'accepted',photo:true}];
+    {handoff:'accepted',photo:true},
+    ...december?['Как дела?','поясни /status и /help','спроси /model','/tmp/notes.txt поясни /status']
+      .map(text=>({text,output:'Пример.',reply:'Пример.'})):[]];
   const getReplyFromConfig=december?(await load('get-reply-j5D7YrnK.mjs')).t:
     (await (await load('dispatch-from-config.runtime.js')).r()).getReplyFromConfig;
   const {n:readTerminalOutcome}=await load('agent-run-terminal-outcome-BOQC0T2X.mjs');
@@ -810,12 +1010,12 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
     assert.equal(result.meta.terminalReplyKind,'silent-empty',JSON.stringify(result.payloads));
     assert.equal((await repliesFor(result,undefined,{agentId,inputProvenance})).completion.outcome,'silent');
   }
-  for(const [index,{output,reply,handoff,throwsAfterAcceptance,photo}] of ownerCases.entries()) {
+  for(const [index,{output,reply,handoff,throwsAfterAcceptance,photo,text}] of ownerCases.entries()) {
     ownerOutput=output;
     admission=handoff;
     if(handoff)action={id:'sessions_send',args:{sessionKey:'agent:seneca:main',message:'fixture',timeoutSeconds:0}};
     const ownerTurn=photo?await ingress({...message,message_id:1241+index,text:'Сделай проверку',reply_to_message:upload},[],{},
-      [{path,kind:'image',contentType:'image/png'}]):await ingress({...message,message_id:1241+index,text:'Сделай проверку'});
+      [{path,kind:'image',contentType:'image/png'}]):await ingress({...message,message_id:1241+index,text:text??'Сделай проверку'});
     assert.equal(ownerTurn.SessionKey,'agent:zeus:main');
     const beforeTurns=requests.length,beforeHandoffs=dispatched.length,finals=[];
     const dispatchResult=await dispatch({ctx:ownerTurn,cfg,
@@ -826,6 +1026,16 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       dispatcher:{getQueuedCounts:()=>({final:finals.length,block:0,tool:0}),getFailedCounts:()=>({final:0,block:0,tool:0}),waitForIdle:async()=>{},
         sendFinalReply(payload){finals.push(payload.text);return true;}}});
     if(!handoff)assert.equal(requests.length-beforeTurns,1,JSON.stringify(finals));
+    if(text)assert.ok(JSON.stringify(requests[beforeTurns].input).includes(text),text);
+    if(text==='Как дела?'){
+      const {t:createTools}=await load('openclaw-tools-D0iswJkw.mjs');
+      const cli=createTools({config:cfg,agentChannel:'cli',agentSessionKey:'agent:zeus:main',workspaceDir:dir,disablePluginTools:true});
+      const description=cli.find(tool=>tool.name==='openclaw').description;
+      assert.ok(description.includes('buttons or `/approve`'));
+      const {tools}=requests[beforeTurns];
+      assert.equal(tools.find(tool=>tool.name==='openclaw').description,description.replace('buttons or `/approve`','buttons'));
+      assert.doesNotMatch(JSON.stringify(tools),/\/approve\b/);
+    }
     assert.equal(dispatched.length-beforeHandoffs,handoff?1:0);
     if(handoff){
       assert.equal(dispatched[beforeHandoffs].sessionKey,'agent:seneca:main');
@@ -941,6 +1151,520 @@ async function replyFormatFixture(t,failSpeech) {
   const message={date:Math.floor(Date.now()/1000),chat:{type:'private',id:123},from:{id:123,is_bot:false,first_name:'Test'}};
   return {home,cfg,message,account,speech,audioPath};
 }
+
+test('native provider failures omit command recovery only on Telegram',{skip:!december},async()=>{
+  const {t:prepare}=await load('provider-failure-payload-BPIbN3Er.mjs');
+  for(const [failoverReason,advice] of [['rate_limit','/model'],['billing','/model'],['auth','/login']]){
+    const failure={failoverReason,provider:'fixture',model:'fixture'};
+    const notice=channel=>prepare({failure},{channel,allowedRecovery:['switch_model','sign_in']}).text;
+    const slack=notice('slack');
+    assert.ok(slack.includes('Send '+advice));
+    assert.equal(notice('telegram'),slack.split(' Send ')[0]);
+  }
+});
+
+function pendingApproval(approvalKind,origin={}){
+  const request={
+    exec:{command:'pwd',cwd:'/tmp/fixture',host:'gateway',ask:'always',warningText:'Check the directory.'},
+    plugin:{title:'Fixture action',description:'Read /tmp/fixture',allowedDecisions:['allow-once','deny']},
+    'system-agent':{proposalHash:'fixture',sessionId:'fixture',description:'Change /tmp/fixture'},
+  }[approvalKind];
+  return {approvalKind,id:randomUUID(),createdAtMs:Date.now(),expiresAtMs:Date.now()+60_000,
+    request:{...request,agentId:'zeus',...origin}};
+}
+
+function recordApprovalBatches(t){
+  const batches=[];
+  globalThis.fixtureApprovalBatch=async batch=>{
+    batches.push(batch);
+    return {status:'sent',results:[{messageId:'1234'}]};
+  };
+  globalThis.fixtureApprovalTyping=async()=>{};
+  t.after(()=>{delete globalThis.fixtureApprovalBatch;delete globalThis.fixtureApprovalTyping;});
+  return batches;
+}
+
+test('native Telegram pending approvals keep service buttons in DMs and topics',{skip:!december},async t=>{
+  const {telegramApprovalNativeRuntime:runtime}=await load('approval-handler.runtime-AhbQ1KDy.mjs');
+  const {n:view}=await load('approval-view-model-O72pIVoc.mjs');
+  const {u:parse}=await load('native-command-callback-data-Ch8UCqPk.mjs');
+  const batches=recordApprovalBatches(t);
+  for(const approvalKind of ['exec','plugin','system-agent'])for(const topic of [false,true])
+    await t.test(approvalKind+(topic?' topic':' DM'),async()=>{
+      const request=pendingApproval(approvalKind);
+      const args={cfg:{},accountId:'default',context:{token:'fixture'},request,approvalKind,view:view(request),nowMs:Date.now()};
+      const pendingPayload=await runtime.presentation.buildPendingPayload(args);
+      const preparedTarget=topic?{chatId:'-100123',messageThreadId:34}:{chatId:'123'};
+      const entry=await runtime.transport.deliverPending({...args,preparedTarget,pendingPayload});
+      assert.equal(entry.messageId,'1234');
+      const {channel,to,payloads:[payload]}=batches.pop();
+      assert.equal(channel,'telegram');
+      assert.equal(to,topic?'telegram:-100123:topic:34':'telegram:123');
+      assert.match(payload.text,/Expires in/);
+      assert.match(payload.text,approvalKind==='exec'?/Check the directory\.[\s\S]*pwd/:/\/tmp\/fixture/);
+      assert.deepEqual(payload.channelData.telegram.buttons.flat().map(b=>parse(b.callback_data)),
+        ['allow-once','deny'].map(decision=>({type:'approval',approvalKind,approvalId:request.id,decision})));
+      assert.doesNotMatch(payload.text,/\/approve|Reply with:|Run:|Other options:/);
+    });
+});
+
+test('forwarded pending approvals use the destination for guidance',{skip:!december},async t=>{
+  const {createExecApprovalForwarder}=await load('server-aux-handlers-DvBa2nR5.mjs');
+  const {n:buildPendingPayload}=await load('monitor-BoyJssom.mjs');
+  const {O:setConfig,t:clear}=await load('runtime-snapshot-vj1MIh8M.mjs');
+  const batches=recordApprovalBatches(t);
+  t.after(()=>{clear();activate(empty());});
+  const targets=[{channel:'telegram',to:'123'},{channel:'telegram',to:'-100123',threadId:34},{channel:'slack',to:'C123'}];
+  const forwarding={enabled:true,mode:'targets',targets};
+  setConfig({approvals:{exec:forwarding,plugin:forwarding}});
+  for(const [kind,method] of [['exec','handleRequested'],['plugin','handlePluginApprovalRequested'],['system-agent','handleSystemAgentApprovalRequested']])
+    for(const renderer of kind==='exec'?[false,true]:[false])await t.test(kind+(renderer?' Telegram renderer':''),async()=>{
+      const registry=empty();
+      if(renderer)registry.channels.push({plugin:{id:'telegram',approvalCapability:{render:{exec:{buildPendingPayload}}}}});
+      activate(registry);
+      batches.length=0;
+      const forwarder=createExecApprovalForwarder();
+      try{
+        for(const target of kind==='system-agent'?targets:[targets[2]]){
+          const request=pendingApproval(kind,{turnSourceChannel:target.channel,turnSourceTo:target.to,turnSourceThreadId:target.threadId});
+          assert.equal(await forwarder[method](request),true);
+        }
+      }finally{await forwarder.stop();}
+      assert.equal(batches.length,targets.length);
+      for(const {channel,to,threadId} of targets){
+        const batch=batches.find(b=>b.channel===channel&&b.to===to);
+        assert.equal(batch.threadId,threadId);
+        const [payload]=batch.payloads;
+        assert.match(payload.text,kind==='exec'?/Check the directory\.[\s\S]*pwd/:/\/tmp\/fixture/);
+        assert.deepEqual(payload.presentation.blocks[0].buttons.map(b=>b.action.decision),['allow-once','deny']);
+        if(channel==='slack')assert.match(payload.text,/Reply with: \/approve/);
+        else {
+          assert.doesNotMatch(payload.text,/\/approve|Reply with:|Run:|Other options:|awaiting your decision in this chat/);
+          assert.match(payload.text,/Control UI/);
+        }
+      }
+    });
+});
+
+test('pending exec tool and typed card preserve the actual command',{skip:!december},async()=>{
+  const {buildExecApprovalPendingToolResult}=await load('bash-tools-D4gAMicm.mjs');
+  const {emitToolResultOutput}=await load('embedded-agent-subscribe-BSGhqxNz.mjs');
+  for(const channel of ['telegram','slack']){
+    const command='cat /approve/example';
+    const result=buildExecApprovalPendingToolResult({approvalId:'12345678-fixture',approvalSlug:'12345678',host:'gateway',
+      unavailableReason:null,initiatingSurface:{channel},command,allowedDecisions:['allow-once','allow-always','deny']});
+    const cards=[];
+    await emitToolResultOutput({ctx:{params:{messageChannel:channel,onToolResult:card=>cards.push(card)},state:{}},toolName:'exec',result});
+    assert.equal(cards.length,1);
+    assert.deepEqual(cards[0].presentation.blocks[0].buttons.map(b=>b.action.decision),result.details.allowedDecisions);
+    for(const text of [cards[0].text,result.content[0].text]){
+      assert.ok(text.includes(command));
+      assert.equal(text.replace(command,'').includes('/approve'),channel==='slack',text);
+    }
+  }
+});
+
+test('native approval fallback follows the resolved destination only after submission failure',{skip:!december},async t=>{
+  const {t:createCoordinator}=await load('approval-native-route-coordinator-BK4rA3Lo.mjs');
+  for(const channel of ['telegram','slack'])for(const topic of [false,true])for(const explicit of [false,true])
+    await t.test([channel,topic?'topic':'DM',explicit?'request':'report'].join(' '),async t=>{
+      const coordinator=createCoordinator(),calls=[];
+      t.after(()=>coordinator.close());
+      const reporter=coordinator.createReporter({channel,handledKinds:new Set(['exec']),accountId:'fixture',
+        shouldHandle:()=>true,classifyRoute:()=>'bound-or-explicit',requestGateway:async(...args)=>{calls.push(args);}});
+      reporter.start();
+      const originTarget={to:topic?'-100123':'123',threadId:topic?'11':undefined};
+      const target={target:originTarget,surface:'origin'};
+      for(const outcome of ['submitted','uncertain','failed']){
+        const request={id:'01234567-'+outcome,expiresAtMs:Date.now()+60_000,request:{allowedDecisions:['allow-once','deny'],
+          ...explicit?{turnSourceChannel:channel,turnSourceTo:originTarget.to,turnSourceThreadId:originTarget.threadId}:{}}};
+        const input={approvalKind:'exec',request};
+        assert.equal((await reporter.selectRequest(input)).kind,'selected');
+        await reporter.reportDelivery({...input,deliveryPlan:{targets:[target],originTarget,notifyOriginWhenDmOnly:false},
+          deliveredTargets:outcome==='submitted'?[target]:[],uncertainTargets:outcome==='uncertain'?[target]:[]});
+        if(outcome!=='failed')assert.deepEqual(calls,[]);
+      }
+      assert.equal(calls.length,1);
+      const [[method,{message,...route}]]=calls;
+      assert.equal(method,'send');
+      assert.deepEqual(route,{channel,...originTarget,accountId:'fixture',idempotencyKey:'approval-route-notice:01234567-failed'});
+      assert.match(message,/Approval required.*couldn’t deliver/);
+      if(channel==='slack')assert.match(message,/Reply with: \/approve 01234567 allow-once\|deny/);
+      else {
+        assert.doesNotMatch(message,/\/approve|Reply with/);
+        assert.match(message,/Control UI/);
+      }
+    });
+});
+
+async function requestBudgetFailure(){
+  const {t:check}=await load('request-budget-BFwR0oll.mjs');
+  try {check(32,{contextWindow:1024,fixedTokens:550,pendingTokens:1300});}
+  catch(error){
+    assert.match(error.message,/Use \/context detail to reduce fixed context/);
+    return error.message;
+  }
+  assert.fail('oversized request accepted');
+}
+
+async function transcriptConflictReason(){
+  const {r:TranscriptConflict}=await load('session-mutation-conflict-error-sOsy1qIN.mjs');
+  const {o:resolveFailure}=await load('compact-reasons-DFrGKeUw.mjs');
+  return resolveFailure({error:new TranscriptConflict('fixture')}).reason;
+}
+
+test('native Telegram failure notices omit command text and buttons',{skip:!december},async t=>{
+  const {dispatchTelegramMessage}=await load('bot-message-B569oFnK.mjs');
+  const {r:known}=await load('agent-runner-failure-reply-CxNfPykt.mjs');
+  const {t:ProviderAuthFailure}=await load('provider-auth-failure-2BEU_2Nx.mjs');
+  const {home,cfg,message}=await replyFormatFixture(t,()=>false);
+  let id=43000;
+  async function checkTelegram(cause,replyResolver){
+    for(const streamMode of ['off','progress']){
+      const sent=[],errors=[];
+      const bot={api:{getChat:async()=>({}),setMessageReaction:async()=>true,
+        async sendMessage(to,text,opts){sent.push({text,markup:opts?.reply_markup});return {message_id:++id,chat:{id:to}};},
+        async editMessageText(to,key,text,opts){sent.push({text,markup:opts?.reply_markup});return true;},deleteMessage:async()=>true}};
+      const context=await telegramContext(cfg,bot)({...message,message_id:++id,text:'Проверка'});
+      const result=await dispatchTelegramMessage({context,bot,cfg,runtime:{error:e=>errors.push(String(e))},
+        replyToMode:'off',streamMode,textLimit:4096,telegramCfg:cfg.channels.telegram,
+        opts:replyResolver?{dispatchReplyFromConfig:args=>dispatch({...args,replyResolver})}:{}});
+      assert.equal(result.kind,'completed');
+      assert.deepEqual(errors,[]);
+      assert.match(sent.map(p=>p.text).join('\n'),cause);
+      assert.doesNotMatch(JSON.stringify(sent),/tgcmd:|\/(?:login|reset|new|model|compact|context)\b/);
+      assert.ok(sent.every(p=>!p.markup?.inline_keyboard?.length));
+    }
+  }
+  await t.test('no model configured on the default dispatcher',async()=>{
+    cfg.agents.defaults={skipBootstrap:true,workspace:join(home,'workspace')};
+    const {t:getReply}=await load('get-reply-j5D7YrnK.mjs');
+    const slack=await getReply({Body:'Проверка',Provider:'slack',Surface:'slack',OriginatingChannel:'slack',
+      From:'slack:123',To:'slack:123',SenderId:'123',ChatType:'direct',SessionKey:'agent:zeus:slack:direct:123'},{},cfg);
+    assert.match(slack.text,/send `\/model <provider\/model>` in chat/);
+    await checkTelegram(/No model is configured.*Settings → Models/);
+  });
+  const {t:Session}=await load('agent-session-prompting-haGklWV6.mjs');
+  for(const provider of [undefined,'fixture','unknown','***']){
+    const session=new Session({agent:{state:{isStreaming:false,model:provider?{provider}:undefined}},
+      allowedToolNames:[],modelRegistry:{hasConfiguredAuth:()=>false,isUsingOAuth:()=>false}});
+    session.currentExtensionRunner={hasHandlers:()=>false};
+    const error=await session.prompt('Проверка',{expandPromptTemplates:false}).catch(error=>error);
+    assert.ok(error instanceof Error);
+    assert.match(error.message,/Use \/login/);
+    if(!provider)assert.match(error.message,/Then use \/model/);
+    for(const resolvedVerboseLevel of ['on','full'])await t.test('prompt setup '+(provider??'no model')+' '+resolvedVerboseLevel,async()=>{
+      async function resolve(sessionCtx){
+        const turn={sessionCtx,resolvedVerboseLevel,followupRun:{originatingChannel:sessionCtx.OriginatingChannel,run:{}},
+          replyOperation:{abortSignal:new AbortController().signal,fail(){}}};
+        const result=await handleAgentExecutionError({turn,error,state:{pendingLifecycleTerminal:{backstop:{emit(){}}}},
+          modelPatch:{async fail(){}},timing:{logIfSlow(){}}});
+        return result.payload;
+      }
+      const slack=await resolve({OriginatingChannel:'slack',ChatType:'direct'});
+      if(provider)assert.match(slack.text,/Couldn't sign in/);
+      else assert.match(slack.text,/\/login.*\/model/s);
+      await checkTelegram(provider?/Couldn't sign in/:/No model selected.*Settings → Models/,resolve);
+      const err=new Error('Preflight compaction required but failed: '+error.message);
+      const detail=sessionCtx=>known({err,config:cfg,sessionCtx,resolvedVerboseLevel});
+      assert.match(detail({OriginatingChannel:'slack',ChatType:'direct'}).text,/\/login/);
+      await checkTelegram(provider?/No API key found for (fixture|the selected model|\*{3}).*Check the connection/:/No model selected/,detail);
+    });
+  }
+  await t.test('Agents API startup timeout through the native runner',async()=>{
+    const {startupTimeout}=await load('agentsapi-attempt-D-bEx7Fl.mjs');
+    const {i:sessionError}=await load('agentsapi-errors-nMKh9Yin.mjs');
+    const {o:incompleteTurn}=await load('terminal-notices-B9aluIE5.mjs');
+    const {completeEmbeddedRun}=await load('embedded-agent-BgECZgbU.mjs');
+    const error=sessionError(startupTimeout(),'fixture');
+    assert.equal(error.name,'AgentHarnessPreflightError');
+    for(const messageProvider of ['telegram','slack']){
+      const attempt={terminal:{kind:'failed',source:'prompt',error},assistantTexts:[],sourceReplyDeliveryState:'missing',
+        messagingToolSentTargets:[],messagingToolSentTexts:[],messagingToolSentMediaUrls:[],replayMetadata:{hadPotentialSideEffects:true}};
+      const runParams={messageProvider},prepared={replyDeliveryState:'missing',preparedTerminalReply:{}};
+      const incompleteTurnText=incompleteTurn({attempt,payloadCount:0,terminalFailure:{runParams,prepared}});
+      const {result}=await completeEmbeddedRun({incompleteTurnText,attempt,prepared,runParams,replayState:attempt.replayMetadata,
+        terminalState:{outcome:{status:'error',error}},activeErrorContext:{},resolveReplayInvalid:()=>true,
+        setTerminalLifecycleMeta(){},startedAtMs:Date.now()});
+      for(const text of [incompleteTurnText,result.meta.error.notice]){
+        assert.match(text,/startup stalled for 120 seconds.*Inspect the native session/);
+        assert.equal(text.includes('/reset'),messageProvider==='slack');
+      }
+    }
+    async function resolve(sessionCtx){
+      const turn={sessionCtx,followupRun:{originatingChannel:sessionCtx.OriginatingChannel,run:{}},
+        replyOperation:{abortSignal:new AbortController().signal,fail(){}}};
+      const result=await handleAgentExecutionError({turn,error,state:{pendingLifecycleTerminal:{backstop:{emit(){}}}},
+        modelPatch:{async fail(){}},timing:{logIfSlow(){}}});
+      return result.payload;
+    }
+    assert.match((await resolve({OriginatingChannel:'slack',ChatType:'direct'})).text,/use \/reset to settle it/);
+    await checkTelegram(/startup stalled for 120 seconds.*Inspect the native session.*native service failure.*will not replace/,resolve);
+  });
+  const refresh=reason=>new Error('OAuth token refresh failed for openai-codex: '+reason);
+  const budget=await requestBudgetFailure();
+  const conflict=await transcriptConflictReason();
+  const {t:noModel}=await load('model-selection-config-CUUxlLox.mjs');
+  const preflight=reason=>new Error('Preflight compaction required but failed: '+reason);
+  for(const [err,cause,command,resolvedVerboseLevel] of [
+    [preflight(conflict),/couldn't shorten it\. Try again\.$/,'/compact','off'],
+    ...['on','full'].map(level=>[preflight(conflict),/New messages arrived while compacting, or earlier messages changed/,'Please try /compact again.',level]),
+    [preflight(noModel),/No model is configured.*Settings → Models/,'/model','full'],
+    [preflight('This fork uses a different Claude account from its parent. Send a message in this fork first, then run /compact again.'),
+      /different Claude account.*Send a message in this fork first/,'then run /compact','on'],
+    [preflight('This Claude session belongs to a different account. Send a message with the selected account first, then run /compact again.'),
+      /different account.*Send a message with the selected account first/,'then run /compact','on'],
+    [preflight('CLI backend "fixture" cannot compact with the selected account: Missing profile. Or select an available account with /model, then run /compact again.'),
+      /cannot compact with the selected account.*Missing profile.*select an available account/i,'/model','on'],
+    [preflight(budget),
+      /1024-token model window .*550.*1300.*32.*No further history compaction.*shorten the request.*larger-context model/,'/context detail'],
+    [refresh('invalid_grant'),/needs a new login/,'/login'],
+    [refresh('refresh_token_expired'),/needs a new login/,'/login'],
+    [refresh('connection timeout'),/Model login failed.*openai-codex.*Please try again/,'/login'],
+    [new ProviderAuthFailure('refresh_rejected'),/This sign-in has ended or was rejected/,'/login'],
+    [new Error('Context overflow: prompt too large for the model.'),/Context overflow.*larger-context model/,'/reset'],
+    [new Error('context_length_exceeded: maximum context length is 1024 tokens'),/Context overflow.*larger-context model/,'/reset'],
+    [new Error('roles must alternate'),/provider rejected the conversation state/,'/new'],
+    [new Error('Authentication failed: provider unavailable'),/openclaw configure/],
+  ])await t.test([err.message,resolvedVerboseLevel].filter(Boolean).join(' '),async()=>{
+    const resolve=sessionCtx=>known({err,config:cfg,sessionCtx,resolvedVerboseLevel});
+    const slack=resolve({OriginatingChannel:'slack',ChatType:'direct'});
+    if(command)assert.ok(slack.text.includes(command),slack.text);
+    if(err.message.endsWith('invalid_grant'))
+      assert.equal(slack.presentation.blocks[0].buttons[0].action.command,'/login openai-codex');
+    await checkTelegram(cause,async sessionCtx=>resolve(sessionCtx));
+  });
+});
+
+test('embedded overflow preserves request budget details and timeout recovery',{skip:!december},async()=>{
+  const {recoverEmbeddedRunOverflow}=await load('embedded-agent-BgECZgbU.mjs');
+  const {t:payloads}=await load('payloads-GKa3-bx1.mjs');
+  const budget=await requestBudgetFailure();
+  const session={id:'fixture',file:'fixture',target:{agentId:'main',sessionKey:'agent:main:main',sessionId:'fixture',storePath:'/tmp/fixture'}};
+  const modelSelection={provider:'fixture',model:'fixture'};
+  for(const channel of ['slack','telegram']){
+    assert.equal(payloads({...modelSelection,messageProvider:channel,sessionKey:'fixture',assistantTexts:[budget]})[0].text,budget);
+    for(const reason of [budget,'Timeout']){
+      let attempts=0;
+      const result=await recoverEmbeddedRunOverflow({runParams:{messageProvider:channel,runId:randomUUID(),config:{}},
+        modelSelection,state:{},getActiveSession:()=>session,sessionAgentId:'main',resolvedSessionKey:session.target.sessionKey,
+        contextTokenBudget:8192,genericCompactionRecoveryAllowed:true,assertRecoveryActive(){},
+        promptError:new Error('Context overflow: prompt too large for the model.'),attempt:{messagesSnapshot:[],toolMetas:[],replayMetadata:{hadPotentialSideEffects:false}},
+        prepareRecoveryOwner:()=>({session,assertActive(){},withTranscriptWrites:(_,run)=>run()}),
+        runOwnsCompactionBeforeHook(){},runOwnsCompactionAfterHook(){},resolveContextEnginePluginId(){},buildRuntimeSettings:()=>({}),
+        contextEngine:{info:{id:'fixture'},async compact(){attempts++;return {ok:false,compacted:false,reason};}}});
+      assert.equal(attempts,1);
+      assert.equal(result.kind,'compaction_failure');
+      assert.ok(result.errorText.includes(reason));
+      if(reason===budget)assert.equal(result.userText,channel==='slack'?budget:budget.replace('Use /context detail to reduce','Reduce'));
+      else {
+        assert.match(result.userText,/timed out.*Send the message again to retry/);
+        assert.equal(result.userText.includes('/reset'),channel==='slack');
+      }
+    }
+  }
+});
+
+test('embedded failure notices keep causes and authored answers intact',{skip:!december},async()=>{
+  const {t:payloads}=await load('payloads-GKa3-bx1.mjs');
+  const {handleRetryLimitExhaustion,recoverEmbeddedRunOverflow}=await load('embedded-agent-BgECZgbU.mjs');
+  const {buildFailureAlertPayload}=await load('failure-alerts-AOg0EKP1.mjs');
+  const provider='openai-codex',model='fixture';
+  const login='OAuth token refresh failed for openai-codex: invalid_grant';
+  const overflow='Context overflow: prompt too large for the model.';
+  for(const channel of ['slack','telegram']){
+    const check=(payload,cause,command)=>{
+      assert.match(payload.text,cause);
+      assert.equal(payload.text.includes(command),channel==='slack',payload.text);
+      if(command==='/login')assert.equal(payload.presentation?.blocks[0].buttons[0].action.command,
+        channel==='slack'?'/login openai-codex':undefined);
+    };
+    const input={messageProvider:channel,provider,model,sessionKey:'fixture',assistantTexts:[]};
+    const error=(errorMessage,extra={})=>payloads({...input,lastAssistant:{role:'assistant',provider,model,
+      content:[],stopReason:'error',errorMessage,...extra}})[0];
+    check(error(login),/needs a new login/,'/login');
+    check(error(overflow),/Context overflow/,'/reset');
+    check(error('reasoning is required'),/Reasoning is required/,'/think');
+    check(error('messages.1.content.0.tool_call.arguments: field required'),/tool call input missing/,'/new');
+    check(error('roles must alternate'),/Message ordering conflict/,'/new');
+    check(error('provider refused',{diagnostics:[{type:'provider_refusal',details:{category:'misalignment'}}]}),
+      /stopped as a precaution/,'/reset');
+    check(error('400 A maximum of 4 blocks with cache_control may be provided. Found 5.'),
+      /couldn't accept this conversation/,'/new');
+    check(error('400 "fixture" does not support chat'),/embedding model/,'/model');
+    for(const text of ['Примеры /login openai-codex и /reset в https://example.org/new',
+      (await load('model-selection-config-CUUxlLox.mjs')).t,await transcriptConflictReason()])
+      assert.equal(payloads({...input,assistantTexts:[text]})[0].text,text);
+    check(handleRetryLimitExhaustion({channel,decision:{},message:'fixture'}).payloads[0],/Please try again/,'/new');
+    const result=await recoverEmbeddedRunOverflow({runParams:{messageProvider:channel,runId:randomUUID()},
+      modelSelection:{provider,model},state:{overflowRecoveryAttempted:true},getActiveSession:()=>({file:'fixture'}),
+      contextTokenBudget:8192,genericCompactionRecoveryAllowed:true,assertRecoveryActive(){},promptError:new Error(overflow),
+      attempt:{messagesSnapshot:[],replayMetadata:{hadPotentialSideEffects:true}}});
+    assert.equal(result.action,'surface');
+    check({text:result.userText},/Context overflow.*verify their effects/,'/reset');
+    check(buildFailureAlertPayload({job:{name:'fixture',payload:{kind:'agentTurn'},state:{},schedule:{kind:'at'}},
+      route:{mode:'announce',channel},status:'error',errorReason:'auth',terminalAuthRecovery:{kind:'oauth',provider,reason:'invalid_grant'}}),
+      /needs a new login/,'/login');
+  }
+});
+
+test('scheduled login guidance follows the resolved last channel',{skip:!december},async t=>{
+  const {n:finalize,buildFailureAlertPayload}=await load('failure-alerts-AOg0EKP1.mjs');
+  const {sendGatewayCronFailureAlertUnderAdmission:announce}=await load('server-cron-CSOf2-r2.mjs');
+  const registry=empty();
+  for(const id of ['telegram','slack'])registry.channels.push({plugin:{id,meta:{id,label:id},
+    config:{listAccountIds:()=>['default'],resolveAccount:()=>({accountId:'default'}),resolveAllowFrom:()=>['123']},
+    capabilities:{chatTypes:['direct']},messaging:{targetResolver:{looksLikeId:()=>true}},
+    outbound:{deliveryMode:'direct',sendText:assert.fail,sendMedia:assert.fail}}});
+  activate(registry);
+  t.after(()=>activate(empty()));
+  const cfg={gateway:{publicOrigin:'https://example.org'},channels:{telegram:{allowFrom:['123']},slack:{allowFrom:['123']}}};
+  const hint='Your model provider needs a new login. Send /login openai-codex from a private chat or the OpenClaw app.';
+  const name=`Пример «${hint}» в https://example.org/login`;
+  const job={id:'fixture',name,agentId:'zeus',sessionTarget:'isolated',payload:{kind:'agentTurn'},schedule:{kind:'at'},
+    state:{lastErrorReason:'auth',consecutiveErrors:1}};
+  const error='OAuth token refresh failed for openai-codex: invalid_grant';
+  const webhook=channel=>buildFailureAlertPayload({job,route:{mode:'webhook',channel},status:'error',errorReason:'auth',error});
+  assert.deepEqual(webhook('last'),webhook());
+  assert.ok(webhook('last').text.includes(error));
+  const deferredNotifications=[];
+  finalize({deps:{nowMs:()=>1700000000000}},{job,
+    result:{status:'error',startedAt:1700000000000,hadPotentialSideEffects:true,
+      terminalAuthRecovery:{kind:'oauth',provider:'openai-codex',reason:'invalid_grant'}},
+    alertConfig:{mode:'announce',channel:'last'},terminalOneShot:true,deferredNotifications,
+  });
+  const [notice]=deferredNotifications;
+  assert.equal(notice.kind,'failure-alert');
+  for(const channel of ['telegram','slack']){
+    const context={channel,to:'123',accountId:'default'},key='agent:zeus:main';
+    const sessionContext={mainSessionKey:key,rawSessionKey:key,threadSessionKey:key,
+      main:{delivery:{kind:'external',context,origin:{provider:channel}},deliveryContext:context}};
+    const recorded=[];
+    const result=await announce({...structuredClone(notice),...notice.route,routing:{defaultAgentId:'zeus'},
+      resolveCronAgent:()=>({agentId:'zeus',cfg}),deps:{sessionContext,async recordAlert(input){
+        recorded.push(input);return {status:'sent'};
+      }}});
+    assert.equal(result.kind,'settled',result.error?.message);
+    assert.equal(recorded.length,1);
+    const [{target,payload,inspectionUrl}]=recorded;
+    assert.equal(target.channel,channel);
+    assert.match(inspectionUrl,/^https:\/\/example\.org\/automations\?job=fixture&run=/);
+    assert.ok(payload.text.startsWith(`Automation "${name}" failed\n`));
+    const details=payload.text.slice(payload.text.indexOf('\n'));
+    assert.match(details,/couldn’t sign in.*needs a new login.*This run may have made changes.*Run started:/s);
+    if(channel==='telegram'){
+      assert.match(details,/Sign in under Models in the OpenClaw app/);
+      assert.doesNotMatch(details,/\/login/);
+      assert.deepEqual(payload,{text:payload.text});
+    }else{
+      assert.ok(details.includes(hint));
+      assert.equal(payload.presentation.blocks[0].buttons[0].action.command,'/login openai-codex');
+      assert.deepEqual(Object.keys(payload).sort(),['presentation','text']);
+    }
+  }
+});
+
+test('native runner failures keep retry advice without Telegram commands',{skip:!december},async()=>{
+  const {settleAgentFallbackCycle}=await load('agent-runner-run-3xhrTB12.mjs');
+  const {o:ToolPolicyError}=await load('errors-CjtSk8a0.mjs');
+  const {r:known}=await load('agent-runner-failure-reply-CxNfPykt.mjs');
+  const {n:FailoverError}=await load('error-Bcp4ZyOv.mjs');
+  for(const channel of ['slack','telegram']){
+    const turn={sessionCtx:{OriginatingChannel:channel,ChatType:'direct'},followupRun:{originatingChannel:channel,strandedReplyRetry:true,run:{}},
+      replyOperation:{abortSignal:new AbortController().signal,fail(){}}};
+    const pending=()=>({pendingLifecycleTerminal:{provider:'fixture',model:'fixture',backstop:{emit(){},getDeferredError(){}}}});
+    const err=new FailoverError('fixture',{reason:'session_expired',provider:'fixture',model:'fixture'});
+    for(const audience of ['owner','member']){
+      const group=known({err,audience,sessionCtx:{ChatType:'group',OriginatingChannel:channel}});
+      assert.match(group.text,/previous AI conversation is no longer available/);
+      assert.equal(group.text.includes('/new'),channel==='slack');
+    }
+    const login=await handleAgentExecutionError({turn:{...turn,sessionCtx:{ChatType:'direct'}},
+      error:new Error('OAuth token refresh failed for openai-codex: invalid_grant'),
+      state:pending(),modelPatch:{async fail(){}},timing:{logIfSlow(){}}});
+    assert.match(login.payload.text,/needs a new login/);
+    assert.equal(login.payload.text.includes('/login'),channel==='slack');
+    assert.equal(!!login.payload.presentation,channel==='slack');
+    const retry=await handleAgentExecutionError({turn,error:new ToolPolicyError('fixture','Fixture model'),
+      state:pending(),modelPatch:{async fail(){}},timing:{logIfSlow(){}}});
+    assert.match(retry.payload.text,/review the chat's reply settings/);
+    const result=await settleAgentFallbackCycle({cycle:{turn,state:pending(),commitTerminalOutcome(){}},
+      fallbackResult:{provider:'fixture',model:'fixture',outcome:'exhausted',attempts:[],terminal:{outcome:{status:'error'}},
+        result:{meta:{error:{kind:'role_ordering',message:'fixture'}}}}});
+    assert.match(result.payload.text,/Please try again/);
+    assert.deepEqual([retry.payload.text.includes('/model'),result.payload.text.includes('/new')],
+      channel==='slack'?[true,true]:[false,false]);
+  }
+});
+
+test('verbose runner failures keep setup and compaction details channel-specific',{skip:!december},async()=>{
+  const {t:noModel}=await load('model-selection-config-CUUxlLox.mjs');
+  const {i:block}=await load('session-work-start-DOc6AlWZ.mjs');
+  const reason=await transcriptConflictReason();
+  const budget=await requestBudgetFailure();
+  for(const channel of ['slack','telegram']){
+    const turn={sessionCtx:{OriginatingChannel:channel,ChatType:'direct'},followupRun:{originatingChannel:channel,run:{}},
+      resolvedVerboseLevel:'full',replyOperation:{abortSignal:new AbortController().signal,fail(){}}};
+    for(const [message,cause,command] of [
+      [block('agent:zeus:main',{providerReview:{}}),/agent:zeus:main.*Review the provider findings.*Reset chat in the review dialog/,'/reset'],
+      ['This session is paused as a precaution. Review the provider findings, or reset the chat (Reset chat in the review dialog, or /reset in a chat channel).',
+        /This session is paused.*Review the provider findings.*Reset chat in the review dialog/,'/reset'],
+      [noModel,/No model is configured/,'/model'],
+      [reason,/New messages arrived while compacting/,'/compact'],
+      [budget,/No further history compaction/,'/context detail'],
+      ['Preflight compaction required but failed: '+reason,/New messages arrived while compacting/,'/compact']]){
+      const result=await handleAgentExecutionError({turn,error:message instanceof Error?message:new Error(message),
+        state:{pendingLifecycleTerminal:{backstop:{emit(){}}}},modelPatch:{async fail(){}},timing:{logIfSlow(){}}});
+      assert.match(result.payload.text,cause);
+      assert.equal(result.payload.text.includes(command),channel==='slack',result.payload.text);
+    }
+  }
+});
+
+test('native compaction failures keep recovery advice specific to the reply channel',{skip:!december},async()=>{
+  const {r:failure}=await load('agent-runner-failure-reply-CxNfPykt.mjs');
+  const err=new Error('Preflight compaction required but failed: Timeout');
+  const text=channel=>failure({err,sessionCtx:{OriginatingChannel:channel,ChatType:'direct'}}).text;
+  assert.match(text('slack'),/use \/compact, or use \/new/);
+  assert.match(text('telegram'),/This conversation is too long.*Try again\.$/);
+});
+
+test('native compaction warnings keep recovery advice specific to the reply channel',{skip:!december},async t=>{
+  const {createAgentRunEventHandler}=await load('agent-runner-run-3xhrTB12.mjs');
+  const {dispatchTelegramMessage}=await load('bot-message-B569oFnK.mjs');
+  const {cfg,message}=await replyFormatFixture(t,()=>false);
+  const degraded={phase:'end',completed:true,qualityDegraded:true,summaryRefused:false};
+  const emit=(sessionCtx,opts,data)=>createAgentRunEventHandler({
+    turn:{sessionCtx,opts,replyToChannel:sessionCtx.OriginatingChannel},notifyUserAboutCompaction:false,
+    lifecycleBackstop:{note(){}},prepareAgentRunStart(){},notifyAgentRunStart(){},onCompactionCompleted(){},
+  })({stream:'compaction',data});
+  const original=[];
+  await emit({OriginatingChannel:'slack'},{onBlockReply:p=>original.push(p.text)},degraded);
+  assert.match(original[0],/Resend important context; \/new or a larger model can help/);
+  let id=44000;
+  for(const streamMode of ['off','progress'])await t.test(streamMode,async()=>{
+    const sent=[],errors=[];
+    const bot={api:{getChat:async()=>({}),setMessageReaction:async()=>true,
+      async sendMessage(to,text){sent.push(text);return {message_id:++id,chat:{id:to}};},
+      async editMessageText(to,key,text){sent.push(text);return true;},deleteMessage:async()=>true}};
+    const context=await telegramContext(cfg,bot)({...message,message_id:++id,text:'Проверка'});
+    const result=await dispatchTelegramMessage({context,bot,cfg,runtime:{error:e=>errors.push(String(e))},
+      replyToMode:'off',streamMode,textLimit:4096,telegramCfg:cfg.channels.telegram,
+      opts:{dispatchReplyFromConfig:args=>dispatch({...args,replyResolver:async(ctx,opts)=>{
+        await emit(ctx,opts,degraded);
+        await emit(ctx,opts,{...degraded,summaryRefused:true});
+        await emit(ctx,opts,{...degraded,qualityDegraded:false});
+        return {text:'Пример /new в тексте'};
+      }})}});
+    assert.equal(result.kind,'completed');
+    assert.deepEqual(errors,[]);
+    const output=sent.join('\n');
+    assert.match(output,/degraded summary.*Resend important context/);
+    assert.match(output,/summarizer refused/);
+    assert.doesNotMatch(output,/Compaction complete(?!d)/);
+    assert.deepEqual(sent.filter(text=>text.includes('/new')),['Пример /new в тексте']);
+  });
+});
 
 test('owner reply format uses native Telegram shortcuts and final delivery without profiles',{skip:!december},async t=>{
   const {r:dispatchInbound}=await load('dispatch-D9zCt8VO.mjs');

@@ -125,6 +125,17 @@ def matches_marker(plan, event):
     return expected is None or private_properties(event).get('pantheonRequest') == expected
 
 
+def retain_update_marker(plan, event):
+    """Keep the first marker from a matching readback, even before the move verifies."""
+    if plan['operation'] != 'update' or event.get('status') == 'cancelled' or plan_marker(plan) is not None:
+        return False
+    marker = private_properties(event).get('pantheonRequest')
+    if not isinstance(marker, str) or not marker.strip():
+        return False
+    plan.setdefault('private', {})['pantheonRequest'] = marker
+    return True
+
+
 def pending_change(db, scope, plan, event=None):
     """An unresolved category may supersede the last verified event choice."""
     target = plan['fields'].get('eventId')
@@ -337,10 +348,13 @@ def resolve(db, key, item, now, status, plan):
         return receipt('unknown', plan)
     elif not matches_result(plan, event):
         plan.pop('evidence', None)
-        if status != 'unknown' or plan['operation'] != 'create' or 'classification' not in plan:
+        if status != 'unknown':
             return receipt('unknown', plan)
-        # The marker identifies this event even when its times cannot be verified.
-        plan['readbackId'] = identifier(event['id'])
+        if plan['operation'] == 'create' and 'classification' in plan:
+            # The marker identifies this event even when its times cannot be verified.
+            plan['readbackId'] = identifier(event['id'])
+        elif not retain_update_marker(plan, event):
+            return receipt('unknown', plan)
     else:
         event_id = identifier(event['id'])
         evidence = partial_evidence(plan, event)
@@ -348,6 +362,7 @@ def resolve(db, key, item, now, status, plan):
             # Recheck the event going to the independent label verifier.
             # A later lookup must never reinstate an older event choice.
             return receipt('unknown' if evidence else 'verified', dict(plan, evidence=evidence))
+        retain_update_marker(plan, event)
         if 'classification' in plan and item.get('requireLabel') is True:
             plan['requireLabel'] = True
         if not evidence and plan.get('requireLabel') and item.get('verifiedLabel') != plan['classification']['label']:

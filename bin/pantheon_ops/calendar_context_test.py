@@ -167,6 +167,54 @@ class CalendarTest(unittest.TestCase):
         self.resolve_classified('msg1', moved, self.personal, verifiedLabel='personal')
         self.assertEqual(self.prepare_mail()['status'], 'ready')
 
+    def test_first_readback_marker_binds_partial_override_until_reconciled(self):
+        for check in ('color', 'labelStatus', 'time'):
+            with self.subTest(check=check):
+                source = dict(self.reading, id=check)
+                move = self.prepare(request=check, event=source, minutes=60,
+                                    override=self.personal, requireLabel=True)
+                fields = self.classified_fields(move, self.personal, 'Чтение')
+                self.assertNotIn('extendedProperties', fields)
+                moved = dict(fields, id=check)
+                marked = dict(moved, extendedProperties={'private': {'pantheonRequest': 'original'}})
+                partial = dict(marked)
+                if check == 'color':
+                    partial['colorId'] = '9'
+                elif check == 'time':
+                    partial.update(start=source['start'], end=source['end'])
+                result = self.run_item('resolve', request=check, event=partial)
+                self.assertEqual(result['status'], 'unknown')
+                if check == 'time':
+                    self.assertNotIn('time', result)
+                else:
+                    self.assertEqual(result['time'], 'verified')
+                    self.assertEqual(result[check], 'unknown')
+                conflict = dict(moved, extendedProperties={'private': {'pantheonRequest': 'other'}})
+                for disputed in (moved, conflict):
+                    result = self.run_item('resolve', request=check, event=disputed, verifiedLabel='personal')
+                    self.assertEqual(result, dict(status='unknown', lookup={'eventId': check}))
+                    self.assertEqual(self.prepare_mail(request=check)['reason'], 'unverified_dependency')
+                self.resolve_classified(check, marked, self.personal, verifiedLabel='personal')
+                self.assertEqual(self.prepare_mail(request=check)['status'], 'ready')
+
+    def test_plain_move_learns_marker_only_from_trusted_readback_before_first_override(self):
+        fields = self.prepare(request='plain', event=self.reading)['fields']
+        self.assertEqual(set(fields), {'eventId', 'start', 'end'})
+        moved = {**self.reading, **fields}
+        conflict = dict(moved, extendedProperties={'private': {'pantheonRequest': 'other'}})
+        for attempt in (dict(event=dict(conflict, id='other')), dict(event=conflict, error='timeout'),
+                        dict(event=dict(conflict, status='cancelled')), dict(event=conflict, rejected=True)):
+            self.assertEqual(self.run_item('resolve', request='plain', **attempt)['status'], 'unknown')
+        marked = dict(moved, extendedProperties={'private': {'pantheonRequest': 'original'}})
+        self.assertEqual(self.run_item('resolve', request='plain', event=marked), {'status': 'verified'})
+        self.assertEqual(self.prepare(event=conflict, override=self.personal), {'ask': 'target'})
+        override = self.prepare(event=moved, override=self.personal)
+        fields = self.classified_fields(override, self.personal, 'Чтение')
+        self.assertNotIn('extendedProperties', fields)
+        for disputed in (moved, conflict):
+            self.assertEqual(self.run_item('resolve', event={**disputed, **fields})['status'], 'unknown')
+        self.resolve_classified('msg1', {**marked, **fields}, self.personal)
+
     def test_legacy_plain_create_marker_is_scoped_and_does_not_assign_a_category(self):
         properties = {'private': {'pantheonRequest': 'original'}}
         fields = dict(eventId='one', summary=self.reading['summary'], extendedProperties=properties,

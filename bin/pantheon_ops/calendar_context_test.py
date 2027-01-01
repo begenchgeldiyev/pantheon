@@ -2364,6 +2364,70 @@ class CalendarTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM operations WHERE item='renamed'").fetchone()[0], 0)
 
+    def test_renamed_lunch_cannot_escape_rejected_shortening_when_staged_first(self):
+        create = dict(telegram=self.peer, operation='create', summary='Обед', **self.window('12:30', '13:00'),
+                      scheduleHint=dict(title='обед', start='12:30', end='13:00'))
+        for action in ('prepare', 'stage'):
+            with self.subTest(action=action):
+                self.db = self.root / f'first-lunch-{action}.sqlite'
+                lunch = self.run_item('stage', **self.lunch, events=[self.book], **create)
+                cut = dict(self.first, telegram=self.peer, scheduleHint=dict(title='Чтение', end='12:30'))
+                group = self.run_item('stage', **cut, related=self.lunch, revision=lunch['revision'],
+                                      events=[self.book], operation='update', event=self.book,
+                                      change='shorten', minutes=30)
+                move = self.run_item('advance', **cut, related=self.first, revision=group['revision'],
+                                     events=[self.book])
+                self.assertEqual(move['write'], self.first)
+                failed = self.run_item('settle', **cut, related=self.first, rejected=True)
+                self.assertEqual(failed['status'], 'failed')
+                renamed = dict(self.lunch, item='other')
+                extra = dict(events=[self.book]) if action == 'stage' else {}
+                retry = self.run_item(action, **renamed, **dict(create, summary='обед'), **extra)
+                self.assertEqual(retry, {'ask': 'confirmation'})
+
+    def test_create_replay_normalizes_titles_but_readback_requires_exact_summary(self):
+        for title, renamed in [('Обед', 'обед'), ('Приём врача', '  прие\u0308м\t ВРАЧА  ')]:
+            with self.subTest(title=title):
+                self.db = self.root / f'{title}.sqlite'
+                create = dict(telegram=self.peer, operation='create', **self.window('12:30', '13:00'))
+                ready = self.run_item('prepare', **create, summary=title)
+                actual = dict(ready['fields'], id='saved')
+                for status, event in [('unknown', dict(actual, summary=renamed)), ('verified', actual)]:
+                    checked = self.run_item('resolve', telegram=self.peer, event=event)
+                    self.assertEqual(checked['status'], status)
+                    with self.subTest(status=status):
+                        retry = self.run_item('prepare', **create, item=status, summary=renamed)
+                        self.assertEqual(retry, {'ask': 'confirmation'})
+                other = self.run_item('prepare', **create, item='distinct', summary=title + ' дома')
+                self.assertEqual(other['status'], 'ready')
+                later = self.run_item('prepare', **dict(create, **self.window('13:00', '13:30')),
+                                      item='later', summary=renamed)
+                self.assertEqual(later['status'], 'ready')
+
+    def test_refused_create_replay_uses_the_same_unicode_title_as_shorthand(self):
+        self.prepare(telegram=self.peer, event=self.book, change='shorten', minutes=30)
+        self.run_item('resolve', telegram=self.peer, rejected=True)
+        create = dict(telegram=self.peer, operation='create', **self.window('12:30', '13:00'),
+                      scheduleHint=dict(title='приём', start='12:30', end='13:00'))
+        failed = self.run_item('stage', **self.lunch, related=self.first, revision=0,
+                               summary='Приём', events=[self.book], **create)
+        self.assertEqual(failed['status'], 'failed')
+        renamed = dict(self.lunch, item='other')
+        self.assertEqual(self.run_item('prepare', **renamed, summary='прие\u0308м', **create),
+                         {'ask': 'confirmation'})
+
+    def test_create_replay_handles_long_rendered_category_titles(self):
+        title = 'А' * 256
+        create = dict(telegram=self.peer, operation='create', **self.window('12:30', '13:00'))
+        ready = self.run_item('prepare', **create, summary=title, override=self.work)
+        actual = dict(ready['fields'], id='saved')
+        self.assertEqual(actual['summary'], '[work] ' + title)
+        self.assertEqual(self.run_item('prepare', **create, item='other', summary=title.lower(),
+                                       override=self.personal), {'ask': 'confirmation'})
+        changed = dict(actual, summary=actual['summary'].lower())
+        self.assertEqual(self.run_item('resolve', telegram=self.peer, event=changed)['summary'], 'unknown')
+        self.assertEqual(self.run_item('resolve', telegram=self.peer, event=actual)['status'], 'verified')
+
     def test_create_replay_survives_rule_changes_and_preserves_the_shown_category(self):
         self.remember()
         reply = self.linked(**self.lighthouse)

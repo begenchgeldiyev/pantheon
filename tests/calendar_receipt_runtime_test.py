@@ -310,9 +310,27 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 result = self.call(1, **{**create, **change})
                 self.assertNotIn('fields', result)
                 self.assertNotIn('question', result)
-        ready = self.call(1, **create)
-        self.assertEqual((ready['status'], ready['fields']['summary']), ('ready', 'Обед'))
-        self.assertNotIn('fields', self.call(1, **create))
+        for request, state in [(1, 'unknown'), (2, 'verified')]:
+            with self.subTest(state=state):
+                ready = self.call(request, **create)
+                self.assertEqual((ready['status'], ready['fields']['summary']), ('ready', 'Обед'))
+                if state == 'verified':
+                    event = dict(ready['fields'], id='meal')
+                    resolve = dict(body=create['body'], action='resolve')
+                    wrong = self.call(request, **resolve, event=dict(event, summary='обед'))
+                    self.assertEqual(wrong['status'], 'unknown')
+                    self.assertEqual(self.call(request, **resolve, event=event)['status'], 'verified')
+                self.assertNotIn('fields', self.call(request, **create))
+                self.assertNotIn('fields', self.call(request, **dict(create, item='other', summary='обед')))
+
+    def test_title_spacing_and_category_change_cannot_duplicate_a_create(self):
+        body = 'Добавь «Работа над Маяком» и добавь «Разбор почты» на 11:00'
+        ready = self.call(1, body=body, **CREATE, override=WORK)
+        self.assertEqual(ready['fields']['summary'], '[work] Работа над Маяком')
+        alias = dict(CREATE, summary='Работа   над Маяком', override=PERSONAL)
+        self.assertNotIn('fields', self.call(1, body=body, item='other', **alias))
+        mail = self.call(1, body=body, item='mail', **dict(alias, summary='Разбор почты'))
+        self.assertEqual((mail['fields']['summary'], mail['fields']['colorId']), ('[personal] Разбор почты', '2'))
 
     def test_correction_cannot_change_another_title_or_start(self):
         create = dict(action='stage', operation='create', summary='Обед', events=[],
@@ -327,6 +345,40 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 self.assertNotIn('fields', result)
                 self.assertNotIn(result.get('status'), ('staged', 'confirm', 'ready'))
         self.assertEqual(self.call(2, **change)['status'], 'staged')
+
+    def assert_renamed_create_blocked(self, request, create, book, action):
+        args = dict(create, calendar=action, item='other')
+        if action == 'prepare':
+            self.assertNotIn('fields', self.call(request, **args, action='prepare'))
+            return
+        staged = self.call(request, **args, action='stage', events=[book])
+        ref = dict(request=str(request), item='other')
+        result = self.call(request, calendar=action, body=create['body'], action='advance',
+                           item='other', related=ref, revision=staged.get('revision', 1), events=[book])
+        if 'question' in result:
+            result = self.call(request + 100, calendar=action, body='Да', reply=result['question'],
+                               action='advance', events=[book])
+        self.assertNotIn('fields', result)
+        self.assertNotIn(staged.get('status'), ('staged', 'confirm', 'ready'))
+
+    def test_lunch_staged_first_stays_blocked_after_rejected_shortening(self):
+        book = dict(id='reading', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        lunch = dict(body='с 1230до1300 обед', operation='create', summary='Обед',
+                     start='2026-12-24T12:30:00+07:00', end=book['end'])
+        for action in ('prepare', 'stage'):
+            with self.subTest(action=action):
+                first = self.call(52, calendar=action, **lunch, action='stage', item='step52', events=[book])
+                cut = dict(calendar=action, body='Чтение до 1230', item='step51')
+                pair = self.call(51, **cut, action='stage', operation='update', event=book, events=[book],
+                                 start=book['start'], end=lunch['start'], revision=first['revision'],
+                                 related=dict(request='52', item='step52'))
+                reading = dict(request='51', item='step51')
+                write = self.call(51, **cut, action='advance', related=reading,
+                                  revision=pair['revision'], events=[book])
+                self.assertEqual((write['status'], write['write']), ('ready', reading))
+                failed = self.call(51, **cut, action='settle', related=reading, rejected=True)
+                self.assertEqual(failed['status'], 'failed')
+                self.assert_renamed_create_blocked(52, dict(lunch, summary='обед'), book, action)
 
     def test_refused_link_and_its_correction_cannot_be_renamed_into_creates(self):
         half = '2026-12-24T12:30:00+07:00'
@@ -349,21 +401,15 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 chained = self.call(53, calendar=action, **extend, action='stage', item='step53', events=[book],
                                     replaces=dict(request='52', item='step52'), revision=0)
                 self.assertNotIn('fields', chained)
-                for request, create in [(52, lunch), (53, extend)]:
+                visit = dict(lunch, body='с 1230до1300 приём', summary='Приём')
+                refused = self.call(54, calendar=action, **visit, action='stage', item='visit', events=[book],
+                                    related=dict(request='51', item='step51'), revision=0)
+                self.assertEqual(refused['status'], 'failed')
+                self.assertNotIn('fields', self.call(54, calendar=action, action='prepare', item='lowercase',
+                                                     **dict(visit, summary='приём')))
+                for request, create in [(52, lunch), (53, extend), (54, dict(visit, summary='прие\u0308м'))]:
                     with self.subTest(request=request):
-                        args = dict(create, calendar=action, item='other')
-                        if action == 'prepare':
-                            self.assertNotIn('fields', self.call(request, **args, action='prepare'))
-                            continue
-                        staged = self.call(request, **args, action='stage', events=[book])
-                        ref = dict(request=str(request), item='other')
-                        result = self.call(request, calendar=action, body=create['body'], action='advance',
-                                           item='other', related=ref, revision=staged.get('revision', 1), events=[book])
-                        if 'question' in result:
-                            result = self.call(request + 100, calendar=action, body='Да', reply=result['question'],
-                                               action='advance', events=[book])
-                        self.assertNotIn('fields', result)
-                        self.assertNotIn(staged.get('status'), ('staged', 'confirm', 'ready'))
+                        self.assert_renamed_create_blocked(request, create, book, action)
 
     def test_skipped_create_keeps_its_item_without_blocking_an_independent_create(self):
         body = 'Перенеси «Чтение» на 13:00 и добавь «Обед» на 12:00 и добавь «Ужин» на 18:00'

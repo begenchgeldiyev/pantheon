@@ -72,8 +72,12 @@ def change_window(window, item):
     return interval({'start': start.isoformat(), 'end': end.isoformat()})
 
 
+def normalized_name(value):
+    return unicodedata.normalize('NFC', ' '.join(value.casefold().split()))
+
+
 def project_key(value):
-    return unicodedata.normalize('NFC', ' '.join(identifier(value).casefold().split()))
+    return normalized_name(identifier(value))
 
 
 def classification(value):
@@ -221,11 +225,11 @@ def without_categories(title, *prefixes):
 
 
 def create_titles(plan):
-    """Older receipts may only have a rendered summary and its classification."""
-    rendered = plan['fields']['summary'].strip()
-    prefixes = (plan['classification']['prefix'],) if 'classification' in plan else ()
+    """Compare aliases only on replay. A rendered title can exceed the input limit."""
+    rendered = normalized_name(plan['fields']['summary'])
+    prefixes = (normalized_name(plan['classification']['prefix']),) if 'classification' in plan else ()
     clean = without_categories(rendered, *prefixes)
-    return {rendered, plan.get('sourceTitle', rendered), clean or rendered}
+    return {rendered, normalized_name(plan.get('sourceTitle', rendered)), clean or rendered}
 
 
 def same_target(plan, other):
@@ -234,7 +238,7 @@ def same_target(plan, other):
         # Each prepare generates a new private marker. Compare the proposed
         # title and canonical interval, never the marker or conflict list.
         return (plan['operation'] == other['operation']
-                and all(fields[k] == previous[k] for k in ('start', 'end'))
+                and interval(fields) == interval(previous)
                 and not create_titles(plan).isdisjoint(create_titles(other)))
     # A missing occurrence detail cannot establish that the target is distinct.
     return fields['eventId'] == previous['eventId'] and all(
@@ -261,19 +265,8 @@ def reserved_target(db, key, account, plan):
     """A refused dependency can have an identity before it has an operation."""
     rows = db.execute('''SELECT account, target FROM calendar_intent_targets
                          WHERE owner=? AND calendar=? AND request=? AND item<>?''', key)
-    for previous, encoded in rows:
-        if foreign_account(account, previous):
-            continue
-        other = json.loads(encoded)
-        if plan['operation'] == other['operation'] == 'create':
-            # The shorthand accepts the same title with different capitalization.
-            titles = {title.casefold() for title in create_titles(plan)}
-            if (interval(plan['fields']) == interval(other['fields'])
-                    and not titles.isdisjoint(title.casefold() for title in create_titles(other))):
-                return True
-        elif same_target(plan, other):
-            return True
-    return False
+    return any(not foreign_account(account, previous) and same_target(plan, json.loads(encoded))
+               for previous, encoded in rows)
 
 
 def pending_question(db, key, account, plan, now):

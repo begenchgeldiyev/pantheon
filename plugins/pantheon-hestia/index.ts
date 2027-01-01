@@ -124,13 +124,12 @@ function asksForPhotos(text:string){
 
 const photoQuestion='Какие 1–3 блюда показать на фото? Укажите названия или номера.';
 
+const cyrillicTld=/^(?:рф|москва|онлайн|сайт|рус|дети|орг|ком|нет|католик|бел|мон|срб|мкд|укр|бг|ею)$/iu;
 function containsPhotoLink(text:string){
-  // Check numbered domains at the same token boundaries as inline steps (e.g. 2.Москва.).
-  if(/(?:^|\s)\d{1,2}\.(?:рф|москва|онлайн|сайт|рус|дети|орг|ком|нет|католик|бел|мон|срб|мкд|укр|бг|ею)(?!\p{L})/iu.test(text))return true;
-  // Space compact prose only for detection. Leave any following .рф or other link intact.
-  return containsLink(text
-    .replace(/(^|\s)(\d{1,2})\.(?=[а-яё]+(?![\p{L}\p{M}\p{N}_/-]))/giu,'$1$2. ')
-    .replace(/(^|\s)(ст|ч)\.(?=лож(?:к[аиу]|ек)(?![\p{L}\p{M}\p{N}_/-]))/giu,'$1$2. '));
+  // Ignore a compact step or abbreviation only when the Russian word ends the token.
+  // Keep domain suffixes, extra labels and paths visible to the shared link check.
+  const prose=/(?<![\p{L}\p{N}.-])(?:\d+|[а-яё]+)\.([а-яё]+(?:[-\u2010][а-яё]+)*)(?=(?:(?![/\\])\p{P})*(?:\s|$))/giu;
+  return containsLink(text.normalize('NFKC').replace(prose,(token,word)=>cyrillicTld.test(word)?token:' '));
 }
 
 function renderPhotoQuestion(requests:{name:string}[]){

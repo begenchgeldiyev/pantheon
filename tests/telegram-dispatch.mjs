@@ -16,7 +16,7 @@ registerHooks({
   load(url,context,next) {
     const result=next(url,context);
     if(url.endsWith('/plugin-sdk/media-runtime.js'))
-      return {...result,source:String(result.source).replace('as transcribeFirstAudio,','as originalTranscribeFirstAudio,')+'\nasync function transcribeFirstAudio(){return "Модели";}'};
+      return {...result,source:String(result.source).replace('as transcribeFirstAudio,','as originalTranscribeFirstAudio,')+'\nasync function transcribeFirstAudio(){return globalThis.fixtureTranscript??"Модели";}'};
     if(url.endsWith('/'+filename('bot-message-B569oFnK.mjs')))
       return {...result,source:String(result.source)+`\nexport { buildTelegramMessageContext ${december?', telegramSessionStoreRuntime, dispatchTelegramMessage':''} };`};
     if(url.endsWith('/'+filename('agent-runner-run-3xhrTB12.mjs')))
@@ -377,6 +377,16 @@ test('steered requests follow the busy specialist through fallback to final sett
   assert.deepEqual(states.slice(2),[[1,''],[2,'']]);
 });
 
+// Expose a real send grant to the tool catalog. Any attempt to use a
+// generic transport in place of the fixture's admitted API must fail.
+function telegramChannel(account) {
+  return {id:'telegram',meta:{},config:{listAccountIds:()=>[account],resolveAccount:()=>({accountId:account})},
+    capabilities:{chatTypes:['direct']},messaging:{targetResolver:{looksLikeId:()=>true}},
+    outbound:{deliveryMode:'direct',sendText:assert.fail,sendMedia:assert.fail},
+    actions:{resolveExecutionMode:()=>'gateway',handleAction:assert.fail,
+      describeMessageTool:()=>({actions:['send'],capabilities:[],schema:null})}};
+}
+
 function telegramContext(cfg,bot) {
   const replyChain=(reply,media)=>{
     if(!reply)return [];
@@ -422,7 +432,8 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
     t.after(clear);
   }
   const plugin=new Dialogue('default',()=> '123',async()=> '');
-  registry.channels.push({plugin:{id:'telegram',meta:{},config:{},capabilities:{chatTypes:['direct']}}});
+  registry.channels.push({plugin:december?telegramChannel('default'):
+    {id:'telegram',meta:{},config:{},capabilities:{chatTypes:['direct']}}});
   registry.typedHooks.push({pluginId:'pantheon-dialogue',hookName:'before_dispatch',handler:plugin.dispatch.bind(plugin)});
   activate(registry);initialize(registry);
   setRuntime(createRuntime());
@@ -864,11 +875,12 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       const recorder=makeRecorder({input:{text:prompt,provenance:inputProvenance}});
       await recorder.persistApproved({target:{agentId,sessionId,sessionKey,config:cfg,cwd:dir,storePath:join(dir,agentId,'sessions.json')}});
       const tools=[];
-      ownerOutput='Проверяю календарь.';
+      const canAsk=args.ask || args.action==='advance';
+      ownerOutput=canAsk?'NO_REPLY':'Проверяю календарь.';
       action={id,args};
       await run({agentId,sessionId,sessionKey,runId,sessionPersistence:'detached',workspaceDir:dir,config:cfg,
         provider:'stale',model:'other',thinkLevel:'low',senderIsOwner:true,terminalReplyExpectation:'required',
-        toolsAllow:['exec','calendar_receipt'],preparedRunAdmission:admit(cfg,runId,agentId,'fixture'),timeoutMs:30000,
+        toolsAllow:['exec','calendar_receipt',...canAsk?['message']:[]],preparedRunAdmission:admit(cfg,runId,agentId,'fixture'),timeoutMs:30000,
         prompt,messageProvider:'telegram',inputProvenance,userTurnTranscriptRecorder:recorder,onAgentToolResult:e=>tools.push(e)});
       const wrapped=tools.find(e=>e.toolName==='dispatch_action')?.result?.details;
       const output=requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')?.output;
@@ -877,10 +889,18 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       assert.deepEqual(JSON.parse(output),result);
       return result;
     }
-    for(const enabled of [true,false])await t.test(`private text calendar and linked edits with Hestia ${enabled?'enabled':'disabled'}`,async t=>{
+    async function voiceIngress(message_id,reply_to_message,transcript) {
+      globalThis.fixtureTranscript=transcript;
+      try {
+        const ctx=await ingress({...voice,message_id,reply_to_message},audio);
+        assert.equal(ctx[Symbol.for('pantheon.telegram.origin')]?.transcript,transcript);
+        return ctx;
+      } finally { delete globalThis.fixtureTranscript; }
+    }
+    for(const enabled of [true,false])await t.test(`private calendar and linked edits with Hestia ${enabled?'enabled':'disabled'}`,async t=>{
       configureShared(enabled);
       setConfig(cfg);
-      await exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,sender,handoff,embeddedReceipt,enabled});
+      await exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voiceIngress,api:bot.api,sender,handoff,embeddedReceipt,enabled});
     });
   }
   rmSync(path);
@@ -912,12 +932,7 @@ async function replyFormatFixture(t,failSpeech) {
     plugins:{entries:{'pantheon-dialogue':{enabled:true,config:{account}}}}};
   setConfig(cfg);
   const registry=empty();
-  const channel={id:'telegram',meta:{},config:{listAccountIds:()=>[account],resolveAccount:()=>({accountId:account})},
-    capabilities:{chatTypes:['direct']},messaging:{targetResolver:{looksLikeId:()=>true}},
-    outbound:{deliveryMode:'direct',sendText:assert.fail,sendMedia:assert.fail},
-    actions:{resolveExecutionMode:()=>'gateway',handleAction:assert.fail,
-      describeMessageTool:()=>({actions:['send'],capabilities:[],schema:null})}};
-  registry.channels.push({plugin:channel});
+  registry.channels.push({plugin:telegramChannel(account)});
   dialogue.register({config:cfg,pluginConfig:{account},runtime:{tts:{async textToSpeech(input){
     speech.push(input);
     return failSpeech()?{success:false}:{success:true,audioPath,voiceCompatible:true,audioAsVoice:true,target:'voice-note'};

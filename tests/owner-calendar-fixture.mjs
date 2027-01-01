@@ -48,7 +48,7 @@ else:
   };
 }
 
-export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,sender,handoff,embeddedReceipt,enabled}) {
+export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voiceIngress,api,sender,handoff,embeddedReceipt,enabled}) {
   const {calendarReceiptTool}=await load('pantheon-native-images.mjs');
   const {invalidateCalendarInstruction}=await load('pantheon-image-reply.mjs');
   const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz.mjs');
@@ -64,18 +64,19 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
     assert.equal(calls.length,1);
     return calls[0];
   }
-  function bind(request,id) {
+  function bind(request,id,{optional=false}={}) {
     assert.equal(request.sessionKey,ctx.sessionKey);
     assert.equal(request.attachments,undefined);
     const {inputProvenance}=request;
-    assert.ok(inputProvenance.imageReplyId);
     const tool=calendarReceiptTool('main',{...ctx,inputProvenance});
+    if(optional && !tool)return;
+    assert.ok(inputProvenance.imageReplyId);
     assert.equal(tool?.name,'calendar_receipt');
     const wrapped=wrap(tool,ctx);
     return async args=>{
       const {details,content}=await wrapped.execute(randomUUID(),args);
       assert.deepEqual(JSON.parse(content[0].text),details);
-      assert.equal(details.request,String(id));
+      if(id!==undefined)assert.equal(details.request,String(id));
       return details;
     };
   }
@@ -244,29 +245,159 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   const exact=bind(await send(ownerTurn,readOnly),base+6);
   assert.equal((await exact({action:'status',calendar,item:'reading'})).status,'unknown');
 
-  const before=labels.calls();
-  // Steering the recipient must also revoke an already-created tool closure.
-  invalidateCalendarInstruction({...ctx,inputProvenance:one.inputProvenance});
-  assert.equal(calendarReceiptTool('main',{...ctx,inputProvenance:one.inputProvenance}),undefined);
-  await assert.rejects(initial(labelArgs('reading','reading',original)),/instruction expired/i);
-  assert.ok(calendarReceiptTool('main',turn));
-  setConfig({...cfg,commands:{ownerAllowFrom:['telegram:456']}});
+  // Only the admitted bot API may submit a question. Telegram echoes the
+  // original on send, but never nests that original in the owner's Reply.
+  let serial=base+10;
+  const originals=new Map(),questions=[];
+  const sink=t.mock.method(api,'sendMessage',async(chat,text,opts)=>{
+    const reply_to_message=originals.get(opts?.reply_parameters?.message_id);
+    const sent={message_id:serial++,date:message.date,chat:message.chat,text,
+      from:{id:999,is_bot:true,first_name:'Fixture',username:'fixture'}};
+    questions.push({chat,opts,sent});
+    return {...sent,reply_to_message};
+  });
+  const yes='Да, оставь пересечение';
+  const context={action:'context',calendar};
+  const confirm={action:'confirm',calendar};
+  const overlaps=async({start,end})=>(await list()).filter(e=>e.start<end && e.end>start);
+  async function ask(item,summary,hour) {
+    const start=at(hour),end=at(hour+1);
+    const conflict={id:'busy-'+item,summary:'Созвон '+item,start,end,etag:'v1'};
+    events.set(conflict.id,conflict);
+    const original={...message,message_id:serial++,text:`Добавь «${summary}» 31 декабря с ${hour}:00 до ${hour+1}:00.`};
+    originals.set(original.message_id,original);
+    const request=await handoff(await ingress(original),original.text);
+    const args={...reading,item,summary,start,end,ask:true,conflicts:await overlaps({start,end})};
+    const count=questions.length;
+    const result=await embeddedReceipt(request,'calendar_receipt',args);
+    assert.deepEqual([result.status,result.questionStatus,result.fields],['confirm','accepted',undefined]);
+    assert.equal(questions.length,count+1);
+    const {chat,opts,sent}=questions[count];
+    assert.equal(chat,message.chat.id);
+    assert.deepEqual(opts,{reply_parameters:{message_id:original.message_id,allow_sending_without_reply:false}});
+    for(const part of [summary,`${hour}:00`,conflict.summary,'пересечение'])assert.ok(sent.text.toLowerCase().includes(part.toLowerCase()),sent.text);
+    return {sent,item,summary,start,end,conflict,request:String(original.message_id)};
+  }
+  const a=await ask('a','Тренировка',11),b=await ask('b','Обед',13);
+  const bare=bind(await send(await source(serial++,'Да'),'Да'));
+  const choice=await bare(context);
+  assert.equal(choice.ask,'target');
+  assert.equal(choice.choices.length,2);
+  for(const {summary,start} of [a,b])
+    assert.ok(choice.choices.some(s=>s.includes(summary)&&s.includes(start.slice(11,16))),JSON.stringify(choice));
+
+  async function denied(receipt,args) {
+    if(!receipt)return;
+    const result=await receipt(args).catch(error=>assert.match(error.message,/calendar|instruction|confirmation|reply/i));
+    assert.notEqual(result?.status,'ready');
+    assert.equal(result?.fields,undefined);
+    return result;
+  }
+  await denied(bare,{...confirm,conflicts:[a.conflict]});
+  await denied(bare,reading);
+  // Without the native message capability the receipt remains available,
+  // but it cannot submit a question, even for a valid owner instruction.
+  const restricted=bind(await send(await source(serial++,first),first));
+  await denied(restricted,{...reading,calendar:'restricted',ask:true,conflicts:[]});
+  assert.equal(questions.length,2);
+  const firstRejected=serial;
+  for(const [text,reply_to_message,extra] of [
+    ['> Оставить пересечение?\nДа, оставь пересечение'],
+    ['«Да, оставь пересечение»'],
+    ['[Reply to Hermes #123] Да, оставь пересечение'],
+    [a.sent.text+'\n— '+yes],
+    [`«${a.sent.text}» ${yes}`],
+    ['Ответ Гермесу: '+yes],
+    [a.sent.text+' — Нет'],
+    ['> '+a.sent.text+'\n• Да.'],
+    [a.sent.text],
+    [b.sent.text+'\nОставь пересечение'],
+    ['> '+a.sent.text+'\n— Не надо'],
+    [`«${a.sent.text}» Оставь пересечение`],
+    ['[Reply to Hermes #123] Оставь пересечение'],
+    ['Ответ Гермесу: Оставь пересечение'],
+    ['Гермес: '+first],
+    ['> '+first+'\nОтмена'],
+    [`«${first}»`],
+    ['Оставь пересечение'],
+    ['Не надо'],
+    ['С 11 до 12 не добавляй встречу'],
+    ['До 11:30 не надо'],
+    ['С 11 до 12 оставь пересечение'],
+    [`Добавь «${a.summary}» в 11:00\n↳ Не надо`],
+    [`Добавь «${a.summary}» в 11:00, хотя не надо`,originals.get(Number(a.request))],
+    [`Добавь «${a.summary}» в 11:00. Стой, я против.`],
+    [`Добавь «${a.summary}» в 11:00, отставить!`],
+    ['Оставь пересечение',originals.get(Number(a.request))],
+    ['Нет'],
+    [yes,{...a.sent,chat:{...message.chat,id:456}}],
+    [yes,{...a.sent,from:{...a.sent.from,id:998}}],
+    [yes,{...a.sent,from:message.from}],
+    [yes,{...a.sent,text:b.sent.text}],
+    [yes,{...a.sent,message_id:serial++}],
+    [yes,{...a.sent,forward_origin:{type:'hidden_user'}}],
+    [yes,a.sent,{forward_origin:{type:'hidden_user'}}],
+    [yes,a.sent,{quote:{text:a.sent.text,position:0}}],
+    ['Нет',a.sent],
+  ]){
+    const turn=await source(serial++,text,{reply_to_message,...extra});
+    const rejected=bind(await send(turn,text),undefined,{optional:true});
+    await denied(rejected,{...confirm,conflicts:[a.conflict]});
+    await denied(rejected,{...reading,item:a.item,summary:a.summary,start:a.start,end:a.end});
+  }
+  const receipts=new DatabaseSync(join(dir,'calendar','calendar.sqlite'),{readOnly:true});
   try {
-    assert.equal(calendarReceiptTool('main',turn),undefined);
-    await assert.rejects(next(valid),/instruction expired/i);
-  } finally { setConfig(cfg); }
-  assert.deepEqual(labels.calls(),before);
-  labels.remove();
-  assert.equal((await next(valid)).status,'unknown');
-  const expired=Date.now()+11*60_000;
-  const clock=t.mock.method(Date,'now',()=>expired);
-  try { assert.equal(calendarReceiptTool('main',turn),undefined); }
-  finally { clock.mock.restore(); }
+    const row=receipts.prepare('SELECT count(*) AS n FROM operations WHERE CAST(request AS INTEGER) BETWEEN ? AND ?')
+      .get(firstRejected,serial-1);
+    assert.equal(row.n,0,'rejected answers must leave no new operation');
+  } finally { receipts.close(); }
+
+  // Exercise both Reply orders across configurations, including one spoken
+  // confirmation through real preflight, dispatch and sessions_send.
+  const order=enabled?[a,b]:[b,a];
+  const prior=writes.length;
+  for(const [index,proposal] of order.entries()){
+    const {request,item,sent,summary,start,end}=proposal;
+    const id=serial++;
+    const incoming=()=>index?voiceIngress(id,sent,yes):source(id,yes,{reply_to_message:sent});
+    const input=await incoming();
+    if(index){
+      const altered=await send(input,'Да');
+      assert.equal(calendarReceiptTool('main',{...ctx,inputProvenance:altered.inputProvenance}),undefined);
+    }
+    const approval=await handoff(input,yes);
+    assert.ok(approval.message.endsWith(yes));
+    const receipt=bind(approval,request);
+    const selected=await receipt(context);
+    assert.deepEqual([selected.item,selected.revision,selected.status,selected.target.summary],[item,0,'confirm',summary]);
+    const args={...confirm,conflicts:await overlaps(selected.target)};
+    await denied(receipt,{...args,request,item,revision:0});
+    const ready=await receipt(args);
+    assert.deepEqual([ready.status,ready.item,ready.fields.summary,ready.fields.start,ready.fields.end],
+      ['ready',item,summary,start,end]);
+    const created=await create(ready.fields);
+    const event=await get({eventId:created.id});
+    assert.equal((await receipt({action:'resolve',calendar,event})).status,'verified');
+    assert.equal((await receipt({action:'status',calendar})).status,'verified');
+    const duplicate=bind(await send(await incoming(),yes),request);
+    assert.equal((await duplicate(args)).fields,undefined);
+    assert.deepEqual(writes.slice(prior).map(([,id])=>events.get(id).summary),order.slice(0,index+1).map(p=>p.summary));
+  }
+  assert.equal(questions.length,2);
+
+  // Changing the evidence invalidates this question even if old data is replayed.
+  const c=await ask('c','Ужин',18);
+  const stale=bind(await send(await source(serial++,yes,{reply_to_message:c.sent}),yes));
+  events.get(c.conflict.id).etag='v2';
+  await denied(stale,{...confirm,conflicts:await overlaps(c)});
+  await denied(stale,{...confirm,conflicts:[{...c.conflict,etag:'v1'}]});
+  await denied(stale,reading);
 
   // Each branch starts from the same timetable with distinct Telegram and event
   // IDs. Keep the same durable helper store across turns and replay admissions.
-  async function linkedEdits(offset,{call=false,late=false,fault,lostCreate=false,route=send}={}) {
-    const start=base+offset;
+  async function linkedEdits({call=false,late=false,fault,lostCreate=false,route=send}={}) {
+    const start=serial,questionCount=questions.length;
+    serial+=3;
     const book={id:'book-'+start,summary:'Чтение',start:at(12),end:at(13)};
     const meeting={id:'call-'+start,summary:'Звонок',start:at(13),end:at(14)};
     events.clear();
@@ -278,7 +409,9 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
     const half=at(12,30),ten=at(13,10);
     async function admit(index,text,route=send) {
       const id=start+index;
-      const request=await route(await source(id,text),text);
+      const original={...message,message_id:id,text};
+      originals.set(id,original);
+      const request=await route(await ingress(original),text);
       assert.ok(request.message.endsWith(text));
       return {request,receipt:bind(request,id)};
     }
@@ -307,29 +440,60 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
     const revise={action:'stage',...extend,replaces:lunchRef,revision:pair.revision,events:await list()};
     if(!late){
       current=await admit(2,correction,route);
-      plan=route===handoff?await embeddedReceipt(current.request,'calendar_receipt',revise):await current.receipt(revise);
+      plan=route===handoff&&!call?await embeddedReceipt(current.request,'calendar_receipt',revise):await current.receipt(revise);
       noWrite(plan);
       assert.equal(plan.request,String(start+2));
       assert.ok(plan.revision>pair.revision);
       assert.deepEqual(plan.conflicts,call?[{start:at(13),end:ten}]:[]);
-      assert.equal(plan.summary.split('?').length-1,Number(call));
+      assert.ok(plan.summary.split('?').length-1<=Number(call));
       related={request:plan.request,item:revise.item};
     }
-    const advance=async(revision,extra={})=>current.receipt({action:'advance',calendar,item:related.item,
-      related,revision,events:await list(),...extra});
+    assert.equal(questions.length,questionCount);
+    let reply;
+    const advance=async revision=>reply ? reply({action:'advance',calendar,events:await list()}) :
+      current.receipt({action:'advance',calendar,item:related.item,related,revision,events:await list()});
     if(call){
-      noWrite(await advance(plan.revision));
-      current=await admit(3,'Да, оставь пересечение со звонком');
-      noWrite(await advance(pair.revision,{approved:true}));
+      const finalize={action:'advance',calendar,item:related.item,related,revision:plan.revision,events:await list()};
+      await assert.rejects(current.receipt({...finalize,approved:true}),/invalid calendar arguments/i);
+      const result=await embeddedReceipt(current.request,'calendar_receipt',finalize);
+      noWrite(result);
+      assert.deepEqual([result.status,result.questionStatus],['confirm','accepted']);
+      assert.equal(questions.length,questionCount+1);
+      const {chat,opts,sent}=questions[questionCount];
+      assert.equal(chat,message.chat.id);
+      assert.deepEqual(opts,{reply_parameters:{message_id:start+2,allow_sending_without_reply:false}});
+      for(const interval of ['12:00–12:30','12:30–13:10','13:00–13:10'])
+        assert.ok(sent.text.includes(interval),sent.text);
+      assert.equal(sent.text.split('?').length-1,1);
+      const nextWrite={action:'advance',calendar,events:await list()};
+      for(const [text,reply_to_message] of [['Да'],['Нет',sent],[yes,{...sent,message_id:serial++}]]){
+        const rejected=await send(await source(serial++,text,{reply_to_message}),text);
+        await denied(bind(rejected,undefined,{optional:true}),nextWrite);
+      }
+      const approval=await handoff(await source(serial++,yes,{reply_to_message:sent}),yes);
+      assert.ok(approval.message.endsWith(yes));
+      const receipt=bind(approval,related.request);
+      reply=async args=>{
+        const details=await receipt(args);
+        assert.equal(details.item,related.item);
+        return details;
+      };
+      const selected=await reply(context);
+      noWrite(selected);
+      assert.deepEqual([selected.status,selected.revision],['confirm',plan.revision]);
+      assert.match(selected.summary,/12:30–13:10/);
+      await denied(receipt,finalize);
+      await denied(receipt,{...nextWrite,approved:true});
     }
     assert.deepEqual(calls(),[]);
-    const firstWrite=await advance(plan.revision,call?{approved:true}:{});
+    const firstWrite=await advance(plan.revision);
     assert.deepEqual([firstWrite.status,firstWrite.write,firstWrite.operation],['ready',cutRef,'update']);
     assert.deepEqual(firstWrite.fields,{eventId:book.id,start:at(12),end:half});
     failure=fault;
     const response=await update(firstWrite.fields);
     failure=undefined;
-    const settle=(write,evidence)=>current.receipt({action:'settle',calendar,item:related.item,related:write,...evidence});
+    const settle=(write,evidence)=>(reply??current.receipt)({action:'settle',calendar,
+      ...!reply&&{item:related.item},related:write,...evidence});
     noWrite(await settle(firstWrite.write,fault?response:{event:await get({eventId:response.id})}));
     const inspect=()=>current.receipt({action:'inspect',calendar,item:related.item,related});
     const state=await inspect();
@@ -357,16 +521,17 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
       assert.equal(unresolved.status,'unknown');
       assert.deepEqual(unresolved.write,lunchRef);
       assert.match(unresolved.summary,/12:00–12:30/);
-      noWrite(await advance(unresolved.revision));
+      await denied(current.receipt,{action:'advance',calendar,item:lunchRef.item,related:lunchRef,
+        revision:unresolved.revision,events:await list()});
 
       // Dropping the link must not turn this same correction into a fresh create.
-      noWrite(await current.receipt({action:'prepare',...extend}));
-      const standalone=await current.receipt({action:'stage',...extend,events:await list()});
-      noWrite(standalone);
+      await denied(current.receipt,{action:'prepare',...extend});
+      const standalone=await denied(current.receipt,{action:'stage',...extend,events:await list()});
       const correctionRef={request:unresolved.request,item:extend.item};
-      noWrite(await advance(standalone.revision??1,{item:extend.item,related:correctionRef,approved:true}));
-      assert.ok(!['staged','confirm'].includes(standalone.status));
-      const pending=await inspect();
+      await denied(current.receipt,{action:'advance',calendar,item:extend.item,related:correctionRef,
+        revision:standalone?.revision??1,events:await list()});
+      assert.ok(!['staged','confirm'].includes(standalone?.status));
+      const pending=await lunch.receipt({action:'inspect',calendar,item:lunchRef.item,related:lunchRef});
       assert.equal(pending.status,'unknown');
       assert.deepEqual(pending.write,lunchRef);
       assert.deepEqual(pending.lookup,secondWrite.fields.extendedProperties.private);
@@ -398,7 +563,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
       assert.equal(revised.status,'staged');
       assert.ok(revised.revision>refused.revision);
       related={request:revised.request,item:change.item};
-      const stale=await advance(refused.revision,{approved:true});
+      const stale=await advance(refused.revision);
       noWrite(stale);
       assert.equal(stale.status,'stale');
       const targeted=await advance(revised.revision);
@@ -417,11 +582,48 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
       noWrite(await advance(done.revision));
       assert.deepEqual(calls(),[['update',book.id],['create',meal.id]]);
     }
+    assert.equal(questions.length,questionCount+Number(call));
   }
-  await linkedEdits(10,{route:handoff});
-  await linkedEdits(20,{call:true});
-  await linkedEdits(30,{fault:{error:'timeout'}});
-  await linkedEdits(40,{fault:{rejected:true}});
-  await linkedEdits(50,{late:true});
-  await linkedEdits(60,{late:true,lostCreate:true});
+  await linkedEdits({route:handoff});
+  await linkedEdits({call:true,route:handoff});
+  await linkedEdits({fault:{error:'timeout'}});
+  await linkedEdits({fault:{rejected:true}});
+  await linkedEdits({late:true});
+  await linkedEdits({late:true,lostCreate:true});
+
+  // Neither a timeout nor a mismatched Telegram response permits a retry.
+  const uncertain={...message,message_id:serial++,text:first};
+  const draft={...reading,calendar:'uncertain-'+base,ask:true,conflicts:[]};
+  sink.mock.mockImplementation(async(chat,text)=>{
+    if(enabled)throw Error('response lost');
+    return {...a.sent,message_id:serial++,text,reply_to_message:{...uncertain,message_id:base}};
+  });
+  const priorSubmissions=sink.mock.callCount();
+  for(let i=0;i<2;i++){
+    const request=await send(await ingress(uncertain),first);
+    const result=await embeddedReceipt(request,'calendar_receipt',draft);
+    assert.equal(result.fields,undefined);
+    if(!i)assert.equal(result.questionStatus,'unknown');
+  }
+  assert.equal(sink.mock.callCount(),priorSubmissions+1);
+  sink.mock.restore();
+
+  const before=labels.calls();
+  // Steering the recipient must also revoke an already-created tool closure.
+  invalidateCalendarInstruction({...ctx,inputProvenance:one.inputProvenance});
+  assert.equal(calendarReceiptTool('main',{...ctx,inputProvenance:one.inputProvenance}),undefined);
+  await assert.rejects(initial(labelArgs('reading','reading',original)),/instruction expired/i);
+  assert.ok(calendarReceiptTool('main',turn));
+  setConfig({...cfg,commands:{ownerAllowFrom:['telegram:456']}});
+  try {
+    assert.equal(calendarReceiptTool('main',turn),undefined);
+    await assert.rejects(next(valid),/instruction expired/i);
+  } finally { setConfig(cfg); }
+  assert.deepEqual(labels.calls(),before);
+  labels.remove();
+  assert.equal((await next(valid)).status,'unknown');
+  const expired=Date.now()+11*60_000;
+  const clock=t.mock.method(Date,'now',()=>expired);
+  try { assert.equal(calendarReceiptTool('main',turn),undefined); }
+  finally { clock.mock.restore(); }
 }

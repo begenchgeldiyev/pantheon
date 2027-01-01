@@ -126,10 +126,132 @@ export async function illustrate({label,name,count,generate},current,request=fet
 // Carry an opaque, short-lived capability across sessions_send. No Telegram
 // credentials or destination are serialized, and a restart loses authority.
 const transfers=new Map();
-// Only Telegram ingress can bind a text instruction. Generic reply objects
+// Only Telegram ingress can bind an instruction. Generic reply objects
 // and reconstructed provenance carry no calendar authority.
-const textInstructions=new WeakMap();
-export function telegramReply(message,route,config,api,options={},admitted,originalText=false){
+const calendarInputs=new WeakMap();
+const telegramId=id=>Number.isSafeInteger(id)&&id>0;
+function originalPrivate(message,chat){
+  return message?.chat?.type==='private' && message.chat.id===chat && telegramId(message.message_id) &&
+    !Object.keys(message).some(key=>key.startsWith('forward_')) &&
+    !['is_automatic_forward','via_bot','edit_date','external_reply','quote','reply_to_story','sender_chat',
+      'business_connection_id','sender_business_bot','message_thread_id','direct_messages_topic','is_topic_message',
+      'media_group_id','photo','caption','document','audio','video','sticker'].some(key=>message[key]!==undefined);
+}
+
+function botQuestion(message,chat,botId){
+  return telegramId(botId) && originalPrivate(message,chat) && message.from?.id===botId &&
+    message.from.is_bot===true && typeof message.text==='string' && !!message.text.trim() && !message.voice;
+}
+
+function answerOrRefusal(word){
+  return /^(?:да|нет|не|отбой|стоп|передумал[аи]?|отказываюсь|забудь|пропусти|подожди|хотя|лучше)$/iu.test(word) ||
+    /^(?:стой|отставить|против|запрещаю)$/iu.test(word) ||
+    /^(?:оставь|согласен|согласна|ответ|цитата|reply)$/iu.test(word);
+}
+
+// A named time grants only the matching edit. Keep its constraints separate
+// from ordinary commands and never treat a correction as a new request.
+function namedSchedule(text){
+  const line=text.trim();
+  const range=/^с[ \t]+(\d{4})[ \t]*до[ \t]*(\d{4})[ \t]+([а-яё]{2,64})$/iu.exec(line);
+  const until=/^(нет,[ \t]+)?([а-яё]{2,64})[ \t]+до[ \t]+(\d{4})$/iu.exec(line);
+  if(!range&&!until)return;
+  const title=range?range[3]:until[2];
+  if(answerOrRefusal(title)||/^(?:отмен|удали)|^(?:хорошо|ладно|давай|потом|позже|пожалуйста|надо|нельзя|разрешаю|подтверждаю|пересечение)$/iu.test(title))return;
+  const clock=value=>/^(?:[01]\d|2[0-3])[0-5]\d$/u.test(value)?value.slice(0,2)+':'+value.slice(2):undefined;
+  const end=clock(range?range[2]:until[3]);
+  if(!end)return;
+  if(!range)return Object.freeze({title,end,...until[1]&&{correction:true}});
+  const start=clock(range[1]);
+  if(start&&start<end)return Object.freeze({title,start,end});
+}
+
+function newCalendarRequest(text){
+  // Recognize a request independently of any proposed item. A copy of the
+  // question (even without an answer) must never supply its own authority.
+  const command=/^(?:добавь|запланируй|создай|поставь|внеси|запиши|перенеси|сдвинь|сократи|продли|измени|отмени|удали)$/iu;
+  const subject=/^(?:встречу|событие|созвон|календар[ье]|проект[ауе]?)$/iu;
+  const quote=/«[^«»\r\n]+»|“[^“”\r\n]+”|„[^„“\r\n]+“|"[^"\r\n]+"|‘[^‘’\r\n]+’|'[^'\r\n]+'/gu;
+  const line=text.trim();
+  if(/[\r\n\u0085\u2028\u2029]/u.test(line))return false;
+  const words=line.replace(quote,(span,index,body)=>{
+    const before=/(\p{L}+)[ \t]+$/u.exec(body.slice(0,index))?.[1];
+    if(/^[\p{L}\p{N}]/u.test(body.slice(index+span.length)))return span;
+    return command.test(before)||subject.test(before)||/^(?:названием|над)$/iu.test(before)?'название':span;
+  });
+  // Only one sentence can grant permission. Ignore punctuation in named
+  // titles and numeric dates, then reject any remaining sentence boundary.
+  const sentence=words.replace(/[.!]+$/u,'');
+  const plain=sentence.replace(/\b\d{1,2}\.\d{1,2}(?:\.\d{2}(?:\d{2})?)?\b/gu,'0')
+    .replace(/(?<=\d)[ \t]*[-–—][ \t]*(?=\d)|(?<=\p{L})-(?=\p{L})/gu,' ');
+  if (/[^\p{L}\p{N} \t,:\[\]]|\[(?:reply|ответ)|(?<!\d):|:(?!\d)/iu.test(plain))return false;
+  const request=sentence.replace(/^(?:(?:гермес|зевс|пожалуйста)[,\s]+)+/iu,'');
+  // A correction or refusal overrides every cue, including a leading time.
+  // «Отмени» and «Удали» can themselves start a direct deletion request.
+  const tokens=request.match(/[\p{L}\p{N}]+/gu)??[];
+  if(tokens.some((word,index)=>answerOrRefusal(word) ||
+    (index>0 && /^(?:отмен|удали)/iu.test(word))))return false;
+  // Even an imperative can just be an answer («Добавь всё равно»). Require
+  // an event, calendar, project or time cue in the owner's own words.
+  const [verb,...args]=request.split(/[,\s.]+/u);
+  if(command.test(verb)||/^(?:запомни|отмечай)$/iu.test(verb)){
+    const cue=word=>subject.test(word)||/^(?:название|правило|метку|\[\p{L}+\])$/iu.test(word) ||
+      /^(?:\d{1,4}(?::\d\d)?(?:[–—-]\d{1,4}(?::\d\d)?)?|сегодня|завтра|послезавтра|полчаса|часа?|минут)$/iu.test(word);
+    // A trailing aside cannot borrow the first clause's calendar cue.
+    // Keep compound actions, time details, project rules and courtesy.
+    return args.some(cue) && request.split(',').slice(1).every(part=>{
+      const clause=part.trim();
+      if(/^пожалуйста$/iu.test(clause))return true;
+      const [head,...rest]=clause.replace(/^(?:[иа]\s+)?(?:(?:потом|затем)\s+)?/iu,'').split(/[\s.]+/u);
+      return cue(head) || (command.test(head)||/^(?:в|на|с|до|к|у|для|над|ставь|отмечай)$/iu.test(head)) &&
+        rest.some(cue);
+    });
+  }
+  // Match the whole shorthand. Only a range can name a project, with
+  // multi-word names already masked above as a single title.
+  const time=request.replace(/,?\s+пожалуйста$/iu,'');
+  return /^до\s+\d{1,4}(?::\d\d)?$/iu.test(time) ||
+    /^с\s+\d{1,4}(?::\d\d)?\s+до\s+\d{1,4}(?::\d\d)?(?:\s+работа\s+над\s+[\p{L}\p{N}-]+)?$/iu.test(time) ||
+    /^(?:на полчаса (?:меньше|больше)|только сегодня это (?:личное|рабочее)|теперь всегда отмечай так)$/iu.test(request);
+}
+
+function calendarInput(message,account,botId,transcript,api,registerQuestion){
+  const chat=message.chat.id, id=message.message_id;
+  if(!originalPrivate(message,chat)||typeof account!=='string'||!account.trim())return;
+  const voice=message.voice!==undefined;
+  if(voice && (message.text!==undefined||!message.voice?.file_id))return;
+  const text=voice?transcript:message.text;
+  if(typeof text!=='string'||!text.trim()||message.entities?.some(e=>
+    ['blockquote','expandable_blockquote','pre','code'].includes(e.type)))return;
+  const reply=message.reply_to_message;
+  const telegram={account,chat:String(chat)};
+  if(reply!==undefined){
+    if(!originalPrivate(reply,chat)||reply.message_id===id)return;
+    if(botQuestion(reply,chat,botId)){
+      telegram.replyTo=String(reply.message_id);
+      telegram.question=reply.text;
+    }else if(reply.from?.is_bot!==false||reply.from.id!==chat)return;
+  }
+  const affirmative=/^да(?:(?:[,.!]\s*|\s+)оставь\s+пересечение)?[.!]*$/iu.test(text.trim());
+  const originalText=!voice&&!telegram.replyTo;
+  const canPrepare=originalText&&newCalendarRequest(text);
+  const scheduleHint=originalText&&!canPrepare?namedSchedule(text):undefined;
+  const instruction=Object.freeze({owner:String(chat),request:String(id),telegram:Object.freeze(telegram),
+    affirmative,canPrepare,scheduleHint});
+  if((canPrepare||scheduleHint)&&telegramId(botId)&&typeof api?.sendMessage==='function'){
+    registerQuestion?.(instruction,async question=>{
+      const sent=await api.sendMessage(chat,question,{reply_parameters:{message_id:id,allow_sending_without_reply:false}});
+      const anchor=sent?.reply_to_message;
+      if(botQuestion(sent,chat,botId)&&sent.message_id!==id&&sent.text===question&&
+         anchor?.message_id===id && (!anchor.chat||anchor.chat.id===chat&&anchor.chat.type==='private') &&
+         (!anchor.from||anchor.from.id===chat&&anchor.from.is_bot===false) &&
+         (anchor.text===undefined||anchor.text===text))return String(sent.message_id);
+    });
+  }
+  return {text,instruction};
+}
+
+export function telegramReply(message,route,config,api,options={},admitted,original=false,botId,transcript,registerQuestion){
   const {agentId,sessionKey,accountId}=route;
   const chat=message.chat.id;
   const direct=message.chat.type==='private';
@@ -165,18 +287,12 @@ export function telegramReply(message,route,config,api,options={},admitted,origi
   });
   const soleOwner=cfg=>Array.isArray(cfg?.commands?.ownerAllowFrom)&&cfg.commands.ownerAllowFrom.length===1&&
     cfg.commands.ownerAllowFrom[0]===`telegram:${chat}`;
-  if(originalText && direct && chat>0 && sessionKey==='agent:zeus:main' && soleOwner(admitted) &&
-     Number.isSafeInteger(message.message_id) && message.message_id>0 &&
-     typeof message.text==='string' && message.text.trim() &&
-     !Object.keys(message).some(key=>key.startsWith('forward_')) &&
-     !['is_automatic_forward','via_bot','edit_date','external_reply','business_connection_id','sender_business_bot',
-       'message_thread_id','media_group_id','photo','caption','document','audio','video','voice','sticker']
-       .some(key=>message[key]!==undefined)){
-    const instruction=Object.freeze({owner:String(chat),request:String(message.message_id)});
-    // Snapshot the admitted string. The reply's message object can change later.
-    textInstructions.set(source,{text:message.text,current:()=>{
+  if(original && direct && chat>0 && sessionKey==='agent:zeus:main' && soleOwner(admitted)){
+    const input=calendarInput(message,accountId,botId,transcript,api,registerQuestion);
+    // Snapshot the admitted words and Reply. Telegram objects can change later.
+    if(input)calendarInputs.set(source,{text:input.text,current:()=>{
       const live=config();
-      if(live?.agents?.entries?.main && soleOwner(live) && source.current(true))return instruction;
+      if(live?.agents?.entries?.main && soleOwner(live) && source.current(true))return input.instruction;
     }});
   }
   return source;
@@ -191,7 +307,7 @@ export function delegateReply(source,session,forwardedText){
   if(source?.session!=='agent:zeus:main'||source.message.chat.type!=='private'||!source.current(true)||source.used||
      !['agent:main:main','agent:seneca:main'].includes(session))return;
   const id=randomUUID();
-  const admitted=textInstructions.get(source);
+  const admitted=calendarInputs.get(source);
   transfers.set(id,{session,source,instruction:admitted && admitted.text===forwardedText?admitted.current:undefined});
   setTimeout(()=>transfers.delete(id),600000).unref();
   return id;
@@ -215,7 +331,7 @@ export function calendarInstruction(turn){
 export function invalidateCalendarInstruction(turn){
   const ticket=delegatedTicket(turn);
   if(ticket)ticket.instruction=undefined;
-  if(turn.pantheonImageReply)textInstructions.delete(turn.pantheonImageReply);
+  if(turn.pantheonImageReply)calendarInputs.delete(turn.pantheonImageReply);
 }
 
 export function replyTool(turn,lookup=illustrate){

@@ -780,6 +780,55 @@ for(const [scenario,format,shawarma,name,call] of [
   });
 }
 
+for(const format of ['messages','responses'] as const){
+  const shawarma='шаурма с курицей и сыром';
+  for(const [choice,queries,call] of [
+    ['3 и '+shawarma,['pilaf',shawarma],undefined],
+    [shawarma+' и 3',[shawarma,'pilaf'],{op:'photo',args:{subject:'pizza'}}],
+    ['3 и шаурму с курицей и сыром',['pilaf',shawarma],{op:'search',args:{kind:'food',subjects:['tea']}}],
+    ['плов и '+shawarma,['pilaf',shawarma],undefined],
+  ] as const){
+    test(`${format} keeps the conjunction inside a selected dish in «${choice}» and on replay`,async()=>{
+      const f=await fixture([],format,false,{shawarma,combo:'плов и '+shawarma});
+      await f.turn('Что на ужин?',`1. пицца\n2. ${shawarma}\n3. плов\n4. омлет`);
+      const subjects=['pizza','shawarma','pilaf','omelette'];
+      const result=await f.turn(bare,'NO_REPLY',{op:'photo',args:{subjects}});
+      expect(result.status).toBe('clarify');
+      expect(f.sent[0].body.text).toBe(result.data.question);
+      const selected=await f.turn(choice,links,call);
+      if(call)expect(selected.status).toBe('denied');
+      const expected=queries.map(label=>label+' filetype:bitmap');
+      expect(f.queries).toEqual(expected);
+      await f.photos([4],/шаурма с курицей и сыром/u);
+      await f.turn(bare,links);
+      expect(f.queries).toEqual([...expected,...expected]);
+      await f.photos([4],/шаурма с курицей и сыром/u);
+    });
+  }
+}
+
+test('overlapping dish names must account for the complete selection and leave recipe requests alone',async()=>{
+  const combo='пицца и плов',side='плов и сыр';
+  const f=await fixture([],'messages',false,{combo,side});
+  const subjects=['pizza','combo','side','omelette','pilaf'];
+  async function ask(){
+    await f.turn('Что на ужин?',`1. пицца\n2. ${combo}\n3. ${side}\n4. омлет\n5. плов`);
+    const result=await f.turn(bare,'NO_REPLY',{op:'photo',args:{subjects}});
+    expect(result.status).toBe('clarify');
+  }
+  await ask();
+  await f.turn('пицца и плов и 4 и дай рецепт','Раскатайте тесто.');
+  expect(f.sent.map(x=>x.body.text)).toEqual(['Раскатайте тесто.']);
+  expect(f.queries).toEqual([]);
+  await ask();
+  await f.turn('пицца и плов и 4',links);
+  await f.photos([5],/пицца и плов/u);
+  await ask();
+  await f.turn('пицца и плов и сыр',links);
+  await f.photos([3],/плов и сыр/u);
+  expect(f.queries).toEqual([combo,'omelette','pizza',side].map(label=>label+' filetype:bitmap'));
+});
+
 test('a polite mixed selection after a repeated clarification blocks search and its citations',async()=>{
   const f=await fixture([],'responses');
   await f.askSix();

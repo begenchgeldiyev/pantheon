@@ -177,42 +177,61 @@ function dishList(text:string,terms:Record<string,string>){
 
 function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>,
     resolveSubjects:(args:unknown)=>{name:string}[]|undefined){
-  // Accept complete accusative labels such as «домашнюю шаурму». A legacy
-  // illustration of a menu item alone says nothing about the user's intent.
-  const labels=new Map<string,string>();
-  for(const name of Object.values(terms)){
-    const label=name.toLowerCase();
-    const accusative=label.replace(/ая(?= |$)/gu,'ую').replace(/яя(?= |$)/gu,'юю').replace(/а(?= |$)/gu,'у');
-    labels.set(label,label);
-    if(!labels.has(accusative))labels.set(accusative,label);
+  function choiceLabels(keys:string[]){
+    const labels=new Map<string,string>();
+    for(const [i,key] of keys.entries()){
+      const label=terms[key].toLowerCase();
+      if(i<6)labels.set(String(i+1),key);
+      if(!labels.has(label))labels.set(label,key);
+    }
+    // A literal name takes precedence over another dish's accusative alias.
+    let longest=1;
+    for(const [label,key] of [...labels]){
+      const accusative=label.replace(/ая(?= |$)/gu,'ую').replace(/яя(?= |$)/gu,'юю').replace(/а(?= |$)/gu,'у');
+      longest=Math.max(longest,label.length,accusative.length);
+      if(!labels.has(accusative))labels.set(accusative,key);
+    }
+    return {labels,longest};
   }
-  function intent(value:unknown):'ask'|string[]|undefined{
+  // The backward scan has no menu yet. Resolve actual choices only against
+  // the pending question so an off-menu compound name cannot hide two dishes.
+  const catalog=choiceLabels(Object.keys(terms));
+  function intent(value:unknown,menu?:string[]):'ask'|string[]|undefined{
     if(typeof value!=='string')return;
     if(asksForPhotos(value))return 'ask';
     const clean=value.trim().toLowerCase().replace(/[.!?…]+$/u,'').trim()
       .replace(/^пожалуйста[,\s]+/u,'').replace(/[,\s]+пожалуйста$/u,'').replace(/\s+и\s+/gu,' и ');
+    const {labels,longest}=menu?choiceLabels(menu):catalog;
     const whole=labels.get(clean.replace(/\s+/gu,' '));
     if(whole)return [whole];
-    const parts=[...new Set(clean.split(/\s*[,;\r\n]\s*/u).flatMap(item=>{
-      const label=item.replace(/\s+/gu,' ');
-      return labels.has(label)?[label]:label.split(' и ');
-    }))];
-    if(parts.every(part=>/^[1-6]$/.test(part)||labels.has(part)))return parts.map(part=>labels.get(part)??part);
-  }
-  function priorIntent(item:Message){
-    const text=historyText(item.content);
-    return intent(historyResult(text)?.text??text);
-  }
-  function select(parts:string[],choices:string[]){
-    const selected:string[]=[];
-    for(const part of parts){
-      const key=/^[1-6]$/.test(part)?choices[Number(part)-1]:choices.find(k=>terms[k].toLowerCase()===part);
-      if(!key)return;
-      if(!selected.includes(key))selected.push(key);
+    const selected=new Set<string>();
+    for(const item of clean.split(/\s*[,;\r\n]\s*/u)){
+      const parts=item.replace(/\s+/gu,' ').split(' и ');
+      // «и» can belong to a dish. Keep the longest label at each position
+      // whose remaining suffix also parses, without recursive backtracking.
+      const next=new Map<number,{key:string,end:number}>();
+      for(let i=parts.length-1;i>=0;i--){
+        let label='';
+        for(let j=i;j<parts.length;j++){
+          label+=(j===i?'':' и ')+parts[j];
+          if(label.length>longest)break;
+          const key=labels.get(label);
+          if(key&&(j+1===parts.length||next.has(j+1)))next.set(i,{key,end:j+1});
+        }
+      }
+      for(let i=0;i<parts.length;){
+        const match=next.get(i);
+        if(!match)return;
+        selected.add(match.key);
+        i=match.end;
+      }
     }
-    return selected;
+    return [...selected];
   }
-  const current=intent(msg.text??msg.caption);
+  function priorIntent(item:Message,menu?:string[]){
+    const text=historyText(item.content);
+    return intent(historyResult(text)?.text??text,menu);
+  }
   const fromQuestion=(question:unknown)=>typeof question==='string'&&question.startsWith(photoQuestion+'\n')?
     dishList(question,terms):undefined;
 
@@ -222,7 +241,7 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
   let choices:string[]|undefined;
   let pending:string[]|undefined;
   for(let i=Math.max(start,0);i<history.length;){
-    const request=history[i].role==='user'?priorIntent(history[i++]):undefined;
+    const request=history[i].role==='user'?priorIntent(history[i++],pending):undefined;
     let assistant:Message|undefined,recorded:string[]|undefined;
     const calls=new Map<string,Message>();
     while(i<history.length&&history[i].role!=='user'){
@@ -254,7 +273,7 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
     }else if(request&&pending){
       // Keep the selection for a bare repeat, even after a miss. Only an
       // oversized selection leaves a question pending for another number.
-      choices=select(request,pending);
+      choices=request;
     }else{
       const reply=historyText(assistant?.content);
       choices=dishList(reply,terms);
@@ -263,9 +282,9 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
     }
     pending=choices&&choices.length>3?choices:undefined;
   }
+  const current=intent(msg.text??msg.caption,pending);
   if(current==='ask')return {pending,photoOnly:{subjects:choices}};
-  const subjects=current&&pending?select(current,pending):undefined;
-  return {pending,photoOnly:subjects?{subjects}:undefined};
+  return {pending,photoOnly:current&&pending?{subjects:current}:undefined};
 }
 
 function validate(settings:Settings,cfg:any) {

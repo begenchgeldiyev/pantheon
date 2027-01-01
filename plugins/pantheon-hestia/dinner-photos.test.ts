@@ -15,11 +15,13 @@ const jpeg=(index:number)=>Buffer.from([255,216,255,224,index,255,217]);
 const links='Сами фотографии прикрепить не получилось. Нажмите на название блюда.\nПаста с креветками\n'+
   'https://yandex.ru/images/search?text=pasta\nhttps://yandex.ru/images/search?text=rice';
 const bare='Дай фотографии';
+const six=[3,0,4,2,1,5];
+const numbered=(indices:number[])=>indices.map((i,n)=>(n+1)+'. '+dishes[i][1]).join('\n');
 const hook=(key:string)=>Reflect.get(globalThis,Symbol.for('pantheon.'+key));
 let gateway:Awaited<ReturnType<typeof start>>;
 afterEach(()=>gateway?.stop());
 
-async function fixture(missing:number[]=[]){
+async function fixture(missing:number[]=[],format:'messages'|'responses'='messages'){
   const queries:string[]=[],unexpected:string[]=[];
   async function commons(url:string){
     const u=new URL(url);
@@ -71,7 +73,7 @@ async function fixture(missing:number[]=[]){
   }finally{spy.mockRestore()}
 
   let id=100;
-  const history=new Map<string,{role:string;content:string}[]>();
+  const history=new Map<string,{role:string;content:string;call?:object}[]>();
   async function turn(text:string,reply?:string,call?:object,topic=34){
     sent.length=0;
     await hook('telegram.admission')('test',{update_id:++id,message:{message_id:id,message_thread_id:topic,is_topic_message:true,
@@ -83,14 +85,23 @@ async function fixture(missing:number[]=[]){
     const ctx={agentId:'hestia',sessionKey,runId};
     const past=history.get(sessionKey)??[];
     const user={role:'user',content:[{type:'input_text',text:message}]};
-    const body={input:[...past,user]};
+    const prior=format==='responses'?past.flatMap(({role,content,call},i):Record<string,unknown>[]=>{
+      if(role==='tool')return [
+        {type:'function_call',name:'hestia',call_id:String(i),arguments:JSON.stringify(call)},
+        {type:'function_call_output',call_id:String(i),output:content},
+      ];
+      return [{type:'message',role,content:[{type:role==='assistant'?'output_text':'input_text',text:content}]}];
+    }):past;
+    const body={input:[...prior,user]};
     expect(await hook('hestia.payload')(ctx,body)).toBeTrue();
     const request=JSON.parse(user.content[0].text).text;
     if(!call&&reply===undefined){
       // Read the previous assistant list or the tool's ordered question from the projected session.
       const role=request===bare?'assistant':'tool';
-      const previous=body.input.findLast(item=>item.role===role)!;
-      const list=role==='tool'?JSON.parse(String(previous.content)).data.question:previous.content;
+      const previous=body.input.findLast(item=>item.role===role||
+        role==='tool'&&'type' in item&&item.type==='function_call_output')!;
+      const content='output' in previous?previous.output:previous.content;
+      const list=role==='tool'?JSON.parse(String(content)).data.question:Array.isArray(content)?content[0].text:content;
       const catalog=JSON.parse(extraSystemPrompt.split('Дополнительно для photo: ')[1]);
       const keys=Array.from(String(list).matchAll(/^(\d+)[.)] (.+)$/gm),([,,name])=>Object.keys(catalog).find(k=>catalog[k]===name));
       const subjects=request===bare?keys:request.match(/\d+/g).map((n:string)=>keys[Number(n)-1]);
@@ -102,7 +113,7 @@ async function fixture(missing:number[]=[]){
     if(call){
       const response=await gateway.tool(ctx)!.execute('fixture',call);
       result=JSON.parse(response.content[0].text);
-      past.push({role:'tool',content:response.content[0].text});
+      past.push({role:'tool',content:response.content[0].text,call});
     }
     past.push({role:'assistant',content:reply});
     history.set(sessionKey,past);
@@ -118,9 +129,23 @@ async function fixture(missing:number[]=[]){
     return result;
   }
   async function suggest(indices:number[],topic=34){
-    const list=indices.map((i,n)=>(n+1)+'. '+dishes[i][1]).join('\n');
+    const list=numbered(indices);
     await turn('Что на ужин?',list,undefined,topic);
     expect(sent.map(x=>x.body.text)).toEqual([list]);
+  }
+  function expectChoices(indices:number[]){
+    expect(sent.map(x=>x.method)).toEqual(['sendMessage']);
+    const question=sent[0].body.text;
+    expect(question).toMatch(/1[–-]3.*\?.*назван.*номер/iu);
+    expect(question.split('\n').slice(1).join('\n')).toBe(numbered(indices));
+    expect(queries).toEqual([]);
+  }
+  async function askSix(){
+    await suggest(six);
+    const result=await turn(bare,'NO_REPLY',{op:'photo',args:{subjects:six.map(i=>dishes[i][0])}});
+    expect(result.status).toBe('clarify');
+    expectChoices(six);
+    expect(sent[0].body.text).toBe(result.data.question);
   }
   async function photos(indices:number[],miss?:RegExp){
     const single=indices.length===1;
@@ -142,7 +167,7 @@ async function fixture(missing:number[]=[]){
       expect(sent[1].body.text).not.toMatch(/прикрепить не получилось|нажмите|паста с креветками/iu);
     }
   }
-  return {turn,suggest,photos,sent,queries};
+  return {turn,suggest,photos,sent,queries,expectChoices,askSix};
 }
 
 test('dinner list then «Дай фотографии» uploads one Commons example per dish in suggestion order',async()=>{
@@ -156,21 +181,74 @@ test('dinner list then «Дай фотографии» uploads one Commons examp
 test('four to six dishes ask without lookup, then the same topic’s numbered choice determines the album',async()=>{
   const f=await fixture();
   for(const size of [4,5,6]){
-    const choices=dishes.slice(0,size);
-    await f.suggest(choices.map((_,i)=>i));
+    const choices=dishes.slice(0,size).map((_,i)=>i);
+    await f.suggest(choices);
     await f.suggest([5,3],78);
     const result=await f.turn(bare);
     expect(result.status).toBe('clarify');
-    expect(f.queries).toEqual([]);
-    const question=result.data.question;
-    expect(f.sent.map(x=>x.body.text)).toEqual([question]);
-    expect(question).toMatch(/1[–-]3.*\?.*назван.*номер/iu);
-    expect(question.split('\n').slice(1)).toEqual(choices.map(([,name],i)=>(i+1)+'. '+name));
+    f.expectChoices(choices);
+    expect(f.sent[0].body.text).toBe(result.data.question);
   }
   await f.suggest([3,5],78);
   await f.turn('5 и 2');
   await f.photos([4,1]);
   expect(f.queries).toHaveLength(2);
+});
+
+for(const [scenario,format,call] of [
+  ['skipped photo','responses',undefined],
+  ['rejected photo','messages',{op:'photo',args:{subjects:['shrimp_pasta','unknown']}}],
+  ['wrong single dish','responses',{op:'photo',args:{subject:'pizza'}}],
+  ['attempted search','responses',{op:'search',args:{kind:'food',subjects:['tea']}}],
+] as const){
+  test(`${scenario} after «2 и 3» still yields the selected album without links or citations`,async()=>{
+    const f=await fixture([],format);
+    await f.askSix();
+    await f.suggest([1,2,5],78);
+    const result=await f.turn('2 и 3',call?.op==='search'?'Смотрите здесь':links,call);
+    if(call?.op==='photo')expect(result.status).toBe('denied');
+    await f.photos([0,4]);
+    expect(f.queries).toHaveLength(2);
+  });
+}
+
+test('a prepared album suppresses a false attachment failure even without links',async()=>{
+  const f=await fixture();
+  await f.askSix();
+  await f.turn('2 и 3','Сами фотографии прикрепить не получилось.',{op:'photo',args:{subjects:['shrimp_pasta','pilaf']}});
+  await f.photos([0,4]);
+});
+
+test('a legacy single photo after a numbered choice drops the entire link dump including its intro',async()=>{
+  const f=await fixture();
+  await f.askSix();
+  await f.turn('2',links,{op:'photo',args:{subject:'shrimp_pasta'}});
+  await f.photos([0]);
+});
+
+test('«А можно фотографии?» after a short list recovers photos when the model only offers links',async()=>{
+  const f=await fixture([],'responses');
+  await f.suggest([2,0]);
+  await f.turn('А можно фотографии?',links);
+  await f.photos([2,0]);
+});
+
+test('skipping photo after six suggestions still asks about the actual numbered dishes',async()=>{
+  const f=await fixture([],'responses');
+  await f.suggest(six);
+  await f.suggest([1,2],78);
+  await f.turn(bare,links);
+  f.expectChoices(six);
+});
+
+test('a photo question does not capture numbers in another topic or unrelated numeric questions',async()=>{
+  const f=await fixture();
+  await f.askSix();
+  await f.turn('2 и 3','Записала числа.',undefined,78);
+  expect(f.sent.map(x=>x.body.text)).toEqual(['Записала числа.']);
+  await f.turn('Сколько будет 2 и 3 вместе?','Пять.');
+  expect(f.sent.map(x=>x.body.text)).toEqual(['Пять.']);
+  expect(f.queries).toEqual([]);
 });
 
 test('one dish gets a photo, partial misses name the missing dish, total miss stays short',async()=>{

@@ -28,7 +28,7 @@ type Message=Record<string,any>;
 type Entry={turn:TrustedTurn;msg:Message;research?:Research};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
-  lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;dishSelection?:boolean;
+  lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;photoOnly?:{subjects?:string[]};
   timedOut?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
@@ -118,9 +118,72 @@ function answer(messages:Message[]) {
 
 // Keep ordinary research intact. A bare photo follow-up must never become
 // a search response, even if the model skips photo or supplies invalid keys.
-function asksForPhotos(msg:Message){
-  const text=(msg.text??msg.caption??'').trim().replace(/\s+/gu,' ');
-  return /^(?:пожалуйста[, ]+)?(?:(?:дай|покажи|пришли|скинь|отправь|можно)[, ]+)?(?:пожалуйста[, ]+)?(?:фото|фотографии|фотографию|фотки|фотку|снимки|снимок)(?: (?:ужина|этих блюд|блюд))?(?:[, ]+пожалуйста)?[.!?…]*$/iu.test(text);
+function asksForPhotos(text:string){
+  return /^(?:а )?(?:пожалуйста[, ]+)?(?:(?:дай|покажи|пришли|скинь|отправь|можно)[, ]+)?(?:пожалуйста[, ]+)?(?:фото|фотографии|фотографию|фотки|фотку|снимки|снимок)(?: (?:ужина|этих блюд|блюд))?(?:[, ]+пожалуйста)?[.!?…]*$/iu.test(text.trim().replace(/\s+/gu,' '));
+}
+
+const photoQuestion='Какие 1–3 блюда показать на фото? Укажите названия или номера.';
+
+function historyText(value:unknown):string{
+  if(typeof value==='string')return value.trim();
+  if(!Array.isArray(value))return '';
+  return value.filter(p=>['text','input_text','output_text'].includes(p?.type)&&typeof p.text==='string')
+    .map(p=>p.text).join('\n').trim();
+}
+
+function historyResult(text:string){
+  if(!text.startsWith('{'))return;
+  try{return JSON.parse(text)}catch{return undefined}
+}
+
+// Match complete labels only. Never copy descriptions, model prose or unknown
+// items into a query or question, or renumber a partially recognized list.
+function dishList(text:string,terms:Record<string,string>){
+  const rows=Array.from(text.matchAll(/^[ \t]*(\d+[.)]|[-•*])[ \t]+(.+)$/gm));
+  if(!rows.length||rows.length>6)return;
+  const keys:string[]=[];
+  for(const [,marker,line] of rows){
+    if(/^\d/.test(marker)&&parseInt(marker)!==keys.length+1)return;
+    const name=line.split(/\s+[—–-]\s+|:/,1)[0].replace(/\*\*|[.!;]$/g,'').trim().toLowerCase();
+    const matches=Object.keys(terms).filter(key=>terms[key].toLowerCase()===name);
+    if(matches.length!==1||keys.includes(matches[0]))return;
+    keys.push(matches[0]);
+  }
+  return keys;
+}
+
+function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>){
+  const text=(msg.text??msg.caption??'').trim().toLowerCase();
+  const start=history.findLastIndex(item=>item.role==='user');
+  const previous=history.slice(start+1);
+  const assistant=historyText(previous.findLast(item=>item.role==='assistant')?.content);
+  if(asksForPhotos(text))return {subjects:dishList(assistant,terms)};
+
+  // The tool's question is what was shown, even if the assistant finished
+  // with NO_REPLY or links. Only the immediately preceding turn can qualify.
+  const tool=previous.findLast(item=>item.type==='function_call_output'||item.role==='tool');
+  const result=historyResult(historyText(tool?.output??tool?.content));
+  const question=result?.status==='clarify'?result.data?.question:assistant;
+  let choices=typeof question==='string'&&question.startsWith(photoQuestion+'\n')?dishList(question,terms):undefined;
+  if(!choices&&start>=0){
+    // A runtime clarification after a skipped/denied call has no tool result
+    // in the transcript. Reconstruct only that request's own suggestion list.
+    const prior=historyText(history[start].content);
+    const request=historyResult(prior)?.text??prior;
+    if(typeof request==='string'&&asksForPhotos(request)){
+      const before=history.slice(0,start);
+      const list=before.slice(before.findLastIndex(item=>item.role==='user')+1).findLast(item=>item.role==='assistant');
+      choices=dishList(historyText(list?.content),terms);
+    }
+  }
+  if(!choices||choices.length<4)return;
+  const selected:string[]=[];
+  for(const part of text.replace(/[.!]+$/,'').split(/\s*[,;]\s*|\s+и\s+/u)){
+    const key=/^[1-6]$/.test(part)?choices[Number(part)-1]:choices.find(k=>terms[k].toLowerCase()===part);
+    if(!key)return;
+    if(!selected.includes(key))selected.push(key);
+  }
+  return {subjects:selected};
 }
 
 function validate(settings:Settings,cfg:any) {
@@ -264,10 +327,12 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         blocks.push({type:'input_image',image_url:'data:image/jpeg;base64,'+data,detail:'auto'});
       }
     }
-    const user=body.input.findLast((i:any)=>i.role==='user');
+    const index=body.input.findLastIndex((i:any)=>i.role==='user');
+    const user=body.input[index];
     if(!user)return false;
     if(typeof user.content==='string')user.content=[{type:'input_text',text:user.content}];
     if(!Array.isArray(user.content))return false;
+    if(!run.ready)run.photoOnly=photoFollowup(entry.msg,body.input.slice(0,index),photoTerms);
     user.content.push(...blocks);run.ready=true;void run.status.setThinking();
     return true;
   }
@@ -277,7 +342,12 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         !input.args||Object.getPrototypeOf(input.args)!==Object.prototype)return denied;
     const {op,args}=input;
     const requests=op==='photo'?photoRequests(args,msg,settings.terms):undefined;
-    if(op==='photo'&&!requests||op==='search'&&asksForPhotos(msg)||!await bridge.current(turn,run.entry.research)||
+    const expected=run.photoOnly?.subjects;
+    if(requests&&expected){
+      const keys=args.subjects??[args.subject];
+      if(keys.length!==expected.length||expected.some((key,i)=>keys[i]!==key))return denied;
+    }
+    if(op==='photo'&&!requests||op==='search'&&run.photoOnly||!await bridge.current(turn,run.entry.research)||
         find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
     if(op==='reaction'){
       if(bridge.blocksReaction(turn))return denied;
@@ -290,10 +360,10 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     void run.status.setTool();
     if(op==='shopping.list')return shoppingList(args);
     if(requests){
-      run.dishSelection=Object.hasOwn(args,'subjects');
+      if(Object.hasOwn(args,'subjects'))run.photoOnly??={};
       if(requests.length>3){
         const choices=requests.map(({name}:{name:string},i:number)=>`${i+1}. ${name}`);
-        const question='Какие 1–3 блюда показать на фото? Укажите названия или номера.\n'+choices.join('\n');
+        const question=photoQuestion+'\n'+choices.join('\n');
         run.photos=[];
         run.photoNote=question;
         return {status:'clarify',data:{question}};
@@ -371,8 +441,11 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         return;
       }
       if(!event.success&&!run.failed&&!run.photos)return;
-      const bare=asksForPhotos(msg);
-      const flight=bare||run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
+      if(!run.photos&&run.photoOnly?.subjects&&!aborted&&!event.pantheonInterrupted){
+        const result=await act(ctx,run,{op:'photo',args:{subjects:run.photoOnly.subjects}});
+        if(result.status==='denied')return;
+      }
+      const flight=run.photoOnly||run.photos||aborted||event.pantheonInterrupted?undefined:bridge.flight(turn);
       if(flight?.query&&!run.evidence&&!run.failed){
         const result=await act(ctx,run,{op:'search',args:{kind:'flights'}});
         if(result.status!=='ok'&&result.status!=='failed')return;
@@ -382,18 +455,17 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       if(!flight&&run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
       if(run.tripResult&&(flight||run.failed))text=run.tripResult+'\n\n'+text;
-      // A link fallback can include a false failure claim and orphan dish names.
-      // Keep independent advice when a legacy photo illustrates a longer answer.
-      if((bare||run.dishSelection)&&containsLink(text))text='';
-      else if(run.photos)text=text.split('\n').filter(line=>!containsLink(line)).join('\n').trim();
-      if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
+      // Only a legacy illustration can accompany independent model advice.
       if(run.photos){
-        // Keep the prepared reply valid even if the model adds too much prose.
-        if(!run.photos.length||text.length+(run.photoNote?.length??0)+1>4096)text='';
-        if(run.photoNote)text=[text,run.photoNote].filter(Boolean).join('\n');
-      }else if(bare&&(!text.includes('?')||text.length>4096)){
-        text='Какие 1–3 блюда показать на фото? Укажите названия или номера из списка.';
+        if(run.photoOnly||!run.photos.length)text=run.photoNote??'';
+        else{
+          text=text.split('\n').filter(line=>!containsLink(line)).join('\n').trim();
+          if(text.length>4096)text='';
+        }
+      }else if(run.photoOnly&&(containsLink(text)||!text.includes('?')||text.length>4096)){
+        text=photoQuestion;
       }
+      if(['NO_REPLY','REPLY_SKIP'].includes(text))text='';
       if(!text&&!run.photos?.length){
         if(outcome==='done')outcome='silent';
         return;
@@ -405,7 +477,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         audio=await provider.synthesize(value);return randomUUID();
       }):[];
       if(run.photos?.length)parts.unshift({kind:'photo',ref:randomUUID()});
-      for(const {url} of bare||run.photos?[]:run.evidence?.sources??[]){
+      for(const {url} of run.photoOnly||run.photos?[]:run.evidence?.sources??[]){
         const last=parts.at(-1);
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
         else parts.push({kind:'text',text:url});

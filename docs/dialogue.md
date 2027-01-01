@@ -225,6 +225,14 @@ same private state. Inspect the ordered images independently. A clear «Доба
 `ready` flow. Ask only about unclear or conflicting items. Never act solely on
 a forward or incomplete images. A Reply to a photo uses the current instruction
 ID, including when the quoted photo belongs to an album.
+The photo hand-off carries no trusted Telegram account. The runtime marks
+photo calls internally. Neither tool can look up, resolve or use the other
+tool's new receipts as dependencies, even when the owner, calendar, request
+and item match.
+An uncertain change still blocks another write to the same event across
+both tools. Keep the existing keys for older receipts without origin metadata.
+They remain available for reconciliation, as do all receipts through the
+operator's local CLI.
 
 Call the appropriate receipt tool directly or via `dispatch_action` with its bare
 name or `openclaw:core:` prefix and the same `args`. If unavailable, stop before

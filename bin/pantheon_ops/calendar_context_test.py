@@ -1238,23 +1238,52 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.run_item('followup', telegram=foreign, change='move', minutes=60), {'ask': 'target'})
 
     def test_dependent_create_checks_both_account_sources_and_accepts_legacy_moves(self):
-        foreign = dict(self.peer, account='other')
-        for mode in ('bound', 'immediate', 'legacy'):
+        text, photo = dict(telegram=self.peer), dict(photoReceipt=True)
+        foreign = dict(telegram=dict(self.peer, account='other'))
+        for mode, caller, denied in [('bound', text, [foreign, photo]), ('immediate', text, [foreign, photo]),
+                                     ('photo', photo, [text, foreign]), ('legacy', text, [])]:
             with self.subTest(mode=mode):
                 if mode == 'bound':
                     reply = self.linked(calendar=mode, minutes=60)
                     ready = self.reply(reply, calendar=mode, event=self.reading, conflicts=[])
                 else:
-                    authority = dict(telegram=self.peer) if mode == 'immediate' else {}
+                    authority = {} if mode == 'legacy' else caller
                     ready = self.prepare(calendar=mode, event=self.reading, minutes=60, **authority)
                 moved = {**self.reading, **ready['fields']}
-                result = self.run_item('resolve', calendar=mode, telegram=self.peer, event=moved)
+                result = self.run_item('resolve', calendar=mode, event=moved, **caller)
                 self.assertEqual(result['status'], 'verified')
-                if mode != 'legacy':
+                for other in denied:
                     for ask in (False, True):
-                        blocked = self.prepare_mail(calendar=mode, telegram=foreign, ask=ask, conflicts=[])
+                        blocked = self.prepare_mail(calendar=mode, ask=ask, conflicts=[], **other)
                         self.assertEqual(blocked, dict(status='skipped', reason='unverified_dependency'))
-                self.assertEqual(self.prepare_mail(calendar=mode, telegram=self.peer)['status'], 'ready')
+                self.assertEqual(self.prepare_mail(calendar=mode, **caller)['status'], 'ready')
+
+    def test_adapter_context_and_renamed_items_do_not_expose_or_reopen_other_receipts(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        photo, text = dict(photoReceipt=True), dict(telegram=self.peer)
+        for calendar, own, other in [('text', text, photo), ('photo', photo, text)]:
+            with self.subTest(calendar=calendar):
+                ready = self.prepare(calendar=calendar, **own, **create)
+                event = dict(ready['fields'], id='one')
+                self.assertEqual(self.prepare(calendar=calendar, item='renamed', **other, **create),
+                                 {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(calendar=calendar, request='new', event=event, **other),
+                                 {'status': 'unknown'})
+                self.assertEqual(self.run_item('resolve', calendar=calendar, event=event, **own)['status'], 'verified')
+                self.assertEqual(self.run_item('context', calendar=calendar, **other), {'ask': 'target'})
+
+    def test_photo_replay_keeps_untagged_receipts_and_local_cli_can_reconcile_all_origins(self):
+        for calendar, origin in [('legacy', {}), ('photo', dict(photoReceipt=True)), ('text', dict(telegram=self.peer))]:
+            with self.subTest(calendar=calendar):
+                ready = self.run_cli('prepare', calendar=calendar, **origin, operation='delete', event=self.event)
+                unknown = dict(status='unknown', lookup=ready['fields'])
+                self.assertEqual(self.run_cli('status', calendar=calendar), unknown)
+                if calendar == 'legacy':
+                    self.assertEqual(self.run_cli('prepare', calendar=calendar, photoReceipt=True,
+                                                  operation='delete', event=self.event), unknown)
+                self.assertEqual(self.run_cli('resolve', calendar=calendar, event=dict(self.event, status='cancelled')),
+                                 {'status': 'verified'})
+                self.assertEqual(self.run_cli('status', calendar=calendar, **origin), {'status': 'verified'})
 
     def test_concurrent_renamed_items_get_one_write_or_question(self):
         for ask in (True, False):

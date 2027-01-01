@@ -260,7 +260,8 @@ export function photoReceiptTool(agent, provenance, cfg) {
   const owner = owners?.length === 1 && /^telegram:([1-9]\d{0,18})$/.exec(owners[0])?.[1];
   if (!file || !isAbsolute(file) || agent !== 'main' || !isNativePhotoProvenance(provenance) ||
       !owner || !/^[1-9]\d{0,18}$/.test(request)) return;
-  return receiptTool(file,{owner,request});
+  // Photo provenance has no trusted account. Never give it local CLI access.
+  return receiptTool(file,{owner,request,photoReceipt:true});
 }
 
 // Ingress can register a sender, but only the receipt tool can read it.
@@ -339,7 +340,7 @@ function validReceiptArgs(args,properties,instruction) {
 }
 
 function receiptTool(file,instruction,current,canMessage,submit) {
-  const {owner,request,telegram} = instruction;
+  const {owner,request,telegram,photoReceipt} = instruction;
   const actions = ['prepare','status','resolve'];
   if (current) actions.push('verify_label','remember','context','confirm');
   const properties = {
@@ -371,7 +372,7 @@ function receiptTool(file,instruction,current,canMessage,submit) {
       if (current && args.ask && (!submit || !canMessage())) throw Error('Calendar question unavailable');
       const readbackToken = args.action==='resolve' ? randomUUID() : undefined;
       const helper = (payload,verifiedLabel) => runCalendarHelper(join(homedir(),'bin','pantheon-dialogue','pantheon-calendar'),
-        ['--state-dir',join(dirname(file),'calendar')],{...payload,owner,request,telegram,requireLabel:true,readbackToken,verifiedLabel},signal);
+        ['--state-dir',join(dirname(file),'calendar')],{...payload,owner,request,telegram,photoReceipt,requireLabel:true,readbackToken,verifiedLabel},signal);
       let result = args.action==='verify_label' ? await verifyLabel(args,signal) : await helper(args);
       checkInstruction();
       if (args.action==='resolve' && args.event && !args.error && !args.rejected &&

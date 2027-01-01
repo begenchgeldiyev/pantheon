@@ -167,11 +167,22 @@ def foreign_account(account, stored):
     return account is not None and stored is not None and account != stored
 
 
-def pending_change(db, scope, plan, event, account, *, granting):
+def foreign_receipt(item, stored_account, plan):
+    # Only the local operator can reconcile both kinds of receipt. Untagged
+    # historical plans keep their existing keys and reconciliation rules.
+    if item.get('photoReceipt'):
+        return stored_account is not None
+    if 'telegram' in item:
+        return plan.get('photoReceipt') or foreign_account(item['telegram']['account'], stored_account)
+    return False
+
+
+def pending_change(db, scope, plan, item, *, granting):
     """An uncertain provider write must be reconciled before another grant."""
     target = plan['fields'].get('eventId')
     if not target:
         return None
+    event = item.get('event')
     rows = db.execute(f"""SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
                           WHERE owner=? AND calendar=? AND status='unknown'""", scope)
     for encoded, previous in rows:
@@ -185,7 +196,7 @@ def pending_change(db, scope, plan, event, account, *, granting):
                 continue
         elif not same_target(plan, other):
             continue
-        elif not granting or (account is None and previous is None):
+        elif not granting or ('telegram' not in item and previous is None):
             # Preserve the older rules for previews and legacy-only batches.
             if other.get('series') != plan.get('series'):
                 continue
@@ -193,7 +204,7 @@ def pending_change(db, scope, plan, event, account, *, granting):
                 plan_marker(other) is not None or other.get('originalStartTime') or verified_identity(db, scope, other))
             if not bound_move and not any(k in other for k in ('classification', 'readbackId', 'evidence')):
                 continue
-        if foreign_account(account, previous):
+        if foreign_receipt(item, previous, other):
             return UNKNOWN
         return {'status': 'unknown', 'lookup': {'eventId': target}}
     return None
@@ -490,7 +501,7 @@ def resolve(db, key, item, now, status, plan):
     return receipt(status, plan)
 
 
-def dependency_error(db, key, item, account):
+def dependency_error(db, key, item):
     """Check the vacated slot under the same write lock as the new receipt."""
     if item['operation'] != 'create':
         return 'invalid_dependency'
@@ -500,9 +511,11 @@ def dependency_error(db, key, item, account):
         return 'invalid_dependency'
     verified = db.execute(f"SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS} WHERE {KEY} AND status='verified'",
                           dependency).fetchone()
-    if not verified or foreign_account(account, verified[1]):
+    if not verified:
         return 'unverified_dependency'
     plan = json.loads(verified[0])
+    if foreign_receipt(item, verified[1], plan):
+        return 'unverified_dependency'
     if plan['operation'] != 'update' or plan['original'] != interval(item):
         return 'slot_not_freed'
     original, moved = plan['original'], plan['fields']
@@ -580,8 +593,9 @@ def context(db, scope, now, account):
                           AND (account IS NULL OR (question_id IS NOT NULL
                                AND revision=coalesce(json_extract(plan, '$.revision'), 0)))
                           AND coalesce({RECEIPT_ACCOUNT}, ?) IS ?
+                          AND (? IS NULL OR json_extract(plan, '$.photoReceipt') IS NULL)
                         ORDER BY touched DESC, operations.rowid DESC''',
-                      (*scope, now - TTL, now, account, account)).fetchall()
+                      (*scope, now - TTL, now, account, account, account)).fetchall()
     if not rows:
         return {'ask': 'target'}
     pending = [row for row in rows if row[2] == 'confirm']
@@ -612,6 +626,9 @@ def request(db, item, now):
     action = item['action']
     telegram = item.get('telegram')
     account = None
+    if 'photoReceipt' in item and (item['photoReceipt'] is not True or 'telegram' in item
+                                   or action not in ('prepare', 'status', 'resolve')):
+        return {'ask': 'target'}
     if 'telegram' in item:
         if (not isinstance(telegram, dict) or telegram.get('chat') != scope[0]
                 or set(telegram) not in ({'account', 'chat'}, {'account', 'chat', 'replyTo', 'question'})):
@@ -674,7 +691,7 @@ def handle_operation(db, key, item, now):
         if action != 'prepare':
             return UNKNOWN
         if 'dependsOn' in item:
-            reason = dependency_error(db, key, item, account)
+            reason = dependency_error(db, key, item)
             if reason:
                 return {'status': 'skipped', 'reason': reason}
         plan = prepare(db, scope, item)
@@ -683,7 +700,7 @@ def handle_operation(db, key, item, now):
         state = 'confirm' if item.get('ask') else 'unknown'
         if repeated_target(db, key, account, plan):
             return {'ask': 'confirmation'}
-        blocked = pending_change(db, scope, plan, item.get('event'), account, granting=state == 'unknown')
+        blocked = pending_change(db, scope, plan, item, granting=state == 'unknown')
         if blocked:
             return blocked
         if state == 'unknown' and telegram:
@@ -691,6 +708,8 @@ def handle_operation(db, key, item, now):
                 return {'ask': 'confirmation'}
             # Immediate writes have no question row to retain their origin.
             plan['telegramAccount'] = account
+        if item.get('photoReceipt'):
+            plan['photoReceipt'] = True
         if state == 'confirm' and plan['operation'] == 'update':
             plan['originalChoice'] = event_choice(db, scope, plan)
         if state == 'confirm' and telegram:
@@ -707,9 +726,9 @@ def handle_operation(db, key, item, now):
         return ready(plan)
 
     status, encoded, touched, stored_account, shown_revision, snapshot_json, question_id = row
-    if foreign_account(account, stored_account):
-        return {'ask': 'target'}
     plan = json.loads(encoded)
+    if foreign_receipt(item, stored_account, plan):
+        return {'ask': 'target'}
     fields = plan['fields']
     fresh = 0 <= now - touched < TTL
     revision = item.get('revision', 0)
@@ -741,7 +760,7 @@ def handle_operation(db, key, item, now):
                 # A later replay with the old evidence must not revive this question.
                 db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
                 return {'ask': 'confirmation'}
-            blocked = pending_change(db, scope, plan, item.get('event'), account, granting=True)
+            blocked = pending_change(db, scope, plan, item, granting=True)
             if blocked:
                 return blocked
             if (('originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice'])

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdirSync,mkdtempSync,readdirSync,renameSync,rmdirSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readdirSync,readFileSync,renameSync,rmdirSync,writeFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {photoContext} from '../deploy/photo-context.mjs';
@@ -22,8 +22,10 @@ function fixture(t) {
   return {dir,turn,media,upload:()=>turn(43,'',{},{current,media})};
 }
 
+const indexPath = dir => join(dir,readdirSync(dir).find(file=>file.endsWith('.json')));
+
 function hideIndex(dir) {
-  const index = join(dir,readdirSync(dir).find(file=>file.endsWith('.json')));
+  const index = indexPath(dir);
   renameSync(index,index+'.offline');
   return index;
 }
@@ -81,6 +83,18 @@ for (const request of requests) {
     const {turn,upload} = fixture(t);
     turn(40,rehearsal.text);
     upload();
+    assert.equal(turn(44,request,{reply_to_message:rehearsal}),undefined);
+    assert.equal(turn(45,request),undefined);
+  });
+
+  test(`“${request}” replying to text takes priority over a stale photo message ID`, t => {
+    const {dir,turn,upload,media} = fixture(t);
+    assert.equal(turn(40,rehearsal.text),undefined);
+    assert.deepEqual(upload().media,media);
+    const index = indexPath(dir);
+    const state = JSON.parse(readFileSync(index,'utf8'));
+    state.groups[0].photos.messageIds[0] = String(rehearsal.message_id);
+    writeFileSync(index,JSON.stringify(state));
     assert.equal(turn(44,request,{reply_to_message:rehearsal}),undefined);
     assert.equal(turn(45,request),undefined);
   });

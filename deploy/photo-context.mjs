@@ -67,7 +67,7 @@ export function photoContext({dir, account, owner, message, messageId, current, 
       if (e.code !== 'ENOENT') throw e;
     }
     const intent = prior ?? rememberSelection(path,state);
-    const target = reply && state.groups.find(g => g.photos.messageIds.includes(String(reply.message_id)));
+    const target = reply && !textReply && state.groups.find(g => g.photos.messageIds.includes(String(reply.message_id)));
     const replyImage = reply?.photo?.length || reply?.document?.mime_type?.startsWith('image/');
     const save = (active, unavailable = false) => {
       try {

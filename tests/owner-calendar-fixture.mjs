@@ -48,7 +48,7 @@ else:
   };
 }
 
-export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,sender,handoff,embeddedPrepare,enabled}) {
+export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voiceIngress,api,sender,handoff,embeddedPrepare,enabled}) {
   const {calendarReceiptTool}=await load('pantheon-native-images.mjs');
   const {invalidateCalendarInstruction}=await load('pantheon-image-reply.mjs');
   const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz.mjs');
@@ -64,18 +64,19 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
     assert.equal(calls.length,1);
     return calls[0];
   }
-  function bind(request,id) {
+  function bind(request,id,{optional=false}={}) {
     assert.equal(request.sessionKey,ctx.sessionKey);
     assert.equal(request.attachments,undefined);
     const {inputProvenance}=request;
-    assert.ok(inputProvenance.imageReplyId);
     const tool=calendarReceiptTool('main',{...ctx,inputProvenance});
+    if(optional && !tool)return;
+    assert.ok(inputProvenance.imageReplyId);
     assert.equal(tool?.name,'calendar_receipt');
     const wrapped=wrap(tool,ctx);
     return async args=>{
       const {details,content}=await wrapped.execute(randomUUID(),args);
       assert.deepEqual(JSON.parse(content[0].text),details);
-      assert.equal(details.request,String(id));
+      if(id!==undefined)assert.equal(details.request,String(id));
       return details;
     };
   }
@@ -237,6 +238,170 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   }
   const exact=bind(await send(ownerTurn,readOnly),base+6);
   assert.equal((await exact({action:'status',calendar,item:'reading'})).status,'unknown');
+
+  // Only the admitted bot API may submit a question. Telegram echoes the
+  // original on send, but never nests that original in the owner's Reply.
+  let serial=base+10;
+  const originals=new Map(),questions=[];
+  const sink=t.mock.method(api,'sendMessage',async(chat,text,opts)=>{
+    const reply_to_message=originals.get(opts?.reply_parameters?.message_id);
+    const sent={message_id:serial++,date:message.date,chat:message.chat,text,
+      from:{id:999,is_bot:true,first_name:'Fixture',username:'fixture'}};
+    questions.push({chat,opts,sent});
+    return {...sent,reply_to_message};
+  });
+  const yes='Да, оставь пересечение';
+  const context={action:'context',calendar};
+  const confirm={action:'confirm',calendar};
+  const overlaps=async({start,end})=>(await list()).filter(e=>e.start<end && e.end>start);
+  async function ask(item,summary,hour) {
+    const start=at(hour),end=at(hour+1);
+    const conflict={id:'busy-'+item,summary:'Созвон '+item,start,end,etag:'v1'};
+    events.set(conflict.id,conflict);
+    const original={...message,message_id:serial++,text:`Добавь «${summary}» 31 декабря с ${hour}:00 до ${hour+1}:00.`};
+    originals.set(original.message_id,original);
+    const request=await handoff(await ingress(original),original.text);
+    const args={...reading,item,summary,start,end,ask:true,conflicts:await overlaps({start,end})};
+    const count=questions.length;
+    const result=await embeddedPrepare(request,'calendar_receipt',args);
+    assert.deepEqual([result.status,result.questionStatus,result.fields],['confirm','accepted',undefined]);
+    assert.equal(questions.length,count+1);
+    const {chat,opts,sent}=questions[count];
+    assert.equal(chat,message.chat.id);
+    assert.deepEqual(opts,{reply_parameters:{message_id:original.message_id,allow_sending_without_reply:false}});
+    for(const part of [summary,`${hour}:00`,conflict.summary,'пересечение'])assert.ok(sent.text.toLowerCase().includes(part.toLowerCase()),sent.text);
+    return {sent,item,summary,start,end,conflict,request:String(original.message_id)};
+  }
+  const a=await ask('a','Тренировка',11),b=await ask('b','Обед',13);
+  const bare=bind(await send(await source(serial++,'Да'),'Да'));
+  const choice=await bare(context);
+  assert.equal(choice.ask,'target');
+  assert.equal(choice.choices.length,2);
+  for(const {summary,start} of [a,b])
+    assert.ok(choice.choices.some(s=>s.includes(summary)&&s.includes(start.slice(11,16))),JSON.stringify(choice));
+
+  async function denied(receipt,args) {
+    if(!receipt)return;
+    const result=await receipt(args).catch(error=>assert.match(error.message,/calendar|instruction|confirmation|reply/i));
+    assert.notEqual(result?.status,'ready');
+    assert.equal(result?.fields,undefined);
+  }
+  await denied(bare,{...confirm,conflicts:[a.conflict]});
+  await denied(bare,reading);
+  // Without the native message capability the receipt remains available,
+  // but it cannot submit a question, even for a valid owner instruction.
+  const restricted=bind(await send(await source(serial++,first),first));
+  await denied(restricted,{...reading,calendar:'restricted',ask:true,conflicts:[]});
+  assert.equal(questions.length,2);
+  const firstRejected=serial;
+  for(const [text,reply_to_message,extra] of [
+    ['> Оставить пересечение?\nДа, оставь пересечение'],
+    ['«Да, оставь пересечение»'],
+    ['[Reply to Hermes #123] Да, оставь пересечение'],
+    [a.sent.text+'\n— '+yes],
+    [`«${a.sent.text}» ${yes}`],
+    ['Ответ Гермесу: '+yes],
+    [a.sent.text+' — Нет'],
+    ['> '+a.sent.text+'\n• Да.'],
+    [a.sent.text],
+    [b.sent.text+'\nОставь пересечение'],
+    ['> '+a.sent.text+'\n— Не надо'],
+    [`«${a.sent.text}» Оставь пересечение`],
+    ['[Reply to Hermes #123] Оставь пересечение'],
+    ['Ответ Гермесу: Оставь пересечение'],
+    ['Гермес: '+first],
+    ['> '+first+'\nОтмена'],
+    [`«${first}»`],
+    ['Оставь пересечение'],
+    ['Не надо'],
+    ['С 11 до 12 не добавляй встречу'],
+    ['До 11:30 не надо'],
+    ['С 11 до 12 оставь пересечение'],
+    [`Добавь «${a.summary}» в 11:00\n↳ Не надо`],
+    [`Добавь «${a.summary}» в 11:00, хотя не надо`,originals.get(Number(a.request))],
+    [`Добавь «${a.summary}» в 11:00. Стой, я против.`],
+    [`Добавь «${a.summary}» в 11:00, отставить!`],
+    ['Оставь пересечение',originals.get(Number(a.request))],
+    ['Нет'],
+    [yes,{...a.sent,chat:{...message.chat,id:456}}],
+    [yes,{...a.sent,from:{...a.sent.from,id:998}}],
+    [yes,{...a.sent,from:message.from}],
+    [yes,{...a.sent,text:b.sent.text}],
+    [yes,{...a.sent,message_id:serial++}],
+    [yes,{...a.sent,forward_origin:{type:'hidden_user'}}],
+    [yes,a.sent,{forward_origin:{type:'hidden_user'}}],
+    [yes,a.sent,{quote:{text:a.sent.text,position:0}}],
+    ['Нет',a.sent],
+  ]){
+    const turn=await source(serial++,text,{reply_to_message,...extra});
+    const rejected=bind(await send(turn,text),undefined,{optional:true});
+    await denied(rejected,{...confirm,conflicts:[a.conflict]});
+    await denied(rejected,{...reading,item:a.item,summary:a.summary,start:a.start,end:a.end});
+  }
+  const receipts=new DatabaseSync(join(dir,'calendar','calendar.sqlite'),{readOnly:true});
+  try {
+    const row=receipts.prepare('SELECT count(*) AS n FROM operations WHERE CAST(request AS INTEGER) BETWEEN ? AND ?')
+      .get(firstRejected,serial-1);
+    assert.equal(row.n,0,'rejected answers must leave no new operation');
+  } finally { receipts.close(); }
+
+  // Exercise both Reply orders across configurations, including one spoken
+  // confirmation through real preflight, dispatch and sessions_send.
+  const order=enabled?[a,b]:[b,a];
+  const prior=writes.length;
+  for(const [index,proposal] of order.entries()){
+    const {request,item,sent,summary,start,end}=proposal;
+    const id=serial++;
+    const incoming=()=>index?voiceIngress(id,sent,yes):source(id,yes,{reply_to_message:sent});
+    const input=await incoming();
+    if(index){
+      const altered=await send(input,'Да');
+      assert.equal(calendarReceiptTool('main',{...ctx,inputProvenance:altered.inputProvenance}),undefined);
+    }
+    const approval=await handoff(input,yes);
+    assert.ok(approval.message.endsWith(yes));
+    const receipt=bind(approval,request);
+    const selected=await receipt(context);
+    assert.deepEqual([selected.item,selected.revision,selected.status,selected.target.summary],[item,0,'confirm',summary]);
+    const args={...confirm,conflicts:await overlaps(selected.target)};
+    await denied(receipt,{...args,request,item,revision:0});
+    const ready=await receipt(args);
+    assert.deepEqual([ready.status,ready.item,ready.fields.summary,ready.fields.start,ready.fields.end],
+      ['ready',item,summary,start,end]);
+    const created=await create(ready.fields);
+    const event=await get({eventId:created.id});
+    assert.equal((await receipt({action:'resolve',calendar,event})).status,'verified');
+    assert.equal((await receipt({action:'status',calendar})).status,'verified');
+    const duplicate=bind(await send(await incoming(),yes),request);
+    assert.equal((await duplicate(args)).fields,undefined);
+    assert.deepEqual(writes.slice(prior).map(([,id])=>events.get(id).summary),order.slice(0,index+1).map(p=>p.summary));
+  }
+  assert.equal(questions.length,2);
+
+  // Changing the evidence invalidates this question even if old data is replayed.
+  const c=await ask('c','Ужин',18);
+  const stale=bind(await send(await source(serial++,yes,{reply_to_message:c.sent}),yes));
+  events.get(c.conflict.id).etag='v2';
+  await denied(stale,{...confirm,conflicts:await overlaps(c)});
+  await denied(stale,{...confirm,conflicts:[{...c.conflict,etag:'v1'}]});
+  await denied(stale,reading);
+
+  // Neither a timeout nor a mismatched Telegram response permits a retry.
+  const uncertain={...message,message_id:serial++,text:first};
+  const draft={...reading,calendar:'uncertain-'+base,ask:true,conflicts:[]};
+  sink.mock.mockImplementation(async(chat,text)=>{
+    if(enabled)throw Error('response lost');
+    return {...a.sent,message_id:serial++,text,reply_to_message:{...uncertain,message_id:base}};
+  });
+  const attempts=sink.mock.callCount();
+  for(let i=0;i<2;i++){
+    const request=await send(await ingress(uncertain),first);
+    const result=await embeddedPrepare(request,'calendar_receipt',draft);
+    assert.equal(result.fields,undefined);
+    if(!i)assert.equal(result.questionStatus,'unknown');
+  }
+  assert.equal(sink.mock.callCount(),attempts+1);
+  sink.mock.restore();
 
   const before=labels.calls();
   // Steering the recipient must also revoke an already-created tool closure.

@@ -23,6 +23,7 @@ class CalendarTest(unittest.TestCase):
                           end={'dateTime': '2026-12-20T01:00:00+07:00'})
         self.reading = dict(id='one', summary='Чтение', start='2026-12-19T15:00:00+07:00',
                             end='2026-12-19T16:00:00+07:00')
+        self.peer = dict(account='main', chat='123')
 
     def run_item(self, action, at=100, **values):
         from calendar_context import request
@@ -985,6 +986,536 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.run_item('resolve', event=event)['status'], 'verified')
         self.assertNotIn('start', self.run_item('followup', at=1001, change='after', minutes=10))
 
+    def ask(self, **values):
+        return self.prepare(**{**dict(telegram=self.peer, event=self.reading, ask=True, conflicts=[]), **values})
+
+    def bind(self, proposal, question_id='20', **values):
+        args = dict(telegram=self.peer, question=proposal['question'], revision=proposal['revision'],
+                    questionId=question_id)
+        return self.run_item('bind', **{**args, **values})
+
+    def linked(self, question_id='20', **values):
+        proposal = self.ask(**values)
+        key = {name: values[name] for name in ('request', 'item', 'calendar', 'at') if name in values}
+        self.assertEqual(self.bind(proposal, question_id, **key), {'status': 'bound'})
+        return dict(self.peer, replyTo=question_id, question=proposal['question'])
+
+    def reply(self, telegram, action='confirm', at=103, **values):
+        from calendar_context import request
+        payload = dict(owner='123', calendar='primary', request='30', telegram=telegram, action=action)
+        with closing(sqlite3.connect(self.db)) as db:
+            return request(db, {**payload, **values}, at)
+
+    def test_interleaved_replies_in_either_order_reconcile_original_receipts(self):
+        for first, second in (('A', 'B'), ('B', 'A')):
+            with self.subTest(first=first):
+                calendar = 'calendar-' + first
+                replies = {}
+                for name, title, hour in [('A', 'Плавание', 15), ('B', 'Звонок', 17)]:
+                    replies[name] = self.linked(first + name, calendar=calendar, request=name, item='part-' + name,
+                                                operation='create', summary=title, at=hour + 80,
+                                                start=f'2026-12-19T{hour}:00:00+07:00',
+                                                end=f'2026-12-19T{hour + 1}:00:00+07:00')
+                for index, name in enumerate((first, second)):
+                    def call(action, **values):
+                        return self.reply(replies[name], action, request=str(30 + index), calendar=calendar, **values)
+
+                    preview = call('context')
+                    self.assertNotIn('fields', preview)
+                    self.assertEqual((preview['request'], preview['item'], preview['revision']),
+                                     (name, 'part-' + name, 0))
+                    ready = call('confirm', conflicts=[])
+                    self.assertEqual(ready, dict(status='ready', request=name, item='part-' + name,
+                                                 fields=preview['target']))
+                    if index == 0:
+                        self.assertEqual(self.reply(replies[second], 'status', calendar=calendar)['status'], 'confirm')
+                    lookup = ready['fields']['extendedProperties']['private']
+                    unknown = dict(status='unknown', lookup=lookup, request=name, item='part-' + name)
+                    self.assertEqual(call('confirm', conflicts=[]), unknown)
+                    self.assertEqual(call('resolve', error='timeout'), unknown)
+                    self.assertEqual(call('status', at=5000), unknown)
+                    verified = dict(status='verified', request=name, item='part-' + name)
+                    self.assertEqual(call('resolve', at=5001, event=dict(ready['fields'], id=name)), verified)
+                    self.assertEqual(call('confirm', at=5002, conflicts=[]), verified)
+
+    def test_question_and_choices_describe_saved_update_delete_and_conflicts(self):
+        conflict = dict(self.reading, id='two', summary='Встреча', etag='v1')
+        update = self.linked(conflicts=[conflict], question='Ложный текст', summary='Подмена')
+        for part in ('Перенести', 'Чтение', '15:00', '14:30', 'Встреча', '16:00'):
+            self.assertIn(part, update['question'])
+        for part in ('Ложный текст', 'Подмена', 'v1'):
+            self.assertNotIn(part, update['question'])
+        dinner = dict(self.event, id='dinner', summary='Ужин')
+        delete = self.linked('21', item='b', operation='delete', event=dinner)
+        choices = self.reply(self.peer, 'context')
+        self.assertEqual(choices['ask'], 'target')
+        self.assertEqual(self.reply(self.peer, 'confirm'), choices)
+        self.assertEqual(len(choices['choices']), 2)
+        self.assertRegex(choices['choices'][0], 'Удалить.*Ужин.*23:30.*20.12.2026.*01:00')
+        self.assertRegex(choices['choices'][1], 'Перенести.*Чтение.*14:30')
+        self.assertNotIn('fields', self.run_item('confirm', telegram=self.peer, revision=0))
+        self.assertEqual(self.reply(delete, 'cancel')['status'], 'cancelled')
+        self.assertEqual(self.reply(delete, event=dinner, conflicts=[])['status'], 'cancelled')
+        self.assertEqual(self.reply(update, event=self.reading, conflicts=[conflict])['status'], 'ready')
+
+    def test_additive_schema_keeps_legacy_unknown_and_pending_revision(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('''CREATE TABLE operations (
+                owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
+                PRIMARY KEY(owner, calendar, request, item))''')
+            plan = dict(operation='delete', fields={'eventId': 'one'}, revision=2)
+            for part, state in [('a', 'confirm'), ('b', 'unknown')]:
+                db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
+                           ('123', 'primary', 'msg1', part, state, json.dumps(plan), 100))
+        self.linked(request='new')
+        self.assertEqual(self.prepare(item='b'), {'status': 'unknown', 'lookup': {'eventId': 'one'}})
+        self.assertNotIn('fields', self.run_item('confirm', telegram=self.peer, revision=2))
+        self.assertNotIn('fields', self.run_item('confirm', revision=0))
+        self.assertEqual(self.run_item('confirm', revision=2), {'status': 'ready', 'fields': plan['fields']})
+
+    def test_unacknowledged_question_never_repeats_or_accepts_legacy_confirmation(self):
+        proposal = self.ask()
+        self.assertNotIn('question', self.ask())
+        self.assertNotIn('fields', self.prepare())
+        self.assertNotIn('fields', self.run_item('confirm', revision=0))
+        unbound = dict(self.peer, replyTo='20', question=proposal['question'])
+        self.assertEqual(self.reply(unbound, event=self.reading, conflicts=[]), {'ask': 'target'})
+        for changes in [dict(revision=True), dict(revision=1), dict(question='Принять?'),
+                        dict(telegram=dict(self.peer, account='other')), dict(at=1000)]:
+            with self.subTest(changes=changes):
+                self.assertNotEqual(self.bind(proposal, **changes).get('status'), 'bound')
+        self.assertEqual(self.bind(proposal), {'status': 'bound'})
+        self.assertNotIn('fields', self.run_item('confirm', revision=0, event=self.reading, conflicts=[]))
+        self.assertNotEqual(self.bind(proposal, '21').get('status'), 'bound')
+        other = self.ask(calendar='other')
+        self.assertNotEqual(self.bind(other, calendar='other').get('status'), 'bound')
+        self.assertEqual(self.reply(unbound, at=1000, event=self.reading, conflicts=[])['status'], 'expired')
+
+    def test_only_bound_current_questions_are_offered_but_unavailable_ones_still_block_writes(self):
+        for state in ('unbound', 'revised'):
+            with self.subTest(state=state):
+                key = dict(calendar=state, request='unavailable', at=102)
+                if state == 'unbound':
+                    self.assertIn('question', self.ask(**key))
+                else:
+                    self.linked('old', **key)
+                    revised = self.run_item('followup', **key, change='move', minutes=30, correction=True)
+                    self.assertEqual(revised['revision'], 1)
+                for action in ('context', 'confirm'):
+                    self.assertEqual(self.reply(self.peer, action, calendar=state), {'ask': 'target'})
+                self.assertEqual(self.prepare(telegram=self.peer, request='fresh', calendar=state, at=103,
+                                              event=self.reading), {'ask': 'confirmation'})
+                for name in ('Обед', 'Ужин'):
+                    self.linked(state + name, calendar=state, request=name,
+                                event=dict(self.reading, id=name, summary=name))
+                    if name == 'Обед':
+                        self.assertEqual(self.reply(self.peer, 'context', calendar=state)['request'], name)
+                choices = self.reply(self.peer, 'context', calendar=state)
+                self.assertEqual(choices, self.reply(self.peer, calendar=state))
+                self.assertEqual(len(choices['choices']), 2)
+                self.assertIn('Ужин', choices['choices'][0])
+                self.assertIn('Обед', choices['choices'][1])
+
+    def test_renamed_item_cannot_replace_or_reopen_a_question(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        for state in ('unbound', 'pending', 'expired', 'cancelled', 'stale', 'unknown', 'verified'):
+            with self.subTest(state=state):
+                key = dict(calendar=state, **create)
+                if state == 'unbound':
+                    self.assertIn('question', self.ask(**key))
+                else:
+                    link = self.linked(state, **key)
+                    if state == 'cancelled':
+                        self.assertEqual(self.reply(link, 'cancel', calendar=state)['status'], state)
+                    elif state == 'stale':
+                        changed = self.reply(link, calendar=state, conflicts=[self.reading])
+                        self.assertEqual(changed, {'ask': 'confirmation'})
+                    elif state in ('unknown', 'verified'):
+                        ready = self.reply(link, calendar=state, conflicts=[])
+                        evidence = (dict(error='timeout') if state == 'unknown'
+                                    else dict(event=dict(ready['fields'], id='one')))
+                        result = self.reply(link, 'resolve', calendar=state, **evidence)
+                        self.assertEqual(result['status'], state)
+                renamed = dict(key, item='renamed', start='2026-12-19T08:00:00Z',
+                               at=1000 if state == 'expired' else 105)
+                self.assertEqual(self.prepare(telegram=self.peer, **renamed), {'ask': 'confirmation'})
+                self.assertEqual(self.ask(**renamed), {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(**renamed), {'ask': 'confirmation'})
+                if state == 'pending':
+                    self.assertEqual(self.reply(link, calendar=state, at=106, conflicts=[])['status'], 'ready')
+                    self.assertNotIn('fields', self.reply(link, calendar=state, at=107, conflicts=[]))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM operations WHERE item='renamed'").fetchone()[0], 0)
+
+    def test_create_replay_survives_rule_changes_and_preserves_the_shown_category(self):
+        self.remember()
+        reply = self.linked(**self.lighthouse)
+        self.remember(request='change', classification=self.personal)
+        renamed = dict(self.lighthouse, item='renamed', start='2026-12-24T04:00:00Z')
+        for request in ('msg1', 'new'):
+            self.assertEqual(self.prepare(telegram=self.peer, request=request, **renamed), {'ask': 'confirmation'})
+        self.assertEqual(self.ask(**renamed), {'ask': 'confirmation'})
+        ready = self.reply(reply, conflicts=[])
+        self.classified_fields(ready, self.work)
+        self.assertEqual(self.reply(reply, 'resolve', error='timeout')['status'], 'unknown')
+        self.assertEqual(self.prepare(telegram=self.peer, **renamed), {'ask': 'confirmation'})
+        for part, change in [('other', dict(summary='[Черновик] Работа над Маяком')),
+                             ('later', dict(end='2026-12-24T13:00:00+07:00'))]:
+            fresh = self.prepare(telegram=self.peer, **dict(renamed, item=part, **change))
+            self.classified_fields(fresh, self.personal, change.get('summary', self.lighthouse['summary']))
+
+    def test_create_replay_checks_source_and_rendered_titles_even_on_old_receipts(self):
+        create = dict(self.lighthouse)
+        del create['project']
+        custom = dict(self.work, prefix='[Проект]')
+        for name, first, retry in [
+                ('omitted', dict(override=self.work), {}),
+                ('added', {}, dict(override=self.personal)),
+                ('changed', dict(override=custom), dict(override=self.personal)),
+                ('prefixed', dict(override=custom, summary='[Проект] [Проект] План'),
+                 dict(override=self.personal, summary='[Проект] [Проект] План')),
+                ('rendered', dict(override=custom, summary='План'), dict(summary='[Проект] План')),
+                ('legacy', dict(override=custom), dict(override=self.personal)),
+                ('plain', dict(override=self.work), dict(override=self.personal))]:
+            with self.subTest(name=name):
+                initial = dict(create, calendar=name, telegram=self.peer) | first
+                ready = self.prepare(**initial)
+                self.assertEqual(ready['status'], 'ready')
+                if name in ('legacy', 'plain'):
+                    with closing(sqlite3.connect(self.db)) as db, db:
+                        # Rebuild the old plan without Telegram or source-title metadata.
+                        old = dict(operation='create', fields=ready['fields'])
+                        if name == 'legacy':
+                            old['classification'] = custom
+                        db.execute('UPDATE operations SET plan=? WHERE calendar=?', (json.dumps(old), name))
+                replay = dict(create, calendar=name, item='new', telegram=self.peer) | retry
+                self.assertEqual(self.prepare(**replay), {'ask': 'confirmation'})
+                self.assertEqual(self.ask(**replay), {'ask': 'confirmation'})
+
+    def test_renamed_item_cannot_change_the_action_on_a_pending_occurrence(self):
+        event = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'])
+        link = self.linked(event=event, scope='occurrence')
+        renamed = dict(item='b', scope='occurrence', event=dict(event, originalStartTime='2026-12-19T08:00:00Z'))
+        self.assertEqual(self.prepare(telegram=self.peer, **renamed), {'ask': 'confirmation'})
+        self.assertEqual(self.ask(operation='delete', **renamed), {'ask': 'confirmation'})
+        self.assertEqual(self.reply(link, event=event, conflicts=[])['status'], 'ready')
+
+    def test_immediate_telegram_operation_cannot_be_retried_under_a_new_item(self):
+        for operation in ('create', 'update', 'delete'):
+            with self.subTest(operation=operation):
+                values = dict(calendar=operation, operation=operation, event=self.reading, summary='Чтение',
+                              start=self.reading['start'], end=self.reading['end'])
+                ready = self.prepare(telegram=self.peer, **values)
+                self.assertEqual(ready['status'], 'ready')
+                unknown = self.run_item('resolve', calendar=operation, error='timeout')
+                self.assertEqual(unknown['status'], 'unknown')
+                self.assertEqual(self.prepare(telegram=self.peer, **values), unknown)
+                self.assertEqual(self.prepare(telegram=self.peer, item='b', **values), {'ask': 'confirmation'})
+                self.assertEqual(self.ask(item='b', **values), {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(item='b', **values), {'ask': 'confirmation'})
+                distinct = dict(values, summary='Обед', event=dict(self.reading, id='two'))
+                self.assertEqual(self.prepare(telegram=self.peer, item='b', **distinct)['status'], 'ready')
+
+    def test_telegram_replay_checks_older_receipts_without_an_account(self):
+        self.assertEqual(self.prepare(event=self.reading)['status'], 'ready')
+        self.assertEqual(self.prepare(telegram=self.peer, item='other', event=self.reading), {'ask': 'confirmation'})
+        self.assertEqual(self.ask(item='other'), {'ask': 'confirmation'})
+        self.assertEqual(self.prepare(item='other', event=self.reading)['status'], 'ready')
+
+    def test_immediate_receipt_hides_marker_and_rejects_foreign_changes(self):
+        foreign = dict(self.peer, account='other')
+        ready = self.prepare(telegram=self.peer, override=self.work, **self.lighthouse)
+        event = dict(ready['fields'], id='one')
+        own = dict(status='unknown', lookup=event['extendedProperties']['private'])
+        for action, args in [('status', {}), ('prepare', self.lighthouse), ('resolve', dict(rejected=True)),
+                             ('resolve', dict(event=event)), ('confirm', {}), ('cancel', {})]:
+            with self.subTest(action=action, args=args):
+                self.assertEqual(self.run_item(action, telegram=foreign, **args), {'ask': 'target'})
+                self.assertEqual(self.run_item('status', telegram=self.peer), own)
+        blocked = self.prepare(telegram=foreign, request='new', event=event)
+        self.assertEqual(blocked, {'status': 'unknown'})
+        self.assertEqual(self.run_item('resolve', telegram=self.peer, event=event)['status'], 'verified')
+        self.assertEqual(self.run_item('followup', telegram=foreign, change='move', minutes=60), {'ask': 'target'})
+
+    def test_dependent_create_checks_both_account_sources_and_accepts_legacy_moves(self):
+        text, photo = dict(telegram=self.peer), dict(photoReceipt=True)
+        foreign = dict(telegram=dict(self.peer, account='other'))
+        for mode, caller, denied in [('bound', text, [foreign, photo]), ('immediate', text, [foreign, photo]),
+                                     ('photo', photo, [text, foreign]), ('legacy', text, [])]:
+            with self.subTest(mode=mode):
+                if mode == 'bound':
+                    reply = self.linked(calendar=mode, minutes=60)
+                    ready = self.reply(reply, calendar=mode, event=self.reading, conflicts=[])
+                else:
+                    authority = {} if mode == 'legacy' else caller
+                    ready = self.prepare(calendar=mode, event=self.reading, minutes=60, **authority)
+                moved = {**self.reading, **ready['fields']}
+                result = self.run_item('resolve', calendar=mode, event=moved, **caller)
+                self.assertEqual(result['status'], 'verified')
+                for other in denied:
+                    for ask in (False, True):
+                        blocked = self.prepare_mail(calendar=mode, ask=ask, conflicts=[], **other)
+                        self.assertEqual(blocked, dict(status='skipped', reason='unverified_dependency'))
+                self.assertEqual(self.prepare_mail(calendar=mode, **caller)['status'], 'ready')
+
+    def test_adapter_context_and_renamed_items_do_not_expose_or_reopen_other_receipts(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        photo, text = dict(photoReceipt=True), dict(telegram=self.peer)
+        for calendar, own, other in [('text', text, photo), ('photo', photo, text)]:
+            with self.subTest(calendar=calendar):
+                ready = self.prepare(calendar=calendar, **own, **create)
+                event = dict(ready['fields'], id='one')
+                self.assertEqual(self.prepare(calendar=calendar, item='renamed', **other, **create),
+                                 {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(calendar=calendar, request='new', event=event, **other),
+                                 {'status': 'unknown'})
+                self.assertEqual(self.run_item('resolve', calendar=calendar, event=event, **own)['status'], 'verified')
+                self.assertEqual(self.run_item('context', calendar=calendar, **other), {'ask': 'target'})
+
+    def test_photo_replay_keeps_untagged_receipts_and_local_cli_can_reconcile_all_origins(self):
+        for calendar, origin in [('legacy', {}), ('photo', dict(photoReceipt=True)), ('text', dict(telegram=self.peer))]:
+            with self.subTest(calendar=calendar):
+                ready = self.run_cli('prepare', calendar=calendar, **origin, operation='delete', event=self.event)
+                unknown = dict(status='unknown', lookup=ready['fields'])
+                self.assertEqual(self.run_cli('status', calendar=calendar), unknown)
+                if calendar == 'legacy':
+                    self.assertEqual(self.run_cli('prepare', calendar=calendar, photoReceipt=True,
+                                                  operation='delete', event=self.event), unknown)
+                self.assertEqual(self.run_cli('resolve', calendar=calendar, event=dict(self.event, status='cancelled')),
+                                 {'status': 'verified'})
+                self.assertEqual(self.run_cli('status', calendar=calendar, **origin), {'status': 'verified'})
+
+    def test_concurrent_renamed_items_get_one_write_or_question(self):
+        for ask in (True, False):
+            with self.subTest(ask=ask):
+                start = Barrier(2, timeout=5)
+
+                def worker(part):
+                    start.wait()
+                    return self.ask(item=part, calendar=str(ask), ask=ask)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    outcomes = list(pool.map(worker, ('a', 'b')))
+                self.assertIn({'ask': 'confirmation'}, outcomes)
+                self.assertEqual(sum(('question' if ask else 'fields') in result for result in outcomes), 1)
+
+    def test_identical_questions_on_separate_requests_allow_one_reply_each(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        first = self.linked('20', request='10', **create)
+        second = self.linked('21', request='11', **create)
+        self.assertEqual(first['question'], second['question'])
+        markers = set()
+        for question, original, answer in ((second, '11', '30'), (first, '10', '31')):
+            ready = self.reply(question, request=answer, conflicts=[])
+            self.assertEqual((ready['status'], ready['request']), ('ready', original))
+            markers.add(ready['fields']['extendedProperties']['private']['pantheonRequest'])
+            self.assertEqual(self.reply(question, request=answer, conflicts=[])['status'], 'unknown')
+        self.assertEqual(len(markers), 2)
+
+    def test_reply_never_falls_back_to_fresh_prepare_or_a_caller_selected_item(self):
+        reply = self.linked()
+        invalid = [dict(reply, chat='456'), dict(reply, account='other'), dict(reply, replyTo='unknown'),
+                   dict(reply, question=reply['question'] + ' '), dict(reply, forwarded=True),
+                   dict(reply, quote='Да'), {k: v for k, v in reply.items() if k != 'question'}]
+        for telegram in invalid + [reply]:
+            with self.subTest(telegram=telegram):
+                result = self.prepare(telegram=telegram, request='30', item='new')
+                self.assertNotIn('fields', result)
+                if telegram != reply:
+                    self.assertNotIn('target', self.reply(telegram, 'context'))
+                    self.assertNotIn('fields', self.reply(telegram, event=self.reading, conflicts=[]))
+        for changes in [dict(calendar='other'), dict(owner='456'), dict(item='a'), dict(revision=1)]:
+            self.assertNotIn('fields', self.reply(reply, event=self.reading, conflicts=[], **changes))
+        self.assertEqual(self.reply(reply, event=self.reading, conflicts=[])['status'], 'ready')
+        self.assertNotIn('fields', self.prepare(telegram=reply, request='30', item='new'))
+
+    def test_fresh_create_checks_only_active_questions_for_this_owner_calendar_and_account(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        reply = self.linked(**create)
+        fresh = dict(create, telegram=self.peer, request='new', item='other')
+        self.assertEqual(self.prepare(**dict(fresh, at=999)), {'ask': 'confirmation'})
+        for index, change in enumerate([
+                dict(summary='Обед'), dict(end='2026-12-19T16:30:00+07:00'),
+                dict(start='2026-12-19T15:30:00+07:00'), dict(calendar='other'),
+                dict(telegram=dict(self.peer, account='other')),
+                dict(owner='456', telegram=dict(self.peer, chat='456')), dict(at=1000)]):
+            with self.subTest(change=change):
+                result = self.prepare(**dict(fresh, request=f'other-{index}', **change))
+                self.assertEqual(result['status'], 'ready')
+        self.assertEqual(self.reply(reply, 'cancel')['status'], 'cancelled')
+        self.assertEqual(self.prepare(**fresh)['status'], 'ready')
+
+    def test_pending_changes_protect_the_provider_target_across_requests(self):
+        event = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'])
+        for operation in ('update', 'delete'):
+            with self.subTest(operation=operation):
+                self.linked(operation, calendar=operation, operation=operation, event=event, scope='occurrence')
+                fresh = dict(telegram=self.peer, calendar=operation, request='new', item='other', scope='occurrence')
+                equivalent = dict(event, originalStartTime={'dateTime': '2026-12-19T08:00:00Z'})
+                for change in ('update', 'delete'):
+                    result = self.prepare(**fresh, operation=change, event=equivalent, minutes=60)
+                    self.assertEqual(result, {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(**dict(fresh, scope=None), event=self.reading), {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(**fresh, event=dict(self.reading, recurringEventId='series')),
+                                 {'ask': 'confirmation'})
+                # The denied request still has no receipt. A separate question is allowed.
+                self.linked('new-' + operation, request='new', item='other', calendar=operation,
+                            operation=operation, event=event, scope='occurrence')
+                for index, other in enumerate([dict(event, id='two'), dict(event, recurringEventId='other'),
+                                               dict(event, originalStartTime=event['end'])]):
+                    result = self.prepare(**dict(fresh, item=str(index)), event=other, operation=operation)
+                    self.assertEqual(result['status'], 'ready')
+
+    def test_unknown_change_blocks_other_questions_and_immediate_writes_on_the_same_event(self):
+        for first in ('update', 'delete'):
+            for second in ('update', 'delete'):
+                with self.subTest(first=first, second=second):
+                    key = dict(calendar=first + second)
+                    a = self.linked('a' + key['calendar'], request='1', operation=first, **key)
+                    b = self.linked('b' + key['calendar'], request='2', operation=second, **key)
+                    self.assertEqual(self.reply(a, event=self.reading, conflicts=[], **key)['status'], 'ready')
+                    self.assertEqual(self.reply(a, 'resolve', error='timeout', **key)['status'], 'unknown')
+                    blocked = self.reply(b, event=self.reading, conflicts=[], **key)
+                    self.assertEqual(blocked, dict(status='unknown', lookup={'eventId': 'one'}, request='2', item='a'))
+                    for args in ({}, dict(telegram=self.peer), dict(telegram=dict(self.peer, account='other'))):
+                        later = self.prepare(request='3', at=103, event=self.reading, operation=second, **args, **key)
+                        self.assertEqual(later.get('status'), 'unknown')
+                        self.assertNotIn('fields', later)
+                    other = self.prepare(request='4', at=103, telegram=self.peer,
+                                         event=dict(self.reading, id='two'), **key)
+                    self.assertEqual(other['status'], 'ready')
+                    self.assertEqual(self.reply(a, 'resolve', rejected=True, **key)['status'], 'failed')
+                    self.assertEqual(self.reply(b, event=self.reading, conflicts=[], **key)['status'], 'ready')
+
+    def test_concurrent_replies_to_different_questions_grant_only_one_change_per_event(self):
+        questions = [self.linked('20', request='1'), self.linked('21', request='2', operation='delete')]
+        start = Barrier(2, timeout=5)
+
+        def confirm(question):
+            start.wait()
+            return self.reply(question, request=question['replyTo'] + '0', event=self.reading, conflicts=[])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(confirm, questions))
+        self.assertCountEqual([result['status'] for result in results], ['ready', 'unknown'])
+        self.assertEqual(sum('fields' in result for result in results), 1)
+
+    def test_unknown_immediate_change_blocks_only_matching_or_ambiguous_occurrences(self):
+        event = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'])
+        ready = self.prepare(telegram=self.peer, request='move', event=event, scope='occurrence')
+        self.assertEqual(ready['status'], 'ready')
+        self.assertEqual(self.prepare(telegram=self.peer, request='plain', event=self.reading, at=1001)['status'],
+                         'unknown')
+        for index, other in enumerate([dict(event, id='two'), dict(event, recurringEventId='other'),
+                                       dict(event, originalStartTime=event['end'])]):
+            fresh = self.prepare(telegram=self.peer, request=str(index), event=other, scope='occurrence', at=1001)
+            self.assertEqual(fresh['status'], 'ready')
+
+    def test_legacy_and_text_changes_share_ambiguity_but_only_text_questions_guard_new_messages(self):
+        self.linked()
+        self.assertEqual(self.prepare(request='photo', event=self.reading, ask=True)['status'], 'confirm')
+        choices = self.reply(self.peer)
+        self.assertEqual(choices['ask'], 'target')
+        self.assertEqual(len(choices['choices']), 1)
+        self.assertRegex(choices['choices'][0], 'Перенести.*Чтение.*14:30')
+        self.assertEqual(self.prepare(request='new', event=self.reading, telegram=self.peer), {'ask': 'confirmation'})
+        self.assertEqual(self.prepare(request='legacy', event=self.reading)['status'], 'ready')
+        other = dict(self.reading, id='two')
+        self.assertEqual(self.prepare(request='photo-2', event=other, ask=True)['status'], 'confirm')
+        self.assertEqual(self.prepare(request='text-2', event=other, telegram=self.peer)['status'], 'ready')
+
+    def test_followup_stales_binding_even_if_shown_interval_is_unchanged(self):
+        reply = self.linked()
+        correction = self.run_item('followup', change='move', minutes=-30, correction=True)
+        self.assertEqual(correction['revision'], 1)
+        self.assertNotIn('target', self.reply(reply, 'context'))
+        self.assertNotIn('fields', self.reply(reply, event=self.reading, conflicts=[], revision=1))
+        self.assertNotIn('fields', self.run_item('confirm', revision=1))
+        self.assertNotEqual(self.bind(dict(correction, question=reply['question']), '21').get('status'), 'bound')
+
+    def test_evidence_required_and_change_permanently_invalidates_reply(self):
+        self.assertNotIn('question', self.prepare(telegram=self.peer, ask=True, event=self.reading))
+        self.assertNotIn('question', self.ask(event=self.event))
+        self.assertNotIn('question', self.ask(conflicts=[{}]))
+        target = dict(self.reading, etag='original')
+        conflict = dict(self.reading, id='another', summary='Звонок', etag='v1')
+        for index, changes in enumerate([
+                dict(event=dict(target, id='other')), dict(event=dict(target, etag='new')),
+                dict(event=dict(target, summary='Работа')), dict(event=dict(target, status='cancelled')),
+                dict(event=dict(target, start='2026-12-19T14:00:00+07:00')), dict(event=None),
+                dict(conflicts=[]), dict(conflicts=None), dict(conflicts=[dict(conflict, etag='v2')]),
+                dict(conflicts=[dict(conflict, id='new')]), dict(conflicts=[dict(conflict, summary='Другое')]),
+                dict(conflicts=[dict(conflict, end='2026-12-19T16:30:00+07:00')])]):
+            with self.subTest(changes=changes):
+                original = dict(event=target, conflicts=[conflict])
+                reply = self.linked(str(index), request=str(index), operation='delete' if index % 2 else 'update',
+                                    **original)
+                self.assertEqual(self.reply(reply, **{**original, **changes})['ask'], 'confirmation')
+                self.assertNotIn('fields', self.reply(reply, **original))
+                self.assertNotIn('fields', self.run_item('confirm', request=str(index)))
+
+    def test_reply_rechecks_occurrence_marker_and_color_on_target_and_conflicts(self):
+        source = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'],
+                      colorId='9', extendedProperties={'private': {'pantheonRequest': 'original'}})
+        changed = [dict(source, originalStartTime=source['end']), dict(source, colorId='2'),
+                   dict(source, extendedProperties={}),
+                   dict(source, extendedProperties={'private': {'pantheonRequest': 'original', 'note': 'new'}}),
+                   dict(source, extendedProperties={'private': {'pantheonRequest': 'other'}})]
+        for index, event in enumerate(changed):
+            for kind in ('target', 'conflict'):
+                with self.subTest(kind=kind, index=index):
+                    key = f'{kind}-{index}'
+                    original = dict(event=source, conflicts=[dict(source, id='two')])
+                    reply = self.linked(key, request=key, scope='occurrence', **original)
+                    changes = dict(event=event) if kind == 'target' else dict(conflicts=[dict(event, id='two')])
+                    self.assertEqual(self.reply(reply, **{**original, **changes}), {'ask': 'confirmation'})
+                    self.assertNotIn('fields', self.reply(reply, **original))
+
+    def test_linked_classified_move_waits_for_matching_readback_and_label_before_slot_release(self):
+        source = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'],
+                      extendedProperties={'private': {'pantheonRequest': 'original'}})
+        reply = self.linked(event=source, scope='occurrence', override=self.work, minutes=60, requireLabel=True)
+        self.assertIn('[work] Чтение', reply['question'])
+        equivalent = dict(source, originalStartTime={'dateTime': '2026-12-19T08:00:00Z'})
+        ready = self.reply(reply, event=equivalent, conflicts=[])
+        fields = self.classified_fields(ready, self.work, 'Чтение')
+        moved = {**source, **fields}
+        partial = self.reply(reply, 'resolve', event=dict(moved, colorId='2'))
+        self.assertEqual(partial['color'], 'unknown')
+        self.assertEqual(self.reply(reply, 'status'), partial)
+        self.assertEqual(self.prepare_mail()['reason'], 'unverified_dependency')
+        pending = self.reply(reply, 'resolve', event=moved, readbackToken='check')
+        self.assertEqual(pending['labelStatus'], 'unknown')
+        self.assertEqual(self.prepare_mail()['reason'], 'unverified_dependency')
+        verified = self.reply(reply, 'resolve', event=moved, readbackToken='check', verifiedLabel='work')
+        self.assertEqual(verified['labelStatus'], 'verified')
+        self.assertEqual(self.prepare_mail()['status'], 'ready')
+        self.assertNotIn('fields', self.reply(reply, event=source, conflicts=[]))
+
+    def test_reply_respects_pending_and_newly_verified_category_changes(self):
+        reply = self.linked()
+        other = self.prepare(request='other', event=self.reading, override=self.personal)
+        blocked = self.reply(reply, event=self.reading, conflicts=[])
+        self.assertEqual(blocked, dict(status='unknown', lookup={'eventId': 'one'}, request='msg1', item='a'))
+        self.resolve_classified('other', {**self.reading, **other['fields']}, self.personal)
+        self.assertEqual(self.reply(reply, event=self.reading, conflicts=[]), {'ask': 'target'})
+        self.assertNotIn('target', self.reply(reply, 'context'))
+
+    def test_canonical_evidence_accepts_reordered_conflicts_and_equivalent_offsets_once(self):
+        conflicts = [dict(self.reading, id='x'), dict(self.reading, id='y')]
+        reply = self.linked(operation='delete', conflicts=conflicts)
+        original = dict(self.reading, start={'dateTime': '2026-12-19T08:00:00Z'})
+        start = Barrier(2, timeout=5)
+
+        def confirm(_):
+            start.wait()
+            return self.reply(reply, event=original, conflicts=conflicts[::-1])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(confirm, range(2)))
+        self.assertCountEqual([result['status'] for result in outcomes], ['ready', 'unknown'])
+        self.assertEqual(self.reply(reply, 'resolve', event=dict(original, status='cancelled'))['status'], 'verified')
+
     def run_cli(self, action, **values):
         cli = Path(__file__).resolve().parents[1] / 'pantheon-calendar'
         self.assertTrue(cli.is_file(), 'calendar helper missing')
@@ -997,6 +1528,38 @@ class CalendarTest(unittest.TestCase):
         data = self.run_cli('prepare', operation='delete', event=self.event)
         self.assertEqual(data['fields'], {'eventId': 'one'})
         self.assertEqual(self.run_cli('status')['status'], 'unknown')
+
+    def test_cli_duplicate_needs_its_own_question_and_leaves_no_receipt(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        for request, question_id in [('10', '20'), ('11', '21')]:
+            key = dict(request=request, telegram=self.peer)
+            if request == '11':
+                duplicate = dict(create, start='2026-12-19T08:00:00Z', end='2026-12-19T09:00:00Z')
+                self.assertEqual(self.run_cli('prepare', **key, **duplicate), {'ask': 'confirmation'})
+                with closing(sqlite3.connect(self.root / 'calendar.sqlite')) as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM operations').fetchone()[0], 1)
+            pending = self.run_cli('prepare', **key, **create, ask=True, conflicts=[])
+            self.assertEqual(self.run_cli('bind', **key, questionId=question_id, question=pending['question'],
+                                          revision=pending['revision']), {'status': 'bound'})
+        self.assertEqual(self.run_cli('context', telegram=self.peer),
+                         {'ask': 'target', 'choices': ['Добавить «Чтение» 19.12.2026 15:00–16:00'] * 2})
+
+    def test_cli_legacy_changes_without_titles_keep_named_and_timed_choices(self):
+        for request, event in [('10', self.reading), ('11', dict(self.event, id='two', summary='Ужин'))]:
+            key = dict(request=request, telegram=self.peer)
+            pending = self.run_cli('prepare', **key, operation='delete', event=event, ask=True, conflicts=[])
+            self.assertEqual(self.run_cli('bind', **key, questionId='q' + request, question=pending['question'],
+                                          revision=pending['revision']), {'status': 'bound'})
+        choices = self.run_cli('context', telegram=self.peer)
+        self.assertEqual(choices['ask'], 'target')
+        self.assertEqual(len(choices['choices']), 2)
+        self.assertRegex(choices['choices'][0], 'Ужин.*23:30')
+        self.assertRegex(choices['choices'][1], 'Чтение.*15:00')
+        for operation in ('update', 'delete'):
+            pending = self.run_cli('prepare', request=operation, operation=operation, event=dict(self.event, id='three'),
+                                   change='move', minutes=30, ask=True)
+            self.assertEqual(pending['status'], 'confirm')
+            self.assertEqual(self.run_cli('context', telegram=self.peer), choices)
 
     def test_cli_cancel_then_late_yes(self):
         pending = self.run_cli('prepare', operation='update', event=self.event,

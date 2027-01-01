@@ -22,27 +22,37 @@ RUNTIME = """
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {calendarReceiptTool,photoReceiptTool,photoCaptionStart} from './native-images.mjs';
+import {calendarReceiptTool,photoReceiptTool,photoCaptionStart,registerCalendarQuestion} from './native-images.mjs';
 import {telegramReply,delegateReply,invalidateCalendarInstruction} from './pantheon-image-reply.mjs';
 
 assert.equal(homedir(),process.cwd());
-const {request,photo,args}=JSON.parse(readFileSync(0,'utf8'));
+const {request,photo,args,body,reply}=JSON.parse(readFileSync(0,'utf8'));
 const cfg={commands:{ownerAllowFrom:['telegram:123']},channels:{telegram:{}},
   agents:{entries:{zeus:{},main:{}}},bindings:[{agentId:'zeus',match:{channel:'telegram'}}]};
 const origin={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceChannel:'telegram',sourceTool:'sessions_send'};
 const provenance={...origin,sourcePromptPrefix:photoCaptionStart,telegramInstructionId:request};
-const message={message_id:Number(request),text:'Запомни правило для Маяка',chat:{id:123,type:'private'},from:{id:123,is_bot:false}};
+const message={message_id:Number(request),text:body,chat:{id:123,type:'private'},from:{id:123,is_bot:false}};
+if(reply)message.reply_to_message=reply;
+let question;
+const api={async sendMessage(chat,text,options){
+  assert.equal(chat,123);
+  assert.deepEqual(options.reply_parameters,{message_id:message.message_id,allow_sending_without_reply:false});
+  question={message_id:1000+message.message_id,text,chat:message.chat,from:{id:456,is_bot:true},
+    reply_to_message:message};
+  return question;
+}};
 function turn(input) {
   const route={agentId:'zeus',sessionKey:origin.sourceSessionKey,accountId:'default'};
-  const source=telegramReply(input,route,()=>cfg,undefined,{},cfg,true);
+  const source=telegramReply(input,route,()=>cfg,api,{},cfg,true,456,undefined,registerCalendarQuestion);
   const sessionKey='agent:main:main';
   return {sessionKey,inputProvenance:{...origin,imageReplyId:delegateReply(source,sessionKey,input.text)}};
 }
 const text=turn(message);
-const tool=photo ? photoReceiptTool('main',provenance,cfg) : calendarReceiptTool('main',text);
+const tool=photo ? photoReceiptTool('main',provenance,cfg) : calendarReceiptTool('main',text,()=>true);
 assert.equal(tool.name,photo?'photo_calendar_receipt':'calendar_receipt');
 assert.equal(tool.parameters.properties.action.enum.includes('remember'),!photo);
 assert.equal('classification' in tool.parameters.properties,!photo);
+assert.ok(!('photoReceipt' in tool.parameters.properties));
 if (photo) {
   assert.equal(photoReceiptTool('main',{...provenance,sourceTool:'exec'},cfg),undefined);
 } else {
@@ -55,9 +65,9 @@ if (photo) {
 try {
   const {details,content}=await tool.execute('fixture',args);
   assert.deepEqual(JSON.parse(content[0].text),details);
-  assert.equal(details.request,request);
+  assert.equal(details.request,reply ? String(reply.reply_to_message.message_id) : request);
   assert.ok(!('readbackToken' in details));
-  console.log(JSON.stringify(details));
+  console.log(JSON.stringify(question ? {...details,question} : details));
 } catch (err) {
   assert.match(err.message,/^(Unsupported calendar action|Invalid calendar arguments)$/);
   console.log('{"denied":true}');
@@ -105,14 +115,141 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         plan.write_text(PLAN)
         plan.chmod(0o700)
 
-    def call(self, message_id, *, photo=False, **args):
-        payload = dict(request=str(message_id), photo=photo, args={'calendar': 'primary', 'item': 'one', **args})
+    def call(self, message_id, *, photo=False, body='Запомни правило для Маяка', reply=None, **args):
+        payload = dict(request=str(message_id), photo=photo, body=body, reply=reply,
+                       args={'calendar': 'primary', **({} if reply else {'item': 'one'}), **args})
         result = subprocess.run([self.engine, 'run.mjs'], cwd=self.home, text=True,
                                 env=dict(HOME=str(self.home), TMPDIR=str(self.home), PATH=os.defpath,
                                          PYTHONDONTWRITEBYTECODE='1', PANTHEON_PROFILE_FILE=str(self.home / 'profile')),
                                 input=json.dumps(payload), capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def test_photo_and_text_cannot_reconcile_each_others_creates(self):
+        for request, photo in [(1, False), (2, True)]:
+            with self.subTest(photo=photo):
+                ready = self.call(request, photo=photo, **CREATE, override=WORK)
+                marker = ready['fields']['extendedProperties']['private']
+                unknown = dict(request=str(request), status='unknown', lookup=marker)
+                for args in [dict(action='status'), CREATE, dict(action='resolve', rejected=True)]:
+                    with self.subTest(action=args['action']):
+                        result = self.call(request, photo=not photo, **args)
+                        self.assertEqual(result, dict(request=str(request), ask='target'))
+                for injection in [dict(photoReceipt=photo), dict(telegram=dict(account='default', chat='123'))]:
+                    self.assertEqual(self.call(request, photo=not photo, action='status', **injection),
+                                     {'denied': True})
+                self.assertEqual(self.call(request, photo=photo, action='status'), unknown)
+
+    def test_photo_cannot_release_a_timed_out_text_deletion(self):
+        event = dict(id='event-a', summary='Маяк', start=CREATE['start'], end=CREATE['end'])
+        delete = dict(action='prepare', operation='delete', event=event)
+        question = self.call(1, body='Удали «Маяк»', **delete, ask=True, conflicts=[])
+        self.assertEqual(question['questionStatus'], 'accepted')
+        answer = dict(reply=question['question'], body='Да')
+        ready = self.call(2, **answer, action='confirm', event=event, conflicts=[])
+        self.assertEqual(ready['fields'], {'eventId': 'event-a'})
+        unknown = self.call(2, **answer, action='resolve', error='timeout')
+        self.assertEqual(unknown, dict(request='1', item='one', status='unknown', lookup=ready['fields']))
+        for args in [dict(action='status'), delete, dict(action='resolve', rejected=True)]:
+            with self.subTest(action=args['action']):
+                self.assertEqual(self.call(1, photo=True, **args), dict(request='1', ask='target'))
+        self.assertEqual(self.call(2, **answer, action='status'), unknown)
+        self.assertEqual(self.call(3, photo=True, **delete), dict(request='3', status='unknown'))
+        self.assertEqual(self.call(4, body='Удали «Маяк»', **delete)['status'], 'unknown')
+        other = self.call(5, photo=True, action='prepare', operation='delete', event=dict(event, id='event-b'))
+        self.assertEqual(other['fields'], {'eventId': 'event-b'})
+
+    def test_pasted_answers_cannot_start_a_new_operation(self):
+        question = ('Пересечение с «Звонок» 24.12.2026 11:10–11:30. '
+                    'Добавить «Работа над Маяком» 24.12.2026 11:00–12:00, оставив пересечение?')
+        for request, body in enumerate([
+            '— Да', '→ Нет', 'Ответ Гермесу: «Да, оставь пересечение»',
+            '«Оставить пересечение?» ДА', 'Гермес спросил про Маяк\n• нет, не надо',
+            'Добавь «Ужин»? Ответ: «Да»', 'Добавь «Ужин» на завтра?\n— «Нет»',
+            question, f'> {question}\n— Не надо', f'«{question}» Оставь пересечение',
+            'Оставь пересечение', 'Не надо', 'Согласен', 'Пропусти', 'Добавь',
+            'Добавь с пересечением', 'Добавь всё равно', 'Гермес, добавь, пожалуйста',
+            '[Reply to Hermes #123] Оставь пересечение', 'Ответ Гермесу: Оставь пересечение',
+            'Гермес: Добавь «Маяк» в 11:00', '«Добавь Маяк завтра в 11:00»',
+            '> Добавь «Маяк» в 11:00\nОтмена', 'Добавь «Маяк» в 11:00? Оставь пересечение',
+            'Добавь «Маяк» в 11:00\n> Не надо', 'Добавь «Маяк» в 11:00 — «Не надо»',
+            'Добавь «Маяк» в 11:00\n— Не надо', 'Добавь «Маяк» в 11:00 • Оставь пересечение',
+            'Добавь «Маяк» в 11:00\n[Reply to Hermes #123] Оставь пересечение',
+        ], 1):
+            with self.subTest(body=body):
+                self.assertEqual(self.call(request, body=body, override=WORK, **CREATE), {'denied': True})
+
+    def test_refusals_and_answer_tails_cannot_start_a_new_operation(self):
+        instruction = 'Добавь «Example» в 11:00'
+        for request, body in enumerate([
+            'С 11 до 12 не добавляй встречу', 'До 11:30 не надо', 'С 11 до 12 — отмена',
+            'До 11:30 согласен', 'С 11 до 12 оставь пересечение', 'До 11:30, пожалуйста, потом',
+            'С 1100 до 1200 работа над Маяком потом', 'С 11 до 12:00лишнее',
+            f'{instruction}, хотя НЕ надо', f'{instruction}, отбой', f'{instruction}. Отмени',
+            f'{instruction}, лучше потом', f'{instruction}—Хорошо', 'Добавь «Example»не надо в 11',
+            f'{instruction}, передумал', f'{instruction} отмена', f'{instruction}, оставь пересечение',
+            f'{instruction}\n↳ Не надо', f'{instruction}\n↳ Оставь пересечение',
+            f'{instruction} ↪ Хорошо', f'{instruction}\nХорошо', f'{instruction}\u2028Хорошо',
+        ], 1):
+            with self.subTest(body=body):
+                self.assertEqual(self.call(request, body=body, override=WORK, **CREATE), {'denied': True})
+
+    def test_withdrawn_request_is_denied_even_without_a_pending_proposal(self):
+        instruction = 'Добавь «Example» в 11:00'
+        for request, suffix in enumerate([
+            '. Стой, я против.', '. Отставить!', '. Я запрещаю.', '!Я передумала.',
+            '. Давай обсудим позже', '! Это был пример', '.Позвони мне', '... пока рано',
+            ', я против', ', стой', ', отставить!', ', я запрещаю.', ', давай повременим',
+            ', давай повременим до завтра', ', в 12:00 я против', ' стой', ' я запрещаю',
+        ], 1):
+            with self.subTest(suffix=suffix):
+                result = self.call(request, body=instruction + suffix, summary='Example',
+                                   action='prepare', operation='create', start=CREATE['start'], end=CREATE['end'])
+                self.assertEqual(result, {'denied': True})
+
+    def test_quoted_calendar_names_are_not_answers(self):
+        rule = dict(action='remember', project='Данные', classification=WORK)
+        saved = self.call(1, body='Запомни правило для проекта «Данные»', **rule)
+        self.assertEqual(saved['status'], 'remembered')
+        create = dict(CREATE, project='Данные', summary='Да или нет')
+        ready = self.call(2, body='Добавь «Да или нет» на 24 декабря в 11:00', **create)
+        self.assertEqual((ready['status'], ready['label']), ('ready', 'work'))
+
+    def test_calendar_instructions_and_project_shorthand(self):
+        for request, body in enumerate([
+            'Запомни, у работы над “Маяком” ставь [work], название оставляй после метки',
+            'Теперь всегда отмечай так',
+        ], 1):
+            with self.subTest(body=body):
+                result = self.call(request, body=body, action='remember', project='Маяк', classification=WORK)
+                self.assertEqual(result.get('status'), 'remembered')
+        for request, body in enumerate([
+            'Гермес, добавь «Да или нет?» на завтра в 11:00',
+            'Добавь «Не надо ↳ отмена» завтра в 11:00',
+            'Пожалуйста, создай встречу “План?” в 11:00',
+            'Добавь в календарь «План — да или нет?» на 11:00 — 12:00',
+            'Добавь «Стой! Я против.» на 24.12.2026 в 11:00!',
+            'Добавь встречу 24.12, с 11:00 до 12:00.',
+            'Внеси в календарь отпуск на 24.12–26.12.',
+            'Добавь, пожалуйста, встречу на 24.12.2026.',
+            'Перенеси «Чтение» на 24.12 в 12:00, а затем добавь «Разбор почты» на 11:00.',
+            'Перенеси «Чтение» на 12:00 и добавь «Разбор почты» на 11:00',
+            'Внеси в календарь ревью макета завтра с 14 до 15', 'Только сегодня это личное',
+            'С 1100 до 1200 работа над Маяком', 'с 14 до 15', 'До 11:30, пожалуйста',
+            'С 11:00 до 12:00 работа над «Новым Маяком».', 'На полчаса меньше',
+        ], 3):
+            with self.subTest(body=body):
+                result = self.call(request, body=body, override=WORK, **CREATE)
+                self.assertEqual(result.get('status'), 'ready')
+
+    def test_direct_deletion_is_not_a_retracted_instruction(self):
+        for request, body in enumerate([
+            'Отмени в календаре завтрашнее ревью макета', 'Гермес, удали «Не забыть»',
+        ], 1):
+            with self.subTest(body=body):
+                event = dict(id=f'event-{request}', start=CREATE['start'], end=CREATE['end'])
+                result = self.call(request, body=body, action='prepare', operation='delete', event=event)
+                self.assertEqual(result.get('fields'), {'eventId': event['id']})
 
     def test_classified_readback_and_operator_disagreement(self):
         rule = dict(action='remember', project='Маяк', classification=WORK)

@@ -17,6 +17,8 @@ ZONE = ZoneInfo('Asia/Tomsk')
 TTL = 15 * 60
 UNKNOWN = {'status': 'unknown'}
 KEY = 'owner=? AND calendar=? AND request=? AND item=?'
+WITH_QUESTIONS = 'operations LEFT JOIN questions USING (owner, calendar, request, item)'
+RECEIPT_ACCOUNT = "coalesce(account, json_extract(plan, '$.telegramAccount'))"
 TIMESTAMP = re.compile(
     r'\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?'
     r'(?:Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)', re.ASCII)
@@ -84,7 +86,7 @@ def classification(value):
 def event_choice(db, scope, plan):
     row = db.execute('''SELECT choice FROM event_categories WHERE owner=? AND calendar=?
                         AND event=? AND series=?''',
-                     (*scope, plan['fields']['eventId'], plan['series'] or '')).fetchone()
+                     (*scope, plan['fields']['eventId'], plan.get('series') or '')).fetchone()
     return json.loads(row[0]) if row else None
 
 
@@ -105,7 +107,7 @@ def verified_identity(db, scope, plan):
     rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
                          AND json_extract(plan, '$.fields.eventId')=?
                          AND json_extract(plan, '$.series') IS ? ORDER BY rowid DESC""",
-                      (*scope, plan['fields']['eventId'], plan['series']))
+                      (*scope, plan['fields']['eventId'], plan.get('series')))
     known = {}
     for encoded, in rows:
         prior = json.loads(encoded)
@@ -160,28 +162,106 @@ def retain_update_identity(plan, event):
         plan.setdefault('private', {})['pantheonRequest'] = marker
 
 
-def pending_change(db, scope, plan, event=None):
-    """Reconcile pending category or marker evidence before allowing another move."""
+def foreign_account(account, stored):
+    # Local reconciliation and older receipts may have no Telegram metadata.
+    return account is not None and stored is not None and account != stored
+
+
+def foreign_receipt(item, stored_account, plan):
+    # Only the local operator can reconcile both kinds of receipt. Untagged
+    # historical plans keep their existing keys and reconciliation rules.
+    if item.get('photoReceipt'):
+        return stored_account is not None
+    if 'telegram' in item:
+        return plan.get('photoReceipt') or foreign_account(item['telegram']['account'], stored_account)
+    return False
+
+
+def pending_change(db, scope, plan, item, *, granting):
+    """An uncertain provider write must be reconciled before another grant."""
     target = plan['fields'].get('eventId')
     if not target:
         return None
-    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=?
-                         AND status='unknown'""", scope)
-    for encoded, in rows:
+    event = item.get('event')
+    rows = db.execute(f"""SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
+                          WHERE owner=? AND calendar=? AND status='unknown'""", scope)
+    for encoded, previous in rows:
         other = json.loads(encoded)
-        event_id = other['fields'].get('eventId', other.get('readbackId'))
-        if other.get('series') != plan['series']:
+        if other['operation'] == 'create':
+            # A lost create result may leave only its private marker to match.
+            event_id = other['fields'].get('eventId', other.get('readbackId'))
+            if other.get('series') != plan.get('series'):
+                continue
+            if event_id != target and not (event_id is None and event and matches_marker(other, event)):
+                continue
+        elif not same_target(plan, other):
             continue
-        # A lost create result may leave only its private marker to match.
-        if event_id is None and event and other['operation'] == 'create' and matches_marker(other, event):
-            return {'status': 'unknown', 'lookup': {'eventId': target}}
-        if event_id != target:
-            continue
-        bound_move = other['operation'] == 'update' and (
-            plan_marker(other) is not None or other.get('originalStartTime') or verified_identity(db, scope, other))
-        if bound_move or 'classification' in other or 'readbackId' in other or 'evidence' in other:
-            return {'status': 'unknown', 'lookup': {'eventId': target}}
+        elif not granting or ('telegram' not in item and previous is None):
+            # Preserve the older rules for previews and legacy-only batches.
+            if other.get('series') != plan.get('series'):
+                continue
+            bound_move = other['operation'] == 'update' and (
+                plan_marker(other) is not None or other.get('originalStartTime') or verified_identity(db, scope, other))
+            if not bound_move and not any(k in other for k in ('classification', 'readbackId', 'evidence')):
+                continue
+        if foreign_receipt(item, previous, other):
+            return UNKNOWN
+        return {'status': 'unknown', 'lookup': {'eventId': target}}
     return None
+
+
+def without_categories(title, *prefixes):
+    # A bracketed part of the title may be meaningful. Strip only known categories.
+    prefixes = ('[work]', '[personal]', *prefixes)
+    while title.startswith(prefixes):
+        title = title.partition(']')[2].lstrip()
+    return title
+
+
+def create_titles(plan):
+    """Older receipts may only have a rendered summary and its classification."""
+    rendered = plan['fields']['summary'].strip()
+    prefixes = (plan['classification']['prefix'],) if 'classification' in plan else ()
+    clean = without_categories(rendered, *prefixes)
+    return {rendered, plan.get('sourceTitle', rendered), clean or rendered}
+
+
+def same_target(plan, other):
+    fields, previous = plan['fields'], other['fields']
+    if plan['operation'] == 'create' or other['operation'] == 'create':
+        # Each prepare generates a new private marker. Compare the proposed
+        # title and canonical interval, never the marker or conflict list.
+        return (plan['operation'] == other['operation']
+                and all(fields[k] == previous[k] for k in ('start', 'end'))
+                and not create_titles(plan).isdisjoint(create_titles(other)))
+    # A missing occurrence detail cannot establish that the target is distinct.
+    return fields['eventId'] == previous['eventId'] and all(
+        not plan.get(k) or not other.get(k) or plan[k] == other[k] for k in ('series', 'originalStartTime'))
+
+
+def repeated_target(db, key, account, plan):
+    """Changing the item cannot reopen a Telegram request, even after expiry."""
+    rows = db.execute(f'''SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
+                          WHERE owner=? AND calendar=? AND request=?''', key[:3])
+    for encoded, previous in rows:
+        # Older immediate receipts have no account. Check them on Telegram
+        # replay, but keep the historical item rules for legacy-only batches.
+        if account is None and previous is None:
+            continue
+        if foreign_account(account, previous):
+            continue
+        if same_target(plan, json.loads(encoded)):
+            return True
+    return False
+
+
+def pending_question(db, key, account, plan, now):
+    """A new message cannot replace a pending Reply with a direct write."""
+    rows = db.execute('''SELECT plan FROM operations JOIN questions USING (owner, calendar, request, item)
+                         WHERE owner=? AND calendar=? AND request<>? AND account=?
+                           AND status='confirm' AND touched>? AND touched<=?''',
+                      (*key[:3], account, now - TTL, now))
+    return any(same_target(plan, json.loads(encoded)) for encoded, in rows)
 
 
 def classify(db, scope, item, plan, saved=None):
@@ -208,19 +288,17 @@ def classify(db, scope, item, plan, saved=None):
             return plan
         choice = classification(saved)
 
-    # Strip only category prefixes. The rest of a renamed title may itself start with brackets.
-    prefixes = ('[work]', '[personal]', choice['prefix'])
-    if saved:
-        prefixes += (saved['prefix'],)
     title = source.get('summary', '').strip()
     if creating and 'project' in item and title.startswith('['):
         name, _, rest = title[1:].partition(']')
         if rest and name.strip() and project_key(name) == project_key(item['project']):
             title = rest.lstrip()
-    while title.startswith(prefixes):
-        title = title.partition(']')[2].lstrip()
+    prefixes = (saved['prefix'],) if saved else ()
+    title = without_categories(title, choice['prefix'], *prefixes)
     if not title:
         return {'ask': 'target'}
+    if creating:
+        plan['sourceTitle'] = fields['summary'].strip()
     fields.update(summary=choice['prefix'] + ' ' + title, colorId=choice['colorId'])
     plan['classification'] = choice
     if item.get('requireLabel') is True:
@@ -431,11 +509,13 @@ def dependency_error(db, key, item):
         dependency = (*key[:-1], identifier(item['dependsOn']))
     except ValueError:
         return 'invalid_dependency'
-    verified = db.execute(f"SELECT plan FROM operations WHERE {KEY} AND status='verified'",
+    verified = db.execute(f"SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS} WHERE {KEY} AND status='verified'",
                           dependency).fetchone()
     if not verified:
         return 'unverified_dependency'
     plan = json.loads(verified[0])
+    if foreign_receipt(item, verified[1], plan):
+        return 'unverified_dependency'
     if plan['operation'] != 'update' or plan['original'] != interval(item):
         return 'slot_not_freed'
     original, moved = plan['original'], plan['fields']
@@ -445,9 +525,116 @@ def dependency_error(db, key, item):
     return None
 
 
+def event_evidence(event):
+    if event.get('status') == 'cancelled' or event.get('recurrence'):
+        raise ValueError('inactive or ambiguous event')
+    snapshot = {'id': identifier(event['id']), 'summary': identifier(event['summary']), **interval(event)}
+    for field in ('etag', 'recurringEventId', 'colorId', 'status'):
+        if field in event:
+            snapshot[field] = identifier(event[field])
+    if 'originalStartTime' in event:
+        if 'recurringEventId' not in snapshot:
+            raise ValueError('missing series')
+        snapshot['originalStartTime'] = original_start(event)
+    private = private_properties(event)
+    if 'pantheonRequest' in private:
+        identifier(private['pantheonRequest'])
+    if private:
+        snapshot['private'] = private
+    return snapshot
+
+
+def evidence(operation, item):
+    try:
+        if not isinstance(item.get('conflicts'), list) or item.get('error') or item.get('rejected'):
+            return None
+        conflicts = [event_evidence(event) for event in item['conflicts']]
+        snapshot = {'conflicts': sorted(conflicts, key=lambda event: event['id'])}
+        if operation != 'create':
+            snapshot['event'] = event_evidence(item['event'])
+        return snapshot
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return None
+
+
+def times(window):
+    start, end = instant(window['start']), instant(window['end'])
+    clock = '%H:%M:%S' if start.second or end.second else '%H:%M'
+    finish = clock if start.date() == end.date() else '%d.%m.%Y ' + clock
+    return f"{start:%d.%m.%Y} {start:{clock}}–{end:{finish}}"
+
+
+def describe(plan, snapshot):
+    fields = plan['fields']
+    if plan['operation'] == 'create':
+        return f"Добавить «{fields['summary']}» {times(fields)}"
+    event = snapshot['event']
+    original = f"«{event['summary']}» {times(event)}"
+    if plan['operation'] == 'delete':
+        return f"Удалить {original}"
+    prompt = f"Перенести {original} на {times(fields)}"
+    if 'classification' in plan:
+        prompt += f" (категория «{plan['classification']['label']}», название «{fields['summary']}»)"
+    return prompt
+
+
+def question(plan, snapshot):
+    prompt = describe(plan, snapshot)
+    if snapshot['conflicts']:
+        conflicts = ', '.join(f"«{event['summary']}» {times(event)}" for event in snapshot['conflicts'])
+        return f"Пересечение с {conflicts}. {prompt}, оставив пересечение?"
+    return prompt + '?'
+
+
+def context(db, scope, now, account):
+    rows = db.execute(f'''SELECT request, item, status, plan, evidence FROM {WITH_QUESTIONS}
+                        WHERE owner=? AND calendar=? AND touched>? AND touched<=?
+                          AND status NOT IN ('cancelled', 'stale')
+                          AND (account IS NULL OR (question_id IS NOT NULL
+                               AND revision=coalesce(json_extract(plan, '$.revision'), 0)))
+                          AND coalesce({RECEIPT_ACCOUNT}, ?) IS ?
+                          AND (? IS NULL OR json_extract(plan, '$.photoReceipt') IS NULL)
+                        ORDER BY touched DESC, operations.rowid DESC''',
+                      (*scope, now - TTL, now, account, account, account)).fetchall()
+    if not rows:
+        return {'ask': 'target'}
+    pending = [row for row in rows if row[2] == 'confirm']
+    if len(pending) > 1 or (pending and rows[0] != pending[0]):
+        result = {'ask': 'target'}
+        if len(pending) > 1:
+            choices = []
+            for _, _, _, encoded, snapshot in pending:
+                plan = json.loads(encoded)
+                # Legacy changes still count towards ambiguity but may lack a title.
+                if snapshot or plan['operation'] == 'create':
+                    choices.append(describe(plan, json.loads(snapshot) if snapshot else None))
+            if choices:
+                result['choices'] = choices
+        return result
+    source, part, state, encoded, _ = rows[0]
+    if state == 'verified' and any(row[0] == source for row in rows[1:]):
+        return {'ask': 'target'}
+    plan = json.loads(encoded)
+    if state not in ('confirm', 'verified') or (state == 'verified' and plan['operation'] == 'delete'):
+        return {'ask': 'target'}
+    return {'request': source, 'item': part, 'status': state, 'target': plan['fields'],
+            'revision': plan.get('revision', 0)}
+
+
 def request(db, item, now):
     scope = identifier(item['owner']), identifier(item['calendar'])
     action = item['action']
+    telegram = item.get('telegram')
+    account = None
+    if 'photoReceipt' in item and (item['photoReceipt'] is not True or 'telegram' in item
+                                   or action not in ('prepare', 'status', 'resolve')):
+        return {'ask': 'target'}
+    if 'telegram' in item:
+        if (not isinstance(telegram, dict) or telegram.get('chat') != scope[0]
+                or set(telegram) not in ({'account', 'chat'}, {'account', 'chat', 'replyTo', 'question'})):
+            return {'ask': 'target'}
+        account = identifier(telegram['account'])
+        identifier(item['request'])
     with db:
         db.execute('BEGIN IMMEDIATE')
         db.execute('''CREATE TABLE IF NOT EXISTS operations (
@@ -462,101 +649,153 @@ def request(db, item, now):
         db.execute('''CREATE TABLE IF NOT EXISTS event_categories (
             owner TEXT, calendar TEXT, event TEXT, series TEXT, choice TEXT,
             PRIMARY KEY(owner, calendar, event, series))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS questions (
+            owner TEXT, calendar TEXT, request TEXT, item TEXT, account TEXT NOT NULL,
+            revision INTEGER NOT NULL, evidence TEXT NOT NULL, question_id TEXT,
+            PRIMARY KEY(owner, calendar, request, item), UNIQUE(account, owner, question_id))''')
+        # In the private DM the chat is exactly the owner. An explicit Reply
+        # never falls back to recency, a caller-selected item or a new operation.
+        if telegram and 'replyTo' in telegram:
+            if 'item' in item or action not in ('context', 'confirm', 'cancel', 'status', 'resolve'):
+                return {'ask': 'target'}
+            bound = db.execute('''SELECT request, item FROM questions
+                                  WHERE owner=? AND calendar=? AND account=? AND question_id=?''',
+                               (*scope, account, identifier(telegram['replyTo']))).fetchone()
+            if not bound:
+                return {'ask': 'target'}
+            result = handle_operation(db, (*scope, *bound), item, now)
+            return result if 'ask' in result else {**result, 'request': bound[0], 'item': bound[1]}
+        if action == 'context' or (telegram and action == 'confirm' and 'item' not in item):
+            return context(db, scope, now, account)
+        return handle_operation(db, (*scope, identifier(item['request']), identifier(item['item'])), item, now)
+
+
+def handle_operation(db, key, item, now):
+    scope = key[:2]
+    action = item['action']
+    telegram = item.get('telegram')
+    account = telegram['account'] if telegram else None
+    reply = telegram and 'replyTo' in telegram
+    row = db.execute(f'''SELECT status, plan, touched, {RECEIPT_ACCOUNT}, revision, evidence, question_id
+                         FROM {WITH_QUESTIONS} WHERE {KEY}''', key).fetchone()
+    if row is None:
+        if db.execute(f'SELECT 1 FROM project_rules WHERE {KEY}', key).fetchone():
+            return {'status': 'remembered'}
+        if action == 'remember':
+            if item.get('ambiguous'):
+                return {'ask': 'category'}
+            db.execute('''INSERT INTO project_rules (owner, calendar, request, item, project, choice)
+                          VALUES (?,?,?,?,?,?)''',
+                       (*key, project_key(item['project']), json.dumps(classification(item['classification']))))
+            return {'status': 'remembered'}
+        if action != 'prepare':
+            return UNKNOWN
+        if 'dependsOn' in item:
+            reason = dependency_error(db, key, item)
+            if reason:
+                return {'status': 'skipped', 'reason': reason}
+        plan = prepare(db, scope, item)
+        if 'ask' in plan:
+            return plan
+        state = 'confirm' if item.get('ask') else 'unknown'
+        if repeated_target(db, key, account, plan):
+            return {'ask': 'confirmation'}
+        blocked = pending_change(db, scope, plan, item, granting=state == 'unknown')
+        if blocked:
+            return blocked
+        if state == 'unknown' and telegram:
+            if pending_question(db, key, account, plan, now):
+                return {'ask': 'confirmation'}
+            # Immediate writes have no question row to retain their origin.
+            plan['telegramAccount'] = account
+        if item.get('photoReceipt'):
+            plan['photoReceipt'] = True
+        if state == 'confirm' and plan['operation'] == 'update':
+            plan['originalChoice'] = event_choice(db, scope, plan)
+        if state == 'confirm' and telegram:
+            snapshot = evidence(plan['operation'], item)
+            if snapshot is None or item['ask'] is not True:
+                return {'ask': 'confirmation'}
+            db.execute('INSERT INTO questions VALUES (?,?,?,?,?,0,?,NULL)',
+                       (*key, telegram['account'], json.dumps(snapshot)))
+        db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)', (*key, state, json.dumps(plan), now))
+        if state == 'confirm':
+            if telegram:
+                return {'status': state, 'revision': 0, 'question': question(plan, snapshot)}
+            return {'status': state, 'proposal': plan['fields']}
+        return ready(plan)
+
+    status, encoded, touched, stored_account, shown_revision, snapshot_json, question_id = row
+    plan = json.loads(encoded)
+    if foreign_receipt(item, stored_account, plan):
+        return {'ask': 'target'}
+    fields = plan['fields']
+    fresh = 0 <= now - touched < TTL
+    revision = item.get('revision', 0)
+    revision_matches = type(revision) is int and revision == plan.get('revision', 0)
+    linked = shown_revision is not None
+    if action == 'bind' or reply:
+        if not linked or not telegram or shown_revision != plan.get('revision', 0):
+            return {'ask': 'confirmation'}
+        snapshot = json.loads(snapshot_json)
+        shown = question(plan, snapshot)
+        if action == 'bind':
+            if (status != 'confirm' or not fresh or question_id is not None or 'revision' not in item
+                    or not revision_matches or item.get('question') != shown):
+                return {'ask': 'confirmation'}
+            bound = db.execute(f'UPDATE OR IGNORE questions SET question_id=? WHERE {KEY}',
+                               (identifier(item['questionId']), *key))
+            return {'status': 'bound'} if bound.rowcount else {'ask': 'confirmation'}
+        if telegram['question'] != shown or not revision_matches or status == 'stale':
+            return {'ask': 'confirmation'}
         if action == 'context':
-            rows = db.execute('''SELECT request, item, status, plan FROM operations
-                                WHERE owner=? AND calendar=? AND touched>? AND touched<=?
-                                  AND status != 'cancelled'
-                                ORDER BY touched DESC, rowid DESC''', (*scope, now - TTL, now)).fetchall()
-            if not rows:
-                return {'ask': 'target'}
-            pending = [row for row in rows if row[2] == 'confirm']
-            if len(pending) > 1 or (pending and rows[0] != pending[0]):
-                return {'ask': 'target'}
-            source, part, state, encoded = rows[0]
-            if state == 'verified' and any(row[0] == source for row in rows[1:]):
-                return {'ask': 'target'}
-            plan = json.loads(encoded)
-            if state not in ('confirm', 'verified') or (state == 'verified' and plan['operation'] == 'delete'):
-                return {'ask': 'target'}
-            return {'request': source, 'item': part, 'status': state, 'target': plan['fields'],
-                    'revision': plan.get('revision', 0)}
-        key = (*scope, identifier(item['request']), identifier(item['item']))
-        row = db.execute(f'SELECT status, plan, touched FROM operations WHERE {KEY}', key).fetchone()
-        if row is None:
-            if db.execute(f'SELECT 1 FROM project_rules WHERE {KEY}', key).fetchone():
-                return {'status': 'remembered'}
-            if action == 'remember':
-                if item.get('ambiguous'):
-                    return {'ask': 'category'}
-                db.execute('''INSERT INTO project_rules (owner, calendar, request, item, project, choice)
-                              VALUES (?,?,?,?,?,?)''',
-                           (*key, project_key(item['project']), json.dumps(classification(item['classification']))))
-                return {'status': 'remembered'}
-            if action != 'prepare':
-                return UNKNOWN
-            if 'dependsOn' in item:
-                reason = dependency_error(db, key, item)
-                if reason:
-                    return {'status': 'skipped', 'reason': reason}
-            plan = prepare(db, scope, item)
-            if 'ask' in plan:
-                return plan
-            blocked = pending_change(db, scope, plan, item.get('event'))
+            if status == 'confirm' and not fresh:
+                return {'status': 'expired'}
+            return {'status': status, 'target': fields, 'operation': plan['operation'], 'revision': shown_revision}
+    if action in ('confirm', 'cancel') and status == 'confirm' and fresh:
+        if not revision_matches or (action == 'confirm' and (linked or telegram) and not reply):
+            return {'ask': 'confirmation'}
+        if action == 'confirm':
+            if reply and snapshot != evidence(plan['operation'], item):
+                # A later replay with the old evidence must not revive this question.
+                db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
+                return {'ask': 'confirmation'}
+            blocked = pending_change(db, scope, plan, item, granting=True)
             if blocked:
                 return blocked
-            state = 'confirm' if item.get('ask') else 'unknown'
-            if state == 'confirm' and plan['operation'] == 'update':
-                plan['originalChoice'] = event_choice(db, scope, plan)
-            db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)', (*key, state, json.dumps(plan), now))
-            if state == 'confirm':
-                return {'status': state, 'proposal': plan['fields']}
-            return ready(plan)
-
-        status, encoded, touched = row
-        plan = json.loads(encoded)
-        fields = plan['fields']
-        fresh = 0 <= now - touched < TTL
-        revision = item.get('revision', 0)
-        revision_matches = type(revision) is int and revision == plan.get('revision', 0)
-        if action in ('confirm', 'cancel') and status == 'confirm' and fresh:
-            if not revision_matches:
-                return {'ask': 'confirmation'}
-            if action == 'confirm':
-                blocked = pending_change(db, scope, plan)
-                if blocked:
-                    return blocked
-                if 'originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice']:
-                    return {'ask': 'target'}
-                if not bind_identity(db, scope, plan, confirming=True):
-                    return {'ask': 'target'}
-            status = 'cancelled' if action == 'cancel' else 'unknown'
-            db.execute(f'UPDATE operations SET status=?, touched=? WHERE {KEY}', (status, now, *key))
-            if status == 'cancelled':
-                return {'status': status}
-            return ready(plan)
-        if action == 'resolve' and (status == 'unknown' or (status == 'verified' and 'classification' in plan)):
-            return resolve(db, key, item, now, status, plan)
-        if action == 'followup':
-            if fresh and status == 'confirm' and plan['operation'] == 'update' and item.get('correction') is True:
-                if item['change'] == 'after' or not revision_matches:
-                    return {'ask': 'confirmation'}
-                fields.update(change_window(plan['original'], item))
-                plan['revision'] = plan.get('revision', 0) + 1
-                db.execute(f'UPDATE operations SET plan=?, touched=? WHERE {KEY}', (json.dumps(plan), now, *key))
-                return {'status': 'confirm', 'revision': plan['revision'], 'proposal': fields}
-            if not fresh or status != 'verified' or plan['operation'] == 'delete':
+            if (('originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice'])
+                    or not bind_identity(db, scope, plan, confirming=True)):
+                if reply:
+                    db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
                 return {'ask': 'target'}
-            window = plan.get('original', fields) if item.get('correction') else fields
-            proposed = change_window(window, item)
-            db.execute(f'UPDATE operations SET touched=? WHERE {KEY}', (now, *key))
-            if item['change'] != 'after':
-                proposed['eventId'] = fields['eventId']
-            return proposed
-        if action not in ('prepare', 'status', 'resolve', 'confirm', 'cancel'):
-            raise ValueError('unknown action')
-        if status == 'confirm' and not fresh:
-            return {'status': 'expired'}
-        return receipt(status, plan)
+        status = 'cancelled' if action == 'cancel' else 'unknown'
+        db.execute(f'UPDATE operations SET status=?, touched=? WHERE {KEY}', (status, now, *key))
+        if status == 'cancelled':
+            return {'status': status}
+        return ready(plan)
+    if action == 'resolve' and (status == 'unknown' or (status == 'verified' and 'classification' in plan)):
+        return resolve(db, key, item, now, status, plan)
+    if action == 'followup':
+        if fresh and status == 'confirm' and plan['operation'] == 'update' and item.get('correction') is True:
+            if item['change'] == 'after' or not revision_matches:
+                return {'ask': 'confirmation'}
+            fields.update(change_window(plan['original'], item))
+            plan['revision'] = plan.get('revision', 0) + 1
+            db.execute(f'UPDATE operations SET plan=?, touched=? WHERE {KEY}', (json.dumps(plan), now, *key))
+            return {'status': 'confirm', 'revision': plan['revision'], 'proposal': fields}
+        if not fresh or status != 'verified' or plan['operation'] == 'delete':
+            return {'ask': 'target'}
+        window = plan.get('original', fields) if item.get('correction') else fields
+        proposed = change_window(window, item)
+        db.execute(f'UPDATE operations SET touched=? WHERE {KEY}', (now, *key))
+        if item['change'] != 'after':
+            proposed['eventId'] = fields['eventId']
+        return proposed
+    if action not in ('prepare', 'status', 'resolve', 'confirm', 'cancel'):
+        raise ValueError('unknown action')
+    if status == 'confirm' and not fresh:
+        return {'status': 'expired'}
+    return receipt(status, plan)
 
 
 def main():

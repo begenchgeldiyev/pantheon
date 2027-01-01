@@ -477,6 +477,11 @@ class Member:
     def fields(self):
         return self.plan['fields']
 
+    @property
+    def title(self):
+        return (self.fields.get('summary') or self.plan.get('observed', {}).get('summary')
+                or self.plan.get('title') or 'Событие')
+
 
 @dataclass
 class Group:
@@ -498,6 +503,16 @@ class Group:
             db.execute('UPDATE calendar_groups SET revision=?, conflicts=?, approved=? WHERE id=?',
                        (*data, self.id))
 
+    def stale_target(self, db, now):
+        # Only called after checking the supplied revision. A late reply must
+        # never revoke consent for a newer plan.
+        if self.id is None:
+            return {'status': 'stale'}
+        if any(m.status == 'staged' for m in self.members):
+            self.approved = False
+            self.save(db)
+        return self.response(now, 'stale')
+
     def response(self, now, status=None):
         windows = [window for _, _, window in json.loads(self.conflicts)]
         pending = [m for m in self.members if m.status == 'staged']
@@ -510,7 +525,7 @@ class Group:
             state = 'verified'
         elif self.expired(now):
             state = 'expired'
-        elif not self.approved and (windows or any(m.plan.get('ask') for m in pending)):
+        elif not self.approved and (windows or any(m.plan.get('ask') for m in self.members)):
             state = 'confirm'
         else:
             state = 'staged'
@@ -518,9 +533,9 @@ class Group:
                   'verified': 'Проверено'}
         parts = []
         for m in self.members:
-            title = (m.fields.get('summary') or m.plan.get('observed', {}).get('summary')
-                     or m.plan.get('title') or 'Событие')
-            parts.append(f'{labels[m.status]} — {title} {times(m.fields)}')
+            if m.status == 'failed' and 'previousVerifiedTitle' in m.plan:
+                parts.append(f"Проверено — {m.plan['previousVerifiedTitle']} {times(m.plan['original'])}")
+            parts.append(f'{labels[m.status]} — {m.title} {times(m.fields)}')
         if state == 'confirm':
             if windows:
                 parts.append('Пересечение ' + ', '.join(map(times, windows)))
@@ -571,14 +586,18 @@ def current_target(db, member, event, window):
 def snapshot_conflicts(db, members, events):
     """Bind consent to the exact overlapping pairs, even for equal overlap windows."""
     if not isinstance(events, list):
-        raise ValueError('calendar snapshot required')
+        return None
     busy = {}
     for event in events:
-        key = identifier(event['id'])
-        if key in busy:
-            raise ValueError('duplicate event')
-        if event.get('status') != 'cancelled':
-            busy[key] = event, interval(event)
+        try:
+            key = identifier(event['id'])
+            if key in busy:
+                return None
+            if event.get('status') != 'cancelled':
+                busy[key] = event, interval(event)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            # An unreadable snapshot must revoke consent in this transaction.
+            return None
 
     final = []
     for m in members:
@@ -694,6 +713,7 @@ def stage(db, group, member, key, item, now):
     if item.get('ask'):
         plan['ask'] = True
     new = Member(key, 'staged', plan, now)
+    members = group.members.copy()
     if replacing:
         original = interval(member.fields) if member.status == 'verified' else member.plan.get('original')
         if (new.fields.get('eventId') != member.fields.get('eventId')
@@ -701,17 +721,24 @@ def stage(db, group, member, key, item, now):
                 or ('originalStartTime' in member.plan
                     and plan.get('originalStartTime') != member.plan['originalStartTime'])
                 or (original and plan_marker(member.plan) != plan_marker(plan))):
-            return group.response(now, 'stale')
-        pos = group.members.index(member)
-        group.members[pos] = new
+            return group.stale_target(db, now)
+        # The original interval above is fixed across pending corrections.
+        # Report it as retained only after an authoritative rejection.
+        if member.status == 'verified':
+            plan['previousVerifiedTitle'] = member.title
+        elif 'previousVerifiedTitle' in member.plan:
+            plan['previousVerifiedTitle'] = member.plan['previousVerifiedTitle']
+        pos = members.index(member)
+        members[pos] = new
     else:
-        pos = len(group.members)
-        group.members.append(new)
-    conflicts = snapshot_conflicts(db, group.members, item.get('events'))
+        pos = len(members)
+        members.append(new)
+    conflicts = snapshot_conflicts(db, members, item.get('events'))
     if conflicts is None:
-        return {'status': 'stale'}
+        return group.stale_target(db, now)
 
     single = member and group.id is None
+    group.members = members
     group.conflicts, group.approved = conflicts, False
     group.save(db)
     if single:
@@ -753,7 +780,7 @@ def advance(db, group, item, now):
         return answer
     conflicts = snapshot_conflicts(db, group.members, item.get('events'))
     if conflicts is None:
-        return group.response(now, 'stale')
+        return group.stale_target(db, now)
     if conflicts != group.conflicts:
         group.conflicts, group.approved = conflicts, False
         group.save(db)

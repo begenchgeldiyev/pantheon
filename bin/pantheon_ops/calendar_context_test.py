@@ -110,8 +110,9 @@ class CalendarTest(unittest.TestCase):
                 if outcome == 'verified':
                     self.events = [dict(self.book, **first['fields'])]
                     settled = self.settle(first, event=self.events[0])
-                    self.assertNotIn('fields', self.advance(settled, events=[self.book]))
-                    self.assertEqual(self.advance(settled)['write'], self.lunch)
+                    stale = self.advance(settled, events=[self.book])
+                    self.assertNotIn('fields', stale)
+                    self.assertEqual(self.advance(stale, approved=approval)['write'], self.lunch)
                 else:
                     evidence = dict(rejected=True) if outcome == 'failed' else dict(error='timeout')
                     settled = self.settle(first, **evidence)
@@ -174,11 +175,95 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(standalone['status'], 'ready')
         self.assertEqual(self.run_item('inspect', related=self.lunch), pair)
 
+    def test_stale_target_revokes_approval_only_for_current_revision(self):
+        for action in ('advance', 'stage', 'replace'):
+            with self.subTest(action=action):
+                self.db = self.root / f'stale-{action}.sqlite'
+                pair = self.stage_pair(self.call)
+                final = self.correct_lunch(pair['revision'])
+                first = self.advance(final, approved=True)
+                self.events[0] = dict(self.book, **first['fields'])
+                settled = self.settle(first, event=self.events[0])
+                drift = dict(self.book, **self.window('12:00', '12:55'))
+                bad = [drift, self.call]
+
+                def stale(revision):
+                    if action == 'advance':
+                        return self.advance(settled, revision=revision, events=bad, approved=True)
+                    change = (dict(replaces=self.first, operation='update', event=drift) if action == 'replace'
+                              else dict(related=self.first, operation='create', summary='Почта'))
+                    return self.run_item('stage', request='new', revision=revision, events=bad,
+                                         **change, **self.window('14:00', '15:00'))
+
+                self.assertEqual(stale(final['revision'])['status'], 'stale')
+                self.assertEqual(self.run_item('inspect', related=self.first), settled)
+                invalid = stale(settled['revision'])
+                self.assertEqual(invalid['status'], 'stale')
+                current = self.run_item('inspect', related=self.latest)
+                self.assertGreater(current['revision'], settled['revision'])
+                self.assertEqual(current['status'], 'confirm')
+                self.assertNotIn('14:00–15:00', current['summary'])
+                self.assertEqual(self.advance(settled, approved=True)['status'], 'stale')
+                self.assertEqual(self.advance(current), current)
+                self.assertEqual(self.advance(current, approved=True)['write'], self.latest)
+
+    def test_rejected_late_correction_retains_last_verified_interval_after_reopen(self):
+        for supersede in (False, True):
+            with self.subTest(supersede=supersede):
+                self.db = self.root / f'correction-{supersede}.sqlite'
+                first = self.advance(self.stage_pair())
+                self.events[0] = dict(self.book, **first['fields'])
+                lunch = self.advance(self.settle(first, event=self.events[0]))
+                actual = dict(lunch['fields'], id='lunch')
+                self.events.append(actual)
+                done = self.settle(lunch, event=actual)
+                self.assertEqual(self.correct_lunch(done['revision'])['status'], 'stale')
+                self.assertEqual(self.run_item('inspect', related=self.lunch), done)
+
+                def correct(ref, state, turn, end):
+                    return self.run_item('stage', **turn, replaces=ref, revision=state['revision'],
+                                         operation='update', event=actual, events=self.events,
+                                         **self.window('12:30', end))
+
+                staged = correct(self.lunch, done, self.latest, '13:05' if supersede else '13:10')
+                if supersede:
+                    staged = correct(self.latest, staged, dict(request='again', item='d'), '13:10')
+                write = self.advance(staged)
+                unknown = self.settle(write, error='timeout')
+                self.assertNotIn('Проверено — Обед', unknown['summary'])
+                self.assertIn('Не проверено — Обед 12:30–13:10', unknown['summary'])
+                failed = self.settle(write, rejected=True)
+                self.assertEqual(failed['status'], 'failed')
+                self.assertIn('Проверено — Чтение 12:00–12:30', failed['summary'])
+                self.assertIn('Проверено — Обед 12:30–13:00', failed['summary'])
+                self.assertIn('Отклонено — Обед 12:30–13:10', failed['summary'])
+                self.assertNotIn('13:05', failed['summary'])
+                self.assertEqual(self.run_item('inspect', related=write['write']), failed)
+                self.assertEqual(self.run_item('inspect', related=self.first), failed)
+
+    def test_stale_snapshot_revokes_explicit_consent_even_without_overlaps(self):
+        self.events = [self.book]
+        move = self.run_item('stage', operation='update', event=self.book, ask=True,
+                             events=self.events, change='shorten', minutes=30)
+        pair = self.run_item('stage', **self.lunch, related=self.first, revision=move['revision'],
+                             operation='create', summary='Обед', events=self.events, **self.window('12:30', '13:00'))
+        write = self.advance(pair, approved=True)
+        self.events[0] = dict(self.book, **write['fields'])
+        settled = self.settle(write, event=self.events[0])
+        stale = self.advance(settled, events=[])
+        self.assertEqual(self.advance(stale)['status'], 'confirm')
+        self.assertEqual(self.advance(stale, approved=True)['write'], self.lunch)
+
     def test_stale_snapshots_and_changed_conflicts_need_new_decision(self):
         pair = self.stage_pair()
         moved = dict(self.book, **self.window('12:00', '12:50'))
-        for events in ([], [moved], [dict(self.book, status='cancelled')], [dict(self.book, id='other')]):
-            self.assertNotIn('fields', self.advance(pair, events=events, approved=True))
+        for events in ([], [moved], [dict(self.book, status='cancelled')], [dict(self.book, id='other')],
+                       [dict(self.book, end='invalid')], [self.book, self.book]):
+            stale = self.advance(pair, events=events, approved=True)
+            self.assertEqual(stale['status'], 'stale')
+            self.assertGreater(stale['revision'], pair['revision'])
+            self.assertNotIn('fields', stale)
+            pair = stale
         call = dict(self.call, **self.window('12:45', '13:30'))
         result = self.advance(pair, events=[self.book, call], approved=True)
         self.assertEqual(result['status'], 'confirm')
@@ -233,8 +318,9 @@ class CalendarTest(unittest.TestCase):
         self.assertNotIn('fields', self.advance(group))
         self.events[0] = dict(self.book, **first['fields'])
         settled = self.settle(group, event=self.events[0])
-        self.assertNotIn('fields', self.advance(settled, events=[self.book]))
-        write = self.advance(settled)
+        stale = self.advance(settled, events=[self.book])
+        self.assertNotIn('fields', stale)
+        write = self.advance(stale)
         self.assertEqual(write['write'], self.lunch)
         result = self.settle(write, rejected=True)
         self.assertEqual(result['status'], 'failed')
@@ -397,7 +483,8 @@ class CalendarTest(unittest.TestCase):
         pair = self.run_item('stage', **self.lunch, related=self.first, revision=staged['revision'],
                              operation='create', summary='Обед', events=self.events, **self.window('12:30', '13:00'))
         for change in wrong:
-            self.assertNotIn('fields', self.advance(pair, events=[dict(source, **change)]))
+            pair = self.advance(pair, events=[dict(source, **change)])
+            self.assertNotIn('fields', pair)
         write = self.advance(pair)
         fields = self.classified_fields(write, self.personal, 'Чтение')
         self.assertNotIn('extendedProperties', fields)
@@ -421,13 +508,15 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual((done['status'], done['labelStatus']), ('staged', 'verified'))
         self.assertIn('Проверено — [personal] Чтение 12:00–12:30', done['summary'])
         for change in wrong:
-            self.assertNotIn('fields', self.advance(done, events=[dict(moved, **change)]))
+            done = self.advance(done, events=[dict(moved, **change)])
+            self.assertNotIn('fields', done)
         self.assertEqual(self.advance(done)['write'], self.lunch)
 
     def test_linked_proposal_cannot_bypass_pending_or_changed_event_choice(self):
         pair = self.stage_pair()
         override = self.prepare(request='override', event=self.book, override=self.work)
-        self.assertNotIn('fields', self.advance(pair))
+        pair = self.advance(pair)
+        self.assertNotIn('fields', pair)
         blocked = self.run_item('stage', **self.latest, operation='update', event=self.book,
                                 events=self.events, change='shorten', minutes=15)
         self.assertEqual(blocked, {'status': 'unknown', 'lookup': {'eventId': 'one'}})

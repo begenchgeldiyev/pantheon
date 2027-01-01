@@ -414,14 +414,18 @@ function receiptTool(file,{owner,request},current) {
       // A group can report a different pending write when an old settle is replayed.
       const pendingLabel = result?.status==='unknown' && result.labelStatus==='unknown' &&
         (args.action==='resolve' || isDeepStrictEqual(result.write,args.related));
-      const historical = args.action==='resolve' && result?.status==='verified';
+      // On settle, status describes the whole group. Only the matching member
+      // supplies labelStatus, even while another write is awaiting readback.
+      const historical = args.action==='resolve' ? result?.status==='verified' :
+        args.action==='settle' && result?.labelStatus==='verified';
       if (readback && args.event && !args.error && !args.rejected && result?.label && (pendingLabel || historical)) {
         const evidence = await verifyLabel({calendar:args.calendar,label:result.label,event:args.event},signal);
         checkInstruction();
         if (historical) {
           // A new check of a historical receipt never rewrites its saved outcome.
-          result = {...result,time:'verified',summary:'verified',color:'verified',labelStatus:evidence.status};
-          if (evidence.status!=='verified') result = {...result,status:'unknown',lookup:{eventId:args.event.id}};
+          if (args.action==='resolve') result = {...result,time:'verified',summary:'verified',color:'verified'};
+          result = {...result,labelStatus:evidence.status};
+          if (evidence.status!=='verified') result = {...result,status:'unknown',lookup:result.lookup ?? {eventId:args.event.id}};
         } else {
           // Even an inconclusive check may have been superseded while the operator ran.
           result = await local(evidence.label ?? null);

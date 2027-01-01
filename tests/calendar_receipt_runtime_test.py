@@ -204,6 +204,58 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertEqual([(data['event']['id'], data['label']) for _, data in calls],
                          [('original', 'personal'), ('original', 'personal'), ('replacement', 'work')])
 
+    def test_repeated_settle_rechecks_only_the_matching_verified_member(self):
+        reading = dict(request='1', item='reading')
+        lunch = dict(request='2', item='lunch')
+        original = dict(id='book', summary='Чтение', start='2026-12-24T12:00:00+07:00',
+                        end='2026-12-24T13:00:00+07:00')
+        cut = self.call(1, action='stage', item='reading', operation='update', event=original,
+                        change='shorten', minutes=30, override=WORK, events=[original])
+        pair = self.call(2, action='stage', item='lunch', operation='create', summary='Обед',
+                         start='2026-12-24T12:30:00+07:00', end=original['end'], override=PERSONAL,
+                         related=reading, revision=cut['revision'], events=[original])
+        advance = dict(action='advance', item='lunch', related=lunch)
+        first = self.call(2, **advance, revision=pair['revision'], events=[original])
+        self.assertEqual(first['write'], reading)
+        moved = {**original, **first['fields']}
+        settle = dict(action='settle', item='lunch', related=reading, event=moved)
+        checked = self.call(2, **settle)
+        self.assertEqual((checked['status'], checked['labelStatus']), ('staged', 'verified'))
+        self.assertIn('Проверено', checked['summary'])
+        self.assertIn('12:00–12:30', checked['summary'])
+        saved = self.call(1, action='status', item='reading')
+        self.assertEqual(saved['labelStatus'], 'verified')
+
+        fault = self.home / 'disagree'
+        fault.touch()
+        repeated = self.call(2, **settle)
+        self.assertEqual((repeated['label'], repeated['labelStatus']), ('work', 'unknown'))
+        self.assertEqual((repeated['status'], repeated['lookup']), ('unknown', {'eventId': 'book'}))
+        self.assertEqual(repeated['summary'], checked['summary'])
+        self.assertEqual(repeated['summaryStatus'], 'verified')
+        partial = self.call(2, **dict(settle, event=dict(moved, colorId='2')))
+        self.assertEqual(partial['color'], 'unknown')
+        self.assertNotIn('labelStatus', partial)
+        self.assertEqual(self.call(1, action='status', item='reading'), saved)
+        second = self.call(2, **advance, revision=checked['revision'], events=[moved])
+        self.assertEqual(second['write'], lunch)
+        meal = dict(second['fields'], id='meal')
+        pending = self.call(2, action='settle', item='lunch', related=lunch, event=meal)
+        self.assertEqual((pending['label'], pending['labelStatus']), ('personal', 'unknown'))
+        repeated = self.call(2, **settle)
+        self.assertEqual((repeated['label'], repeated['labelStatus']), ('work', 'unknown'))
+        self.assertEqual((repeated['write'], repeated['lookup']), (lunch, {'eventId': 'meal'}))
+        self.assertEqual(repeated['summary'], pending['summary'])
+        fault.unlink()
+        done = self.call(2, action='settle', item='lunch', related=lunch, event=meal)
+        self.assertEqual(done['status'], 'verified')
+        self.assertEqual(self.call(2, **settle)['summary'], done['summary'])
+        self.assertEqual(self.call(1, action='status', item='reading'), saved)
+        calls = [json.loads(line) for line in (self.home / 'calls').read_text().splitlines()]
+        book_check, meal_check = ('book', 'work'), ('meal', 'personal')
+        self.assertEqual([(data['event']['id'], data['label']) for _, data in calls],
+                         [book_check, book_check, meal_check, book_check, meal_check, book_check])
+
     def test_delayed_verifier_cannot_release_slot_after_newer_readback(self):
         original = dict(id='one', summary=CREATE['summary'], start=CREATE['start'], end=CREATE['end'])
         ready = self.call(1, action='prepare', operation='update', event=original,

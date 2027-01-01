@@ -378,10 +378,15 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
       noWrite(refused);
       assert.equal(refused.status,'stale');
       const change={action:'stage',calendar,item:'extend',operation:'update',replaces:lunchRef,
-        revision:done.revision,events:await list(),event:await get({eventId:meal.id}),start:half,end:ten};
+        revision:refused.revision,events:await list(),event:await get({eventId:meal.id}),start:half,end:ten};
       const revised=await current.receipt(change);
       noWrite(revised);
+      assert.equal(revised.status,'staged');
+      assert.ok(revised.revision>refused.revision);
       related={request:revised.request,item:change.item};
+      const stale=await advance(refused.revision,{approved:true});
+      noWrite(stale);
+      assert.equal(stale.status,'stale');
       const targeted=await advance(revised.revision);
       assert.equal(targeted.status,'ready');
       assert.deepEqual(targeted.write,related);

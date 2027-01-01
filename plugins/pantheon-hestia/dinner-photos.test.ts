@@ -441,7 +441,8 @@ for(const format of ['messages','responses'] as const){
   test(`${format} keeps compact Russian recipe steps and measures alongside a photo without link lines`,async()=>{
     const f=await fixture([],format);
     const advice=['1.Нарежь овощи.','2.Смешай йогурт с чесноком.','3.Заверни начинку в лаваш.','Добавь 2 ст.ложки соуса.',
-      '1.Посоли, перемешай и подавай.','Добавь сметану (2 ст.ложки).','1.нарежь лук','2.добавь соль'].join('\n');
+      '1.Посоли, перемешай и подавай.','Добавь сметану (2 ст.ложки).','1.нарежь лук','2.добавь соль',
+      '1.Нарежь лук. 2.Добавь соль.'].join('\n');
     const reply=[advice,'https://yandex.ru/images/search?text=shawarma','1.Яндекс.рф/images/search',
       '1.yandex.ru/images/search','1.рф/фото','ст.ложки.рф','1.Нарежь овощи. https://yandex.ru/images/search'].join('\n');
     await f.turn('Дай рецепт шаурмы с фото',reply,{op:'photo',args:{subject:'shawarma'}});
@@ -453,14 +454,14 @@ for(const format of ['messages','responses'] as const){
     const f=await fixture([],format);
     const menu='1.Пицца\n2.Плов\n3.Омлет\n4.Равиоли';
     const heading='Какие блюда показать на фото?\n';
-    for(const options of [menu,menu.replace(/$/gm,'.')]){
+    for(const options of [menu,menu.replace(/$/gm,'.'),'1.Пицца. 2.Плов. 3.Омлет. 4.Равиоли.']){
       await f.turn('Что на ужин?',options);
       await f.turn(bare,heading+options);
       expect(f.sent.map(x=>x.body.text)).toEqual([heading+options]);
     }
     for(const link of ['1.Яндекс.рф/images/search','1.yandex.ru/images/search','1.рф/фото','ст.ложки.рф',
         '1.Пицца tg://resolve','1.Москва','1.Онлайн','1.рф','1.сайт','1.Москва.','1.Пицца.рф',
-        '1.Нарежь https://yandex.ru/images']){
+        '1.Пицца. 2.Москва.','1.Омлет. 2.сайт','1.Плов. 2.рф','1.Нарежь https://yandex.ru/images']){
       await f.turn(bare,heading+menu+'\n'+link);
       expect(f.sent.map(x=>x.body.text)).toEqual(['Какие 1–3 блюда показать на фото? Укажите названия или номера.']);
     }

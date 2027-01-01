@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix='pantheon-install-', dir=os.environ.get(
     files += ['bin/pantheon_ops/portfolio.py', 'server/pantheon-portfolio.service']
     files += ['plugins/pantheon-portfolio/'+n for n in ['index.ts','queries.ts','package.json','openclaw.plugin.json']]
     files += ['bin/pantheon-calendar', 'bin/pantheon_ops/calendar_context.py']
-    dialogue_files = ['index.ts','notes.ts','controls.ts','voice.ts','package.json','openclaw.plugin.json']
+    dialogue_files = ['index.ts','notes.ts','controls.ts','limits.ts','voice.ts','timer.ts','tasks.ts','package.json','openclaw.plugin.json']
     files += ['plugins/pantheon-dialogue/'+n for n in dialogue_files]
     for name in files:
         dest = source/name
@@ -48,7 +48,10 @@ with tempfile.TemporaryDirectory(prefix='pantheon-install-', dir=os.environ.get(
     assert not (root/'missing-bin').exists() and not (root/'missing-units').exists()
     missing.write_bytes(saved)
     for mode, name in [('laptop','laptop/seneca-standup.timer'), ('plugin','plugins/pantheon-message-guard/openclaw.plugin.json'),
-                       ('dialogue-plugin','plugins/pantheon-dialogue/voice.ts')]:
+                       ('dialogue-plugin','plugins/pantheon-dialogue/voice.ts'),
+                       ('dialogue-plugin','plugins/pantheon-dialogue/limits.ts'),
+                       ('dialogue-plugin','plugins/pantheon-dialogue/timer.ts'),
+                       ('dialogue-plugin','plugins/pantheon-dialogue/tasks.ts')]:
         missing = source/name; saved = missing.read_bytes(); missing.unlink()
         dest, unitdest = root/(mode+'-missing'), root/(mode+'-missing-units')
         install(mode, dest, unitdest if mode == 'laptop' else None, code=2)
@@ -127,7 +130,7 @@ print(json.dumps(value))
     shared = ['__init__.py', 'hestia_access.py', 'hestia_calendar.py', 'hestia_memory.py', 'hestia_state.py']
     hestia = shared + ['hestia_bridge.py','hestia_budget.py','hestia_jobs.py','hestia_media.py','hestia_watches.py']
     package = ['package.json','openclaw.plugin.json'] + [name+'.ts' for name in
-        'index bridge providers plans contracts admission context agreements media outbound rates research flights offers scheduler'.split()]
+        'index bridge providers plans contracts admission context agreements media outbound tables rates research flights offers scheduler limits'.split()]
     providers=[n for n in shared if n!='hestia_calendar.py']+['hestia_service.py','hestia_sources.py','hestia_jobs.py','hestia_watches.py']
     for mode, names in [('hestia',hestia), ('hermes-calendar',shared+['hermes_calendar.py']), ('hestia-plugin',package),
                         ('hestia-service',providers)]:

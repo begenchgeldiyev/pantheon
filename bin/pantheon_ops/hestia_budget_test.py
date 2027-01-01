@@ -35,6 +35,140 @@ class BudgetTest(unittest.TestCase):
     def purchase(self,ref):
         return self.db.execute('SELECT revision,details FROM purchases WHERE ref=?',(ref,)).fetchone()
 
+    def test_cashback_promises_and_final_short_receipt_survive_restart_and_replay(self):
+        ticket=dict(self.item,amount='1500',purpose='Билет')
+        first=self.call(12,**dict(ticket,payer='123'))['data']['ref']
+        second=self.call(13,actor='456',distinct=[first],**ticket)['data']['ref']
+        for msg,ref,who,day in [(14,first,'123','2020-01-01'),(15,second,'456','2030-01-01')]:
+            result=self.call(msg,'cashback',1,ref=ref,recipient=who,expected='200',expectedDate=day)
+            self.assertEqual(result,dict(status='ok',data=dict(ref=ref,revision=2)))
+        report=self.totals(trip=ticket['trip'],limit=400000)
+        self.assertEqual(report['kopecks'],300000)
+        self.assertEqual(report['remaining'],100000)
+        self.assertEqual(report['cashback'],dict(expected=40000,received=0,net=300000,forecast=260000))
+        credit=dict(ref=first,recipient='123',received='150',receivedDate='2027-01-03',final=True)
+        saved=self.call(16,'cashback',2,**credit)
+        self.assertEqual(saved,dict(status='ok',data=dict(ref=first,revision=3)))
+        self.db.close()
+        self.db=self.enterContext(closing(open_store(self.root)))
+        self.src['update']='22'
+        self.assertEqual(self.call(16,'cashback',2,**credit),saved)
+        self.assertEqual(self.call(16,'cashback',2,**dict(credit,received='155'))['status'],'conflict')
+        self.assertEqual(self.call(17,'cashback',2,**credit)['status'],'conflict')
+        self.assertEqual(self.call(18,'correct',2,ref=first,amount='100')['status'],'conflict')
+        self.assertEqual(self.purchase(first)[0],3)
+        report['cashback']=dict(expected=20000,received=15000,net=285000,forecast=265000)
+        self.assertEqual(self.totals(trip=ticket['trip'],limit=400000),report)
+        self.assertEqual(self.totals(payer='123')['cashback'],dict(expected=0,received=15000,net=135000,forecast=135000))
+        self.assertEqual(self.totals(start='2026-12-10',end='2026-12-10')['cashback'],report['cashback'])
+        self.assertEqual(self.totals(start='2027-01-01')['cashback'],dict(expected=0,received=0,net=0,forecast=0))
+        state.verify_records(self.db,'main',['purchases','receipts'])
+
+    def test_cashback_partial_receipts_corrections_cancellation_and_reopening(self):
+        ref=self.call(12,**self.item)['data']['ref']
+
+        def patch(revision,**args):
+            result=self.call(12+revision,'cashback',revision,ref=ref,recipient='456',actor='456',**args)
+            self.assertEqual(result,dict(status='ok',data=dict(ref=ref,revision=revision+1)))
+            return json.loads(self.purchase(ref)[1])['cashback']['456']
+
+        patch(1,expected='200.25',expectedDate='2026-12-11')
+        patch(2,received='40',receivedDate='2026-12-13')
+        self.assertEqual(self.totals()['cashback']['expected'],16025)
+        patch(3,received='60.01',receivedDate='2026-12-14')
+        patch(4,received='60.01')
+        self.assertEqual(self.totals()['cashback'],dict(expected=14024,received=6001,net=1493999,forecast=1479975))
+        closed=patch(5,final=True)
+        self.assertEqual(closed,dict(expected=20025,received=6001,expectedDate='2026-12-11',
+                                     receivedDate='2026-12-14',final=True))
+        self.assertEqual(self.totals()['cashback']['expected'],0)
+        self.assertEqual(patch(6,expectedDate=None,receivedDate=None),dict(closed,expectedDate=None,receivedDate=None))
+        patch(7,expected='100',received='0.00',final=False)
+        self.assertEqual(self.call(17,'cashback',5,ref=ref,recipient='456',actor='456',final=True),
+                         dict(status='ok',data=dict(ref=ref,revision=6)))
+        self.assertEqual(self.totals()['cashback'],dict(expected=10000,received=0,net=1500000,forecast=1490000))
+        patch(8,final=True)
+        self.assertEqual(self.totals()['cashback']['expected'],0)
+        patch(9,expected='0',final=False)
+        self.assertEqual(self.totals()['cashback']['expected'],0)
+
+    def test_cashback_follows_itemized_purchase_and_preserves_gift(self):
+        lines=[dict(amount='3000',category='напитки'),dict(amount='12000',category='еда')]
+        gift={'from':'123','amount':'500'}
+        ref=self.call(12,**self.item,lines=lines,gift=gift)['data']['ref']
+        before=self.totals()
+        self.call(13,'cashback',1,ref=ref,recipient='123',received='75')
+        self.call(14,'cashback',2,ref=ref,recipient='456',expected='100')
+        details=json.loads(self.purchase(ref)[1])
+        self.assertNotIn('cashback',details['input'])
+        self.assertEqual(details['cashback']['123'],dict(expected=0,received=7500,expectedDate=None,
+                                                         receivedDate=None,final=False))
+        before['cashback']=dict(expected=10000,received=7500,net=1492500,forecast=1482500)
+        self.assertEqual(self.totals(payer='456'),before)
+        self.assertNotIn('cashback',self.totals(category='еда'))
+        self.assertEqual(self.totals(category='еда')['contributions'],{'123':40000,'456':1160000})
+        self.assertEqual(self.call(15,'correct',3,ref=ref,trip='Москва',actor='456')['status'],'ok')
+        self.assertEqual(self.totals(trip='Москва'),before)
+        self.assertEqual(self.totals(trip=self.item['trip'])['cashback'],dict(expected=0,received=0,net=0,forecast=0))
+        self.assertEqual(self.call(16,'delete',4,ref=ref)['status'],'ok')
+        self.assertEqual(self.call(13,'cashback',1,ref=ref,recipient='123',received='75')['status'],'ok')
+        self.assertIsNone(self.purchase(ref))
+        self.assertEqual(self.totals()['cashback'],dict(expected=0,received=0,net=0,forecast=0))
+        state.verify_records(self.db,'main',['purchases'])
+
+    def test_pending_purchase_excludes_cashback_until_conversion(self):
+        item=dict(self.item,currency='JPY',amount='500')
+        ref=self.call(12,**item)['data']['ref']
+        self.call(13,'cashback',1,ref=ref,recipient='123',expected='30.50',received='10.25')
+        self.assertEqual(self.totals()['pending'],{'JPY':500})
+        self.assertEqual(self.totals()['cashback'],dict(expected=0,received=0,net=0,forecast=0))
+        self.assertEqual(self.call(14,'correct',2,ref=ref,rate='0.5')['status'],'ok')
+        self.assertEqual(self.totals()['pending'],{})
+        self.assertEqual(self.totals()['cashback'],dict(expected=2025,received=1025,net=23975,forecast=21950))
+
+    def test_invalid_cashback_patches_leave_purchase_unchanged(self):
+        ref=self.call(12,**self.item)['data']['ref']
+        before=self.purchase(ref)
+        target=dict(ref=ref,recipient='456')
+        invalid=[{},target,dict(ref=ref,expected='10'),dict(recipient='456',expected='10'),
+                 dict(target,expectedDate='2026-12-31'),dict(target,final=True),dict(target,received='0'),
+                 dict(target,expected='1',bank='private'),dict(target,expected='1',currency='RUB'),
+                 *[dict(target,expected='1',recipient=who) for who in ('789','999',456,None,[])],
+                 *[dict(target,expected='1',final=value) for value in (None,1,0,'true')],
+                 *[dict(target,expected='1',**{field:value}) for field in ('receivedDate','expectedDate')
+                   for value in ('2026-02-29','20261201','',1)],
+                 *[{**target,'expected':'1',field:value} for field in ('received','expected')
+                   for value in ('-1','0.001','1e2','NaN','',1,True,None)]]
+        for msg,args in enumerate(invalid,20):
+            with self.subTest(args=args):
+                self.assertIn(self.call(msg,'cashback',1,**args)['status'],('clarify','denied'))
+                self.assertEqual(self.purchase(ref),before)
+        self.assertEqual(self.call(70,'cashback',0,**target,received='1')['status'],'denied')
+        self.assertEqual(self.call(71,'correct',1,ref=ref,cashback={})['status'],'denied')
+        self.assertEqual(self.call(72,**self.item,cashback={})['status'],'denied')
+        self.assertEqual(self.purchase(ref),before)
+        self.assertEqual(self.call(73,'cashback',1,**target,expected='100')['status'],'ok')
+        promised=self.purchase(ref)
+        self.assertEqual(self.call(74,'cashback',2,**target)['status'],'denied')
+        self.assertEqual(self.call(75,'cashback',2,**target,received='50',final=1)['status'],'clarify')
+        self.assertEqual(self.purchase(ref),promised)
+
+    def test_cashback_requires_active_participant_topic_and_matching_forum(self):
+        ref=self.call(12,**self.item)['data']['ref']
+        before=self.purchase(ref)
+        args=dict(ref=ref,recipient='123',expected='100')
+        self.assertEqual(self.call(13,'cashback',1,actor='999',**args)['status'],'denied')
+        self.src['topic']='35'
+        self.assertEqual(self.call(14,'cashback',1,**args)['status'],'denied')
+        other=dict(self.scope,forum='-100222')
+        access.configure(self.db,other,pair=['123','456'],bot='789')
+        access.observe(self.db,other,dict(kind='snapshot',count=3,members=['123','456','789'],
+                                          ticket=access.begin_check(self.db,other)))
+        memory.topic(self.db,other,'35',21,name='Еда',opened=True)
+        self.src.update(other)
+        self.assertEqual(self.call(15,'cashback',1,**args)['status'],'conflict')
+        self.assertEqual(self.purchase(ref),before)
+
     def test_two_tickets_later_gift_survives_restart_and_retries(self):
         ticket=dict(self.item,amount='1200',purpose='Билет')
         first=self.call(12,**dict(ticket,payer='123'))['data']['ref']

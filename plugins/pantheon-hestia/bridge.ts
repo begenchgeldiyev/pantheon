@@ -24,7 +24,7 @@ const now=()=>Math.floor(Date.now()/1000);
 export const operations=['context','clock','memory.add','memory.correct','memory.forget','calendar.busy',
   'calendar.list','budget.list','budget.trip','watch.list',
   'reminder.create','reminder.change','reminder.list','reminder.cancel','reminder.rules',
-  'watch.start','watch.stop','watch.change','budget.add','budget.correct','budget.delete','budget.totals'] as const;
+  'watch.start','watch.stop','watch.change','budget.add','budget.correct','budget.cashback','budget.delete','budget.totals'] as const;
 type Operation=typeof operations[number];
 const writes=['calendar.create','calendar.move','calendar.cancel'] as const;
 const reserved=['actor','account','forum','topic','source','update','epoch','message','grant','policy','scope',
@@ -78,6 +78,7 @@ function participantText({text='',entities=[]}:Message & {entities?:unknown}){
 
 function logicalItem(msg:Message,op:string,args:Data){
   if(op==='calendar.busy')return `range:${args.start}:${args.end}`;
+  if(op==='budget.cashback')return `${args.ref}:${args.recipient}`;
   if(typeof args.ref==='string')return args.ref;
   const items=sourceItems(msg.text??msg.caption??'',op);
   if(items.length<=1)return 'first';

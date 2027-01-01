@@ -13,8 +13,25 @@ Stage the gateway and plugin together. `hestia` operation `photo` takes
 `{subject:"fried_rice"}` for a public example, or adds `count:2` or `count:3`
 for an album. The subject must name a reviewed `terms` key or a built-in
 [dish](../deploy/image-reply.mjs). Add missing dishes to `terms` using public
-names only. If the meal is ambiguous, ask which one. The tool prepares the
-attachment; a successful tool result is not delivery evidence.
+names only. If the meal is ambiguous, ask which one. Tool success confirms
+preparation only.
+
+After a list of dishes, resolve «Дай фотографии» from the current topic.
+Use `photo` with `{subjects:["shrimp_pasta","chicken_teriyaki","shawarma"]}`
+for «паста с креветками», «курица терияки с рисом» and «домашняя шаурма».
+`subjects` accepts 1–6 distinct reviewed keys and no other arguments.
+
+- For 4–6 dishes, skip lookup and number the original choices. Ask for 1–3
+  by number or name. Resolve «2 и 5» against that list in the same topic.
+  For longer lists or unsupported dishes, ask a specific question using
+  names from the list.
+- For 1–3 dishes, look up one Wikimedia Commons example per dish. Reply
+  in the original topic with one Telegram photo or an album for multiple
+  matches. Caption each example with the dish name and original file page
+  link. Name any missing dishes or briefly say if none were found.
+
+Never substitute generated images or search URLs. Omit link lists from
+both the reply text and any appended sources.
 
 Allow HTTPS to `commons.wikimedia.org`, `thumb.wikimedia.org` and `upload.wikimedia.org` for public
 examples. No search key is needed. The optional `generate:true` path needs
@@ -203,6 +220,30 @@ to the same filtered total in kopecks. The `payer` filter selects purchases
 by who paid the seller. If Anna and Ivan each pay ₽1,200 for a ticket and
 Anna gives Ivan ₽1,200 for his ticket, spending stays at ₽2,400 across two
 purchases. Each paid the seller ₽1,200. Anna contributed ₽2,400 and Ivan ₽0.
+
+**Cashback.** Record the price paid after checkout discounts. Match the
+purchase, trip and recipient in `budget.list`. Ask if the match or a repeated
+report is unclear. Each purchase's `cashback` is keyed by participant ID.
+Use `budget.cashback` with its `ref`, current purchase `revision`, `recipient`
+and only the fields that changed. Amounts are decimal RUB strings on input
+and kopecks on readback. `expected` is the original promise and `received`
+is the cumulative amount, even without a promise. Correct either down to
+zero. Set `final:true` to close the balance without losing receipts or
+`final:false` to reopen it. Use the returned revision for the next edit.
+Recheck the list before retrying. Purchase edits retain cashback and deletion
+removes it.
+
+`expectedDate` and the latest `receivedDate` take `YYYY-MM-DD` or `null` to
+clear. Dates never confirm a credit. Use participant reports only. Never
+access the bank or collect banking details. Set reminders only on request.
+
+In `budget.totals`, `cashback.expected` sums outstanding cashback on converted
+purchases by purchase date, payer and trip. Category-filtered reports omit
+`cashback`. Gross spending, limits and breakdowns stay unchanged. For two
+₽1,500 purchases with ₽200 promised to each participant, gross and `net` are
+₽3,000, ₽400 is outstanding and `forecast` is ₽2,600. After one reports a
+final ₽150 credit, gross stays ₽3,000, `received` is ₽150, `net` is ₽2,850,
+₽200 remains outstanding and `forecast` is ₽2,650.
 
 For the first release set `PANTHEON_RESEARCH_PROVIDER=duckduckgo` and leave
 `PANTHEON_RESEARCH_KEY` unset. [DuckDuckGo Lite](adr/0016-keyless-zeus-search.md)

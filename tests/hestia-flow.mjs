@@ -118,10 +118,11 @@ test('ticket gifts preserve seller payments and personal contributions for both 
   assert.equal(await restarted.admit('test',clarification),null);
   const nextDay=(id,text,actor)=>restarted.admit('test',message(id,text,actor,'2026-12-25'));
   const report={kopecks:240000,categories:{кино:240000},payers:{'11':120000,'22':120000},
-    contributions:{'11':240000,'22':0},pending:{},remaining:null};
+    contributions:{'11':240000,'22':0},pending:{},remaining:null,
+    cashback:{expected:0,received:0,net:240000,forecast:240000}};
   const totals=ctx=>restarted.invoke(ctx,'budget.totals',{start:date,end:date});
   const listed={date,currency:'RUB',amount:'1200',purpose:'билет',category:'кино',trip:null,
-    kopecks:120000,rate:'1',rateSource:'RUB'};
+    kopecks:120000,rate:'1',rateSource:'RUB',cashback:{}};
   const own={...listed,ref:first.data.ref,revision:1,payer:'11',gift:null};
   const covered={...listed,ref,revision:2,payer:'22',gift};
   for(const [id,actor] of [[4,11],[6,22]]){
@@ -141,7 +142,64 @@ test('ticket gifts preserve seller payments and personal contributions for both 
   assert.equal((await restarted.invoke(remove,'budget.delete',{ref,revision:partial.data.revision})).status,'ok');
   assert.deepEqual((await restarted.invoke(remove,'budget.list',{})).data.items,[own]);
   assert.deepEqual((await totals(remove)).data,{...report,kopecks:120000,categories:{кино:120000},
+    cashback:{expected:0,received:0,net:120000,forecast:120000},
     payers:{'11':120000},contributions:{'11':120000}});
+});
+
+test('cashback keeps trip purchases gross and shares promised and final amounts across restarts',async t=>{
+  const {bridge:b,load,rpc}=await fixture(t);
+  const trip='Томск',expectedDate='2025-12-25',receivedDate='2025-12-26';
+  const ticket={trip,date:'2025-12-24',currency:'RUB',amount:'1500',purpose:'билет',category:'кино',completed:true};
+  const promise={expected:'200',expectedDate};
+  const refs=[];
+  for(const actor of [11,22]){
+    const turn=await b.admit('test',update(refs.length+1,'Мой билет в Томске стоил 1500 ₽, обещали 200 ₽ к 25 декабря',actor));
+    const payer=String(actor);
+    const saved=await b.invoke(turn,'budget.add',{...ticket,payer,distinct:refs});
+    assert.equal(saved.status,'ok');
+    const {ref,revision}=saved.data;
+    refs.push(ref);
+    assert.deepEqual(await b.invoke(turn,'budget.cashback',{ref,revision,recipient:payer,...promise}),
+      {status:'ok',data:{ref,revision:2}});
+  }
+  const report={kopecks:300000,categories:{кино:300000},payers:{'11':150000,'22':150000},
+    contributions:{'11':150000,'22':150000},pending:{},remaining:null};
+  const payment=update(3,'Мне начислили только 150, это всё',11);
+  const turn=await b.admit('test',payment);
+  assert.deepEqual(await b.invoke(turn,'budget.totals',{trip}),{status:'ok',data:{...report,
+    cashback:{expected:40000,received:0,net:300000,forecast:260000}}});
+  const paid={ref:refs[0],revision:2,recipient:'11',received:'150',receivedDate,final:true};
+  const result=await b.invoke(turn,'budget.cashback',paid);
+  assert.deepEqual(result,{status:'ok',data:{ref:refs[0],revision:3}});
+  assert.deepEqual(await b.invoke(turn,'budget.cashback',paid),result);
+  assert.equal((await b.invoke(turn,'budget.cashback',{...paid,received:'200'})).status,'conflict');
+
+  const {Bridge}=await load('bridge');
+  const restarted=new Bridge(rpc);
+  await restarted.setup(settings);
+  assert.equal(await restarted.admit('test',payment),null);
+  const pending={expected:20000,received:0,expectedDate,receivedDate:null,final:false};
+  for(const [id,actor] of [[4,11],[5,22]]){
+    const query=await restarted.admit('test',update(id,'Что с кешбэком за поездку в Томск?',actor));
+    assert.deepEqual(await restarted.invoke(query,'budget.totals',{trip}),{status:'ok',data:{...report,
+      cashback:{expected:20000,received:15000,net:285000,forecast:265000}}});
+    const {items}= (await restarted.invoke(query,'budget.list',{})).data;
+    assert.deepEqual(items.map(p=>[p.ref,p.revision,p.cashback]).sort(),[
+      [refs[0],3,{'11':{...pending,received:15000,receivedDate,final:true}}],
+      [refs[1],2,{'22':pending}]].sort());
+  }
+  const change=await restarted.admit('test',update(6,'За второй билет мне ничего не начислят, а Анне обещали 50 ₽',22));
+  const call=args=>restarted.invoke(change,'budget.cashback',args);
+  const ref=refs[1],cancel={ref,revision:2,recipient:'22',final:true};
+  const cancelled=await call(cancel);
+  assert.deepEqual(cancelled,{status:'ok',data:{ref,revision:3}});
+  assert.deepEqual(await call({ref,revision:3,recipient:'11',expected:'50'}),{status:'ok',data:{ref,revision:4}});
+  assert.deepEqual(await call(cancel),cancelled);
+  assert.deepEqual((await restarted.invoke(change,'budget.totals',{trip})).data.cashback,
+    {expected:5000,received:15000,net:285000,forecast:280000});
+  assert.deepEqual((await restarted.invoke(change,'budget.totals',{trip:'Омск'})).data.cashback,
+    {expected:0,received:0,net:0,forecast:0});
+  assert.deepEqual((await restarted.invoke(change,'reminder.list',{})).data.items,[]);
 });
 
 function calendarFixture(home){

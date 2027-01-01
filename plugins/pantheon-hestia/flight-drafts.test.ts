@@ -4,6 +4,7 @@ import type {TrustedTurn} from './contracts.ts';
 import type {Research} from './research.ts';
 
 const names={'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],
+  'новосибирска':['city_ovb','Новосибирск'],
   'сочи':['city_aer','Сочи'],'москву':['city_mow','Москва'],'москва':['city_mow','Москва'],
   'казань':['city_kzn','Казань'],'томска':['city_tof','Томск'],'коломбо':['city_cmb','Коломбо']} as const;
 const settings:Settings={account:'test',forum:'-100111',pair:['11','22'],bot:'33',topics:{},terms:{tea:'чай'},watchRules:[]};
@@ -218,6 +219,13 @@ for(const [incomplete,choice,question,answer,summary,query] of [
   [start.replace(' из Казани',''),'Из Томска или из Казани в Коломбо',
     'Прибытие — Коломбо, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Откуда летим?',
     'Из Томска',tomskSummary,tomskQuery],
+  [start,'Нет, не из Казани, а из Томска или из Новосибирска в Коломбо',
+    'Прибытие — Коломбо, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Откуда летим?',
+    'Из Томска',tomskSummary,tomskQuery],
+  [complete.replace(', без багажа',''),'Нет, не 18 мая, а 19 или 20 мая 2028, с багажом',
+    'Казань → Сочи, Альфа-Тревел, 2028 г., взрослых: 2, эконом, с багажом. Дата вылета?',
+    'На 20 мая','Казань → Сочи, Альфа-Тревел, 2028-05-20, взрослых: 2, эконом, с багажом',
+    'авиабилеты Казань Сочи Альфа-Тревел 2028-05-20 взрослых: 2 эконом с багажом'],
 ]){
   for(const ready of [true,false]){
     test(`a choice keeps newly supplied fields in a ${ready?'complete':'partial'} draft: ${choice}`,async()=>{

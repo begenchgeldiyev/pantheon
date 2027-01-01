@@ -297,11 +297,8 @@ export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields
     if(field){
       const cleared={...saved,[field]:undefined};
       if(!replacement)return cleared;
-      const edit=parseEdit(cleared,replacement,names,saved.day);
-      // The replacement can settle (or invalidate) the year while the
-      // choice of day remains open.
-      if(field==='day'&&edit)cleared.year=edit.year;
-      return edit?.[field]?edit:cleared;
+      // Other fields can change while the rejected field remains open.
+      return parseEdit(cleared,replacement,names,saved.day)??cleared;
     }
     if(/^не (?:на )?(?:#|~(?:,| а |$))/u.test(dateShape(text))||/^не \d{1,2}-?(?:го|е)(?!\p{L})/u.test(text))
       return {...saved,day:undefined};

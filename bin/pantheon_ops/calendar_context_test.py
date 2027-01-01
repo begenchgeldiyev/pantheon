@@ -241,7 +241,24 @@ class CalendarTest(unittest.TestCase):
         fields = self.classified_fields(self.prepare(event=moved, **override), self.personal, 'Чтение')
         self.resolve_classified('msg1', {**moved, **fields}, self.personal)
 
-    def test_legacy_plain_create_marker_is_scoped_and_does_not_assign_a_category(self):
+    def test_plain_occurrence_binds_later_preparations_and_stale_confirmations(self):
+        source = dict(self.reading, recurringEventId='series')
+        marked = dict(source, extendedProperties={'private': {'pantheonRequest': 'A'}})
+        override = dict(scope='occurrence', override=self.personal, minutes=60)
+        self.assertEqual(self.prepare(request='old', event=marked, ask=True, **override)['status'], 'confirm')
+        event = dict(marked, originalStartTime=source['start'])
+        plain = self.prepare(request='plain', event=event, scope='occurrence')
+        moved = {**event, **plain['fields']}
+        self.assertEqual(self.run_item('resolve', request='plain', event=moved), {'status': 'verified'})
+        for observed in (source, marked, dict(marked, originalStartTime=source['end']),
+                         dict(source, extendedProperties={'private': {'pantheonRequest': 'B'}})):
+            with self.subTest(observed=observed):
+                self.assertEqual(self.prepare(event=observed, **override), {'ask': 'target'})
+        self.assertEqual(self.run_item('confirm', request='old'), {'ask': 'target'})
+        fields = self.classified_fields(self.prepare(event=moved, **override), self.personal, 'Чтение')
+        self.resolve_classified('msg1', {**moved, **fields}, self.personal)
+
+    def legacy_plain_create(self):
         properties = {'private': {'pantheonRequest': 'original'}}
         fields = dict(eventId='one', summary=self.reading['summary'], extendedProperties=properties,
                       start=self.reading['start'], end=self.reading['end'])
@@ -252,6 +269,29 @@ class CalendarTest(unittest.TestCase):
             db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
                        ('123', 'primary', 'create', 'a', 'verified',
                         json.dumps(dict(operation='create', fields=fields)), 100))
+        return properties
+
+    def test_legacy_unknown_move_requires_verified_create_marker(self):
+        properties = self.legacy_plain_create()
+        original = dict(start=self.reading['start'], end=self.reading['end'])
+        fields = dict(eventId='one', start=self.reading['end'], end='2026-12-19T17:00:00+07:00')
+        plan = dict(operation='update', fields=fields, original=original, series=None)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
+                       ('123', 'primary', 'msg1', 'a', 'unknown', json.dumps(plan), 100))
+        unknown = dict(status='unknown', lookup={'eventId': 'one'})
+        self.assertEqual(self.prepare(request='later', event=self.reading, override=self.personal), unknown)
+        moved = {**self.reading, **fields}
+        for observed in (moved, dict(moved, extendedProperties={'private': {'pantheonRequest': 'B'}})):
+            with self.subTest(observed=observed):
+                self.assertEqual(self.run_item('resolve', event=observed), unknown)
+                self.assertEqual(self.prepare_mail()['reason'], 'unverified_dependency')
+        event = dict(moved, extendedProperties=properties)
+        self.assertEqual(self.run_item('resolve', event=event), {'status': 'verified'})
+        self.assertEqual(self.prepare_mail()['status'], 'ready')
+
+    def test_legacy_plain_create_marker_is_scoped_and_does_not_assign_a_category(self):
+        properties = self.legacy_plain_create()
         conflict = dict(self.reading, extendedProperties={'private': {'pantheonRequest': 'other'}})
         others = [dict(owner='456'), dict(calendar='other'), dict(event=dict(conflict, id='two')),
                   dict(event=dict(conflict, recurringEventId='series'), scope='occurrence')]
@@ -377,6 +417,21 @@ class CalendarTest(unittest.TestCase):
         self.assertNotIn('fields', self.prepare(request='move', event=partial))
         self.resolve_classified('msg1', event, self.work)
         self.classified_fields(self.prepare(request='move', event=event), self.work)
+
+    def test_plain_create_with_wrong_end_blocks_override_until_reconciled(self):
+        create = self.run_item('prepare', request='create', operation='create', **self.reading)
+        event = dict(create['fields'], id='one')
+        partial = dict(event, end='2026-12-19T15:50:00+07:00')
+        unknown = dict(status='unknown', lookup=event['extendedProperties']['private'])
+        self.assertEqual(self.run_item('resolve', request='create', event=partial), unknown)
+        for properties in ({}, {'private': {'pantheonRequest': 'B'}}):
+            with self.subTest(properties=properties):
+                source = dict(partial, extendedProperties=properties)
+                self.assertEqual(self.prepare(event=source, override=self.personal),
+                                 dict(status='unknown', lookup={'eventId': 'one'}))
+        self.assertEqual(self.run_item('resolve', request='create', rejected=True), unknown)
+        self.assertEqual(self.run_item('resolve', request='create', event=event), {'status': 'verified'})
+        self.classified_fields(self.prepare(event=event, override=self.personal), self.personal, 'Чтение')
 
     def test_create_identity_survives_wrong_or_missing_time_until_reconciled(self):
         self.remember()
@@ -547,6 +602,12 @@ class CalendarTest(unittest.TestCase):
                     self.assertEqual(self.run_item('confirm', request=request), {'ask': 'confirmation'})
                     self.assertEqual(self.run_item('confirm', request=request, revision=1),
                                      dict(status='ready', fields=fields))
+                else:
+                    # The other legacy move has now verified this occurrence, without a marker.
+                    missing = dict(moved)
+                    del missing['originalStartTime']
+                    for event in (missing, dict(moved, originalStartTime=self.reading['end'])):
+                        self.assertEqual(self.run_item('resolve', request=request, event=event), unknown)
                 self.assertEqual(self.run_item('confirm', request=request, revision=1), unknown)
                 for change in (dict(id='other'), dict(recurringEventId='other'), dict(end=fields['start'])):
                     self.assertEqual(self.run_item('resolve', request=request, event={**moved, **change}), unknown)
@@ -594,6 +655,23 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.prepare_mail()['status'], 'skipped')
         self.assertEqual(self.run_item('resolve', event=moved)['status'], 'verified')
         self.assertEqual(self.prepare_mail()['status'], 'ready')
+
+    def test_pending_label_evidence_tracks_latest_same_event_readback(self):
+        move = self.prepare(event=self.reading, minutes=60, override=self.personal, requireLabel=True)
+        moved = dict(move['fields'], id='one')
+        pending = self.run_item('resolve', event=moved)
+        self.assertEqual(pending['labelStatus'], 'unknown')
+        unknown = dict(status='unknown', lookup={'eventId': 'one'})
+        self.assertEqual(self.run_item('resolve', event=dict(moved, id='other')), unknown)
+        self.assertEqual(self.run_item('status'), pending)
+        wrong = dict(moved, end='2026-12-19T16:50:00+07:00')
+        self.assertEqual(self.run_item('resolve', event=wrong), unknown)
+        self.assertEqual(self.run_item('status'), unknown)
+        self.assertEqual(self.prepare_mail()['reason'], 'unverified_dependency')
+        self.resolve_classified('msg1', moved, self.personal, verifiedLabel='personal')
+        self.assertEqual(self.prepare_mail()['status'], 'ready')
+        self.assertEqual(self.run_item('resolve', event=wrong), unknown)
+        self.assertEqual(self.run_item('status')['status'], 'verified')
 
     def test_confirmed_move_with_unverified_color_cannot_release_slot(self):
         self.remember()

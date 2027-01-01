@@ -100,26 +100,45 @@ def plan_marker(plan):
     return plan.get('private', {}).get('pantheonRequest')
 
 
-def verified_marker(db, scope, plan):
-    """Plain events have no category row, but even legacy creates retain their marker."""
+def verified_identity(db, scope, plan):
+    """Recover identity independently of whether the event has a category."""
     rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
                          AND json_extract(plan, '$.fields.eventId')=?
                          AND json_extract(plan, '$.series') IS ? ORDER BY rowid DESC""",
                       (*scope, plan['fields']['eventId'], plan['series']))
-    known = None
+    known = {}
     for encoded, in rows:
         prior = json.loads(encoded)
-        # Legacy recurring receipts can identify only the event ID and series.
-        if ('originalStartTime' in prior and 'originalStartTime' in plan
-                and prior['originalStartTime'] != plan['originalStartTime']):
-            continue
         if prior['operation'] == 'delete':
             break
-        # A later plain move cannot replace the original create marker.
+        # Older plans omitted the occurrence key. A move cannot replace an
+        # earlier known occurrence or the marker from the original create.
+        if prior.get('originalStartTime') is not None:
+            known['originalStartTime'] = prior['originalStartTime']
+        marker = plan_marker(prior)
+        if marker is not None:
+            known['pantheonRequest'] = marker
         if prior['operation'] == 'create':
-            return plan_marker(prior)
-        known = known or plan_marker(prior)
+            break
     return known
+
+
+def bind_identity(db, scope, plan, *, confirming=False):
+    """Fill gaps in pending plans, but never silently retarget a shown proposal."""
+    if plan['operation'] == 'create':
+        return True
+    for known in (event_choice(db, scope, plan) or {}, verified_identity(db, scope, plan)):
+        if 'originalStartTime' in known:
+            occurrence = known['originalStartTime']
+            if ('originalStartTime' in plan or confirming) and plan.get('originalStartTime') != occurrence:
+                return False
+            plan['originalStartTime'] = occurrence
+        if plan['operation'] == 'update' and 'pantheonRequest' in known:
+            marker = plan_marker(plan)
+            if (marker is not None or confirming) and marker != known['pantheonRequest']:
+                return False
+            plan.setdefault('private', {})['pantheonRequest'] = known['pantheonRequest']
+    return True
 
 
 def matches_marker(plan, event):
@@ -127,15 +146,15 @@ def matches_marker(plan, event):
     return expected is None or private_properties(event).get('pantheonRequest') == expected
 
 
-def retain_update_marker(plan, event):
-    """Keep the first marker from a matching readback, even before the move verifies."""
-    if plan['operation'] != 'update' or event.get('status') == 'cancelled' or plan_marker(plan) is not None:
-        return False
+def retain_update_identity(plan, event):
+    """Keep evidence from a matching readback, even before the move verifies."""
+    if plan['operation'] != 'update' or event.get('status') == 'cancelled':
+        return
+    if plan.get('series') and 'originalStartTime' not in plan and 'originalStartTime' in event:
+        plan['originalStartTime'] = original_start(event)
     marker = private_properties(event).get('pantheonRequest')
-    if not isinstance(marker, str) or not marker.strip():
-        return False
-    plan.setdefault('private', {})['pantheonRequest'] = marker
-    return True
+    if plan_marker(plan) is None and isinstance(marker, str) and marker.strip():
+        plan.setdefault('private', {})['pantheonRequest'] = marker
 
 
 def pending_change(db, scope, plan, event=None):
@@ -147,15 +166,17 @@ def pending_change(db, scope, plan, event=None):
                          AND status='unknown'""", scope)
     for encoded, in rows:
         other = json.loads(encoded)
-        marked_move = other['operation'] == 'update' and plan_marker(other) is not None
-        if not marked_move and 'classification' not in other and 'evidence' not in other:
-            continue
         event_id = other['fields'].get('eventId', other.get('readbackId'))
         if other.get('series') != plan['series']:
             continue
         # A lost create result may leave only its private marker to match.
-        if event_id == target or (event_id is None and event and other['operation'] == 'create'
-                                  and matches_marker(other, event)):
+        if event_id is None and event and other['operation'] == 'create' and matches_marker(other, event):
+            return {'status': 'unknown', 'lookup': {'eventId': target}}
+        if event_id != target:
+            continue
+        bound_move = other['operation'] == 'update' and (
+            plan_marker(other) is not None or other.get('originalStartTime') or verified_identity(db, scope, other))
+        if bound_move or 'classification' in other or 'readbackId' in other or 'evidence' in other:
             return {'status': 'unknown', 'lookup': {'eventId': target}}
     return None
 
@@ -225,9 +246,6 @@ def prepare(db, scope, item):
     if series:
         # A missing key belongs to older plans that never captured this field.
         plan['originalStartTime'] = occurrence
-    saved = event_choice(db, scope, plan)
-    if saved and 'originalStartTime' in saved and saved['originalStartTime'] != occurrence:
-        return {'ask': 'target'}
     if operation == 'update':
         if item.get('change') == 'after':
             raise ValueError('use followup then create')
@@ -236,16 +254,14 @@ def prepare(db, scope, item):
         marker = private.get('pantheonRequest')
         if 'pantheonRequest' in private and (not isinstance(marker, str) or not marker.strip()):
             return {'ask': 'target'}
-        known = (saved or {}).get('pantheonRequest') or verified_marker(db, scope, plan)
-        if known is not None:
-            if marker is not None and marker != known:
-                return {'ask': 'target'}
-            private['pantheonRequest'] = known
         if private:
             plan['private'] = private
-        fields.update(change_window(original, item) if 'change' in item else interval(item))
-        return classify(db, scope, item, plan, saved)
-    return plan
+    if not bind_identity(db, scope, plan):
+        return {'ask': 'target'}
+    if operation == 'delete':
+        return plan
+    fields.update(change_window(original, item) if 'change' in item else interval(item))
+    return classify(db, scope, item, plan, event_choice(db, scope, plan))
 
 
 def ready(plan):
@@ -265,12 +281,12 @@ def matches_identity(plan, event):
         return False
     if event.get('recurringEventId') != plan.get('series'):
         return False
-    if not plan.get('series') or 'originalStartTime' in plan:
-        try:
-            if original_start(event) != plan.get('originalStartTime'):
-                return False
-        except (KeyError, TypeError, ValueError, OverflowError):
+    try:
+        occurrence = original_start(event)
+        if (not plan.get('series') or 'originalStartTime' in plan) and occurrence != plan.get('originalStartTime'):
             return False
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
     if plan['operation'] == 'create' and event.get('status') == 'cancelled':
         return False
     return matches_marker(plan, event)
@@ -306,12 +322,6 @@ def record_event(db, scope, plan, event):
     plan['fields']['eventId'] = event_id
     plan.pop('readbackId', None)
     plan.pop('evidence', None)
-    if plan.get('series') and 'originalStartTime' not in plan and 'originalStartTime' in event:
-        # Older plans did not require this evidence. Retain it when available.
-        try:
-            plan['originalStartTime'] = original_start(event)
-        except (KeyError, TypeError, ValueError, OverflowError):
-            pass
     identity = (*scope, event_id, plan.get('series') or '')
     if 'classification' in plan:
         choice = plan['classification'].copy()
@@ -350,7 +360,9 @@ def resolve(db, key, item, now, status, plan):
     if (status == 'unknown' and item.get('rejected') is True and not event
             and not item.get('error') and 'evidence' not in plan and 'readbackId' not in plan):
         status = 'failed'
-    elif item.get('error') or item.get('rejected') or not matches_identity(plan, event):
+    elif (item.get('error') or item.get('rejected')
+          or (status == 'unknown' and not bind_identity(db, key[:2], plan))
+          or not matches_identity(plan, event)):
         # Do not attribute a previous readback's evidence to a different event.
         if event:
             plan.pop('evidence', None)
@@ -359,11 +371,11 @@ def resolve(db, key, item, now, status, plan):
         plan.pop('evidence', None)
         if status != 'unknown':
             return receipt('unknown', plan)
-        if plan['operation'] == 'create' and 'classification' in plan:
+        if plan['operation'] == 'create':
             # The marker identifies this event even when its times cannot be verified.
             plan['readbackId'] = identifier(event['id'])
-        elif not retain_update_marker(plan, event):
-            return receipt('unknown', plan)
+        else:
+            retain_update_identity(plan, event)
     else:
         event_id = identifier(event['id'])
         evidence = partial_evidence(plan, event)
@@ -371,7 +383,7 @@ def resolve(db, key, item, now, status, plan):
             # Recheck the event going to the independent label verifier.
             # A later lookup must never reinstate an older event choice.
             return receipt('unknown' if evidence else 'verified', dict(plan, evidence=evidence))
-        retain_update_marker(plan, event)
+        retain_update_identity(plan, event)
         if 'classification' in plan and item.get('requireLabel') is True:
             plan['requireLabel'] = True
         if not evidence and plan.get('requireLabel') and item.get('verifiedLabel') != plan['classification']['label']:
@@ -491,11 +503,8 @@ def request(db, item, now):
                     return blocked
                 if 'originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice']:
                     return {'ask': 'target'}
-                if plan['operation'] == 'update':
-                    # A plain move may have learned a marker since this proposal.
-                    known = verified_marker(db, scope, plan)
-                    if known is not None and known != plan_marker(plan):
-                        return {'ask': 'target'}
+                if not bind_identity(db, scope, plan, confirming=True):
+                    return {'ask': 'target'}
             status = 'cancelled' if action == 'cancel' else 'unknown'
             db.execute(f'UPDATE operations SET status=?, touched=? WHERE {KEY}', (status, now, *key))
             if status == 'cancelled':

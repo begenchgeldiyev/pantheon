@@ -149,16 +149,25 @@ function newCalendarRequest(text){
   const command=/^(?:добавь|запланируй|создай|поставь|внеси|запиши|перенеси|сдвинь|сократи|продли|измени|отмени|удали)$/iu;
   const subject=/^(?:встречу|событие|созвон|календар[ье]|проект[ауе]?)$/iu;
   const quote=/«[^«»\r\n]+»|“[^“”\r\n]+”|„[^„“\r\n]+“|"[^"\r\n]+"|‘[^‘’\r\n]+’|'[^'\r\n]+'/gu;
-  const words=text.trim().replace(quote,(span,index,body)=>{
+  const line=text.trim();
+  if(/[\r\n\u0085\u2028\u2029]/u.test(line))return false;
+  const words=line.replace(quote,(span,index,body)=>{
     const before=/(\p{L}+)[ \t]+$/u.exec(body.slice(0,index))?.[1];
+    if(/^[\p{L}\p{N}]/u.test(body.slice(index+span.length)))return span;
     return command.test(before)||subject.test(before)||/^(?:названием|над)$/iu.test(before)?'название':span;
   });
-  // Outside a named title, reject questions, quotes, reply headers and
-  // speaker labels. Keep time separators and project labels like [work].
-  if (/[?？«»“”„"‘’'`>•→]|\[(?:reply|ответ)|(?<!\d):|:(?!\d)/iu.test(words) ||
-      /\s[-–—]\s*\p{L}/u.test(words) ||
-      /(?<![\p{L}\p{N}])(?:да|нет)(?![\p{L}\p{N}])/iu.test(words))return false;
+  // Outside named titles accept one line of plain text. Allow time ranges
+  // and project labels, but no reply markers, speaker labels or quote lines.
+  const plain=words.replace(/(?<=\d)[ \t]*[-–—][ \t]*(?=\d)|(?<=\p{L})-(?=\p{L})/gu,' ');
+  if (/[^\p{L}\p{N} \t.,!:\[\]]|\[(?:reply|ответ)|(?<!\d):|:(?!\d)/iu.test(plain))return false;
   const request=words.replace(/^(?:(?:гермес|зевс|пожалуйста)[,\s]+)+/iu,'');
+  // A correction or refusal overrides every cue, including a leading time.
+  // «Отмени» and «Удали» can themselves start a direct deletion request.
+  const tokens=request.match(/[\p{L}\p{N}]+/gu)??[];
+  if(tokens.some((word,index)=>
+    /^(?:да|нет|не|отбой|стоп|передумал[аи]?|отказываюсь|забудь|пропусти|подожди|хотя|лучше)$/iu.test(word) ||
+    /^(?:оставь|согласен|согласна|ответ|цитата|reply)$/iu.test(word) ||
+    (index>0 && /^(?:отмен|удали)/iu.test(word))))return false;
   // Even an imperative can just be an answer («Добавь всё равно»). Require
   // an event, calendar, project or time cue in the owner's own words.
   const [verb,...args]=request.split(/[,\s.!]+/u);
@@ -166,8 +175,11 @@ function newCalendarRequest(text){
     return args.some(word=>subject.test(word)||/^(?:название|правило|метку|\[\p{L}+\])$/iu.test(word) ||
       /^(?:\d{1,4}(?::\d\d)?(?:[–—-]\d{1,4}(?::\d\d)?)?|сегодня|завтра|послезавтра|полчаса|часа?|минут)$/iu.test(word));
   }
-  // Calendar shorthand used for times, one-event overrides and future rules.
-  return /^(?:с\s+\d{1,4}(?::\d\d)?\s+до|до)\s+\d{1,4}(?::\d\d)?(?!\d)/iu.test(request) ||
+  // Match the whole shorthand. Only a range can name a project, with
+  // multi-word names already masked above as a single title.
+  const time=request.replace(/[.!]+$/u,'').replace(/,?\s+пожалуйста$/iu,'');
+  return /^до\s+\d{1,4}(?::\d\d)?$/iu.test(time) ||
+    /^с\s+\d{1,4}(?::\d\d)?\s+до\s+\d{1,4}(?::\d\d)?(?:\s+работа\s+над\s+[\p{L}\p{N}-]+)?$/iu.test(time) ||
     /^(?:на полчаса (?:меньше|больше)|только сегодня это (?:личное|рабочее)|теперь всегда отмечай так)[.!]*$/iu.test(request);
 }
 

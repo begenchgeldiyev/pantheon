@@ -135,6 +135,21 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.call(request, body=body, override=WORK, **CREATE), {'denied': True})
 
+    def test_refusals_and_answer_tails_cannot_start_a_new_operation(self):
+        instruction = 'Добавь «Example» в 11:00'
+        for request, body in enumerate([
+            'С 11 до 12 не добавляй встречу', 'До 11:30 не надо', 'С 11 до 12 — отмена',
+            'До 11:30 согласен', 'С 11 до 12 оставь пересечение', 'До 11:30, пожалуйста, потом',
+            'С 1100 до 1200 работа над Маяком потом', 'С 11 до 12:00лишнее',
+            f'{instruction}, хотя НЕ надо', f'{instruction}, отбой', f'{instruction}. Отмени',
+            f'{instruction}, лучше потом', f'{instruction}—Хорошо', 'Добавь «Example»не надо в 11',
+            f'{instruction}, передумал', f'{instruction} отмена', f'{instruction}, оставь пересечение',
+            f'{instruction}\n↳ Не надо', f'{instruction}\n↳ Оставь пересечение',
+            f'{instruction} ↪ Хорошо', f'{instruction}\nХорошо', f'{instruction}\u2028Хорошо',
+        ], 1):
+            with self.subTest(body=body):
+                self.assertEqual(self.call(request, body=body, override=WORK, **CREATE), {'denied': True})
+
     def test_quoted_calendar_names_are_not_answers(self):
         rule = dict(action='remember', project='Данные', classification=WORK)
         saved = self.call(1, body='Запомни правило для проекта «Данные»', **rule)
@@ -153,15 +168,26 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 self.assertEqual(result.get('status'), 'remembered')
         for request, body in enumerate([
             'Гермес, добавь «Да или нет?» на завтра в 11:00',
+            'Добавь «Не надо ↳ отмена» завтра в 11:00',
             'Пожалуйста, создай встречу “План?” в 11:00',
             'Добавь в календарь «План — да или нет?» на 11:00 — 12:00',
             'Перенеси «Чтение» на 12:00 и добавь «Разбор почты» на 11:00',
             'Внеси в календарь ревью макета завтра с 14 до 15', 'Только сегодня это личное',
             'С 1100 до 1200 работа над Маяком', 'с 14 до 15', 'До 11:30, пожалуйста',
+            'С 11:00 до 12:00 работа над «Новым Маяком».', 'На полчаса меньше',
         ], 3):
             with self.subTest(body=body):
                 result = self.call(request, body=body, override=WORK, **CREATE)
                 self.assertEqual(result.get('status'), 'ready')
+
+    def test_direct_deletion_is_not_a_retracted_instruction(self):
+        for request, body in enumerate([
+            'Отмени в календаре завтрашнее ревью макета', 'Гермес, удали «Не забыть»',
+        ], 1):
+            with self.subTest(body=body):
+                event = dict(id=f'event-{request}', start=CREATE['start'], end=CREATE['end'])
+                result = self.call(request, body=body, action='prepare', operation='delete', event=event)
+                self.assertEqual(result.get('fields'), {'eventId': event['id']})
 
     def test_classified_readback_and_operator_disagreement(self):
         rule = dict(action='remember', project='Маяк', classification=WORK)

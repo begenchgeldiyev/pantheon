@@ -211,6 +211,9 @@ minutes or revoked access invalidates it.
 The runtime supplies the owner, account, chat and message IDs. Never pass
 `owner`, `request`, paths, Telegram metadata or a revision. Use the actual
 calendar ID and one stable `item` per new change. Keep those IDs on replay.
+A different item in the same text request cannot reopen a change to the
+same event or occurrence, or a create with the same title and interval.
+Use the original item for lookup even after a timeout or expiry.
 A new instruction replying to an earlier owner message has its own request
 ID. A confirmation uses the original proposal's request and item.
 
@@ -394,7 +397,9 @@ write. `questionStatus:"accepted"` means Telegram acknowledged the question
 and its message ID was recorded with the proposal and shown revision. It
 does not prove the owner saw it. On acceptance or an uncertain submission
 or binding, end with `NO_REPLY`. Never repeat the question, fall back to
-`message` or relay it through Zeus.
+`message` or relay it through Zeus. A question without a recorded Telegram
+ID or with an outdated revision stays out of the choices. While it is
+pending, a new text request for that target still needs its own question.
 
 On a short answer, start with `{"action":"context","calendar":"primary"}`.
 Only an affirmative owner Reply to the recorded question can confirm it.

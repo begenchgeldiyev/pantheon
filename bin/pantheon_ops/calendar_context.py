@@ -184,7 +184,7 @@ def pending_change(db, scope, plan, event=None):
     return None
 
 
-def same_question_target(plan, other):
+def same_target(plan, other):
     fields, previous = plan['fields'], other['fields']
     if plan['operation'] == 'create' or other['operation'] == 'create':
         # Each prepare generates a new private marker. Compare the proposed
@@ -196,13 +196,32 @@ def same_question_target(plan, other):
         not plan.get(k) or not other.get(k) or plan[k] == other[k] for k in ('series', 'originalStartTime'))
 
 
+def repeated_target(db, key, account, plan):
+    """Changing the item cannot reopen a Telegram request, even after expiry."""
+    rows = db.execute('''SELECT plan, account FROM operations
+                         LEFT JOIN questions USING (owner, calendar, request, item)
+                         WHERE owner=? AND calendar=? AND request=?''', key[:3])
+    for encoded, linked_account in rows:
+        other = json.loads(encoded)
+        previous = linked_account or other.get('telegramAccount')
+        # Older immediate receipts have no account. Check them on Telegram
+        # replay, but keep the historical item rules for legacy-only batches.
+        if account is None and previous is None:
+            continue
+        if account and previous and account != previous:
+            continue
+        if same_target(plan, other):
+            return True
+    return False
+
+
 def pending_question(db, key, account, plan, now):
     """A new message cannot replace a pending Reply with a direct write."""
     rows = db.execute('''SELECT plan FROM operations JOIN questions USING (owner, calendar, request, item)
                          WHERE owner=? AND calendar=? AND request<>? AND account=?
                            AND status='confirm' AND touched>? AND touched<=?''',
                       (*key[:3], account, now - TTL, now))
-    return any(same_question_target(plan, json.loads(encoded)) for encoded, in rows)
+    return any(same_target(plan, json.loads(encoded)) for encoded, in rows)
 
 
 def classify(db, scope, item, plan, saved=None):
@@ -532,8 +551,11 @@ def context(db, scope, now, account):
                         LEFT JOIN questions USING (owner, calendar, request, item)
                         WHERE owner=? AND calendar=? AND touched>? AND touched<=?
                           AND status NOT IN ('cancelled', 'stale')
-                          AND (account IS NULL OR account=?)
-                        ORDER BY touched DESC, operations.rowid DESC''', (*scope, now - TTL, now, account)).fetchall()
+                          AND (account IS NULL OR (question_id IS NOT NULL
+                               AND revision=coalesce(json_extract(plan, '$.revision'), 0)))
+                          AND coalesce(account, json_extract(plan, '$.telegramAccount'), ?) IS ?
+                        ORDER BY touched DESC, operations.rowid DESC''',
+                      (*scope, now - TTL, now, account, account)).fetchall()
     if not rows:
         return {'ask': 'target'}
     pending = [row for row in rows if row[2] == 'confirm']
@@ -634,8 +656,14 @@ def handle_operation(db, key, item, now):
         if blocked:
             return blocked
         state = 'confirm' if item.get('ask') else 'unknown'
-        if state == 'unknown' and telegram and pending_question(db, key, telegram['account'], plan, now):
+        account = telegram['account'] if telegram else None
+        if repeated_target(db, key, account, plan):
             return {'ask': 'confirmation'}
+        if state == 'unknown' and telegram:
+            if pending_question(db, key, account, plan, now):
+                return {'ask': 'confirmation'}
+            # Immediate writes have no question row to retain their origin.
+            plan['telegramAccount'] = account
         if state == 'confirm' and plan['operation'] == 'update':
             plan['originalChoice'] = event_choice(db, scope, plan)
         if state == 'confirm' and telegram:

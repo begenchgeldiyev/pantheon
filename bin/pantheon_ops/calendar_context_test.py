@@ -1045,7 +1045,8 @@ class CalendarTest(unittest.TestCase):
             self.assertIn(part, update['question'])
         for part in ('Ложный текст', 'Подмена', 'v1'):
             self.assertNotIn(part, update['question'])
-        delete = self.linked('21', item='b', operation='delete', event=dict(self.event, summary='Ужин'))
+        dinner = dict(self.event, id='dinner', summary='Ужин')
+        delete = self.linked('21', item='b', operation='delete', event=dinner)
         choices = self.reply(self.peer, 'context')
         self.assertEqual(choices['ask'], 'target')
         self.assertEqual(self.reply(self.peer, 'confirm'), choices)
@@ -1054,7 +1055,7 @@ class CalendarTest(unittest.TestCase):
         self.assertRegex(choices['choices'][1], 'Перенести.*Чтение.*14:30')
         self.assertNotIn('fields', self.run_item('confirm', telegram=self.peer, revision=0))
         self.assertEqual(self.reply(delete, 'cancel')['status'], 'cancelled')
-        self.assertEqual(self.reply(delete, event=dict(self.event, summary='Ужин'), conflicts=[])['status'], 'cancelled')
+        self.assertEqual(self.reply(delete, event=dinner, conflicts=[])['status'], 'cancelled')
         self.assertEqual(self.reply(update, event=self.reading, conflicts=[conflict])['status'], 'ready')
 
     def test_additive_schema_keeps_legacy_unknown_and_pending_revision(self):
@@ -1089,6 +1090,119 @@ class CalendarTest(unittest.TestCase):
         other = self.ask(calendar='other')
         self.assertNotEqual(self.bind(other, calendar='other').get('status'), 'bound')
         self.assertEqual(self.reply(unbound, at=1000, event=self.reading, conflicts=[])['status'], 'expired')
+
+    def test_only_bound_current_questions_are_offered_but_unavailable_ones_still_block_writes(self):
+        for state in ('unbound', 'revised'):
+            with self.subTest(state=state):
+                key = dict(calendar=state, request='unavailable', at=102)
+                if state == 'unbound':
+                    self.assertIn('question', self.ask(**key))
+                else:
+                    self.linked('old', **key)
+                    revised = self.run_item('followup', **key, change='move', minutes=30, correction=True)
+                    self.assertEqual(revised['revision'], 1)
+                for action in ('context', 'confirm'):
+                    self.assertEqual(self.reply(self.peer, action, calendar=state), {'ask': 'target'})
+                self.assertEqual(self.prepare(telegram=self.peer, request='fresh', calendar=state, at=103,
+                                              event=self.reading), {'ask': 'confirmation'})
+                for name in ('Обед', 'Ужин'):
+                    self.linked(state + name, calendar=state, request=name,
+                                event=dict(self.reading, id=name, summary=name))
+                    if name == 'Обед':
+                        self.assertEqual(self.reply(self.peer, 'context', calendar=state)['request'], name)
+                choices = self.reply(self.peer, 'context', calendar=state)
+                self.assertEqual(choices, self.reply(self.peer, calendar=state))
+                self.assertEqual(len(choices['choices']), 2)
+                self.assertIn('Ужин', choices['choices'][0])
+                self.assertIn('Обед', choices['choices'][1])
+
+    def test_renamed_item_cannot_replace_or_reopen_a_question(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        for state in ('unbound', 'pending', 'expired', 'cancelled', 'stale', 'unknown', 'verified'):
+            with self.subTest(state=state):
+                key = dict(calendar=state, **create)
+                if state == 'unbound':
+                    self.assertIn('question', self.ask(**key))
+                else:
+                    link = self.linked(state, **key)
+                    if state == 'cancelled':
+                        self.assertEqual(self.reply(link, 'cancel', calendar=state)['status'], state)
+                    elif state == 'stale':
+                        changed = self.reply(link, calendar=state, conflicts=[self.reading])
+                        self.assertEqual(changed, {'ask': 'confirmation'})
+                    elif state in ('unknown', 'verified'):
+                        ready = self.reply(link, calendar=state, conflicts=[])
+                        evidence = (dict(error='timeout') if state == 'unknown'
+                                    else dict(event=dict(ready['fields'], id='one')))
+                        result = self.reply(link, 'resolve', calendar=state, **evidence)
+                        self.assertEqual(result['status'], state)
+                renamed = dict(key, item='renamed', start='2026-12-19T08:00:00Z',
+                               at=1000 if state == 'expired' else 105)
+                self.assertEqual(self.prepare(telegram=self.peer, **renamed), {'ask': 'confirmation'})
+                self.assertEqual(self.ask(**renamed), {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(**renamed), {'ask': 'confirmation'})
+                if state == 'pending':
+                    self.assertEqual(self.reply(link, calendar=state, at=106, conflicts=[])['status'], 'ready')
+                    self.assertNotIn('fields', self.reply(link, calendar=state, at=107, conflicts=[]))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM operations WHERE item='renamed'").fetchone()[0], 0)
+
+    def test_renamed_item_cannot_change_the_action_on_a_pending_occurrence(self):
+        event = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'])
+        link = self.linked(event=event, scope='occurrence')
+        renamed = dict(item='b', scope='occurrence', event=dict(event, originalStartTime='2026-12-19T08:00:00Z'))
+        self.assertEqual(self.prepare(telegram=self.peer, **renamed), {'ask': 'confirmation'})
+        self.assertEqual(self.ask(operation='delete', **renamed), {'ask': 'confirmation'})
+        self.assertEqual(self.reply(link, event=event, conflicts=[])['status'], 'ready')
+
+    def test_immediate_telegram_operation_cannot_be_retried_under_a_new_item(self):
+        for operation in ('create', 'update', 'delete'):
+            with self.subTest(operation=operation):
+                values = dict(calendar=operation, operation=operation, event=self.reading, summary='Чтение',
+                              start=self.reading['start'], end=self.reading['end'])
+                ready = self.prepare(telegram=self.peer, **values)
+                self.assertEqual(ready['status'], 'ready')
+                unknown = self.run_item('resolve', calendar=operation, error='timeout')
+                self.assertEqual(unknown['status'], 'unknown')
+                self.assertEqual(self.prepare(telegram=self.peer, **values), unknown)
+                self.assertEqual(self.prepare(telegram=self.peer, item='b', **values), {'ask': 'confirmation'})
+                self.assertEqual(self.ask(item='b', **values), {'ask': 'confirmation'})
+                self.assertEqual(self.prepare(item='b', **values), {'ask': 'confirmation'})
+                distinct = dict(values, summary='Обед', event=dict(self.reading, id='two'))
+                self.assertEqual(self.prepare(telegram=self.peer, item='b', **distinct)['status'], 'ready')
+
+    def test_telegram_replay_checks_older_receipts_without_an_account(self):
+        self.assertEqual(self.prepare(event=self.reading)['status'], 'ready')
+        self.assertEqual(self.prepare(telegram=self.peer, item='other', event=self.reading), {'ask': 'confirmation'})
+        self.assertEqual(self.ask(item='other'), {'ask': 'confirmation'})
+        self.assertEqual(self.prepare(item='other', event=self.reading)['status'], 'ready')
+
+    def test_concurrent_renamed_items_get_one_write_or_question(self):
+        for ask in (True, False):
+            with self.subTest(ask=ask):
+                start = Barrier(2, timeout=5)
+
+                def worker(part):
+                    start.wait()
+                    return self.ask(item=part, calendar=str(ask), ask=ask)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    outcomes = list(pool.map(worker, ('a', 'b')))
+                self.assertIn({'ask': 'confirmation'}, outcomes)
+                self.assertEqual(sum(('question' if ask else 'fields') in result for result in outcomes), 1)
+
+    def test_identical_questions_on_separate_requests_allow_one_reply_each(self):
+        create = dict(operation='create', summary='Чтение', start=self.reading['start'], end=self.reading['end'])
+        first = self.linked('20', request='10', **create)
+        second = self.linked('21', request='11', **create)
+        self.assertEqual(first['question'], second['question'])
+        markers = set()
+        for question, original, answer in ((second, '11', '30'), (first, '10', '31')):
+            ready = self.reply(question, request=answer, conflicts=[])
+            self.assertEqual((ready['status'], ready['request']), ('ready', original))
+            markers.add(ready['fields']['extendedProperties']['private']['pantheonRequest'])
+            self.assertEqual(self.reply(question, request=answer, conflicts=[])['status'], 'unknown')
+        self.assertEqual(len(markers), 2)
 
     def test_reply_never_falls_back_to_fresh_prepare_or_a_caller_selected_item(self):
         reply = self.linked()
@@ -1181,11 +1295,11 @@ class CalendarTest(unittest.TestCase):
                 dict(conflicts=[dict(conflict, end='2026-12-19T16:30:00+07:00')])]):
             with self.subTest(changes=changes):
                 original = dict(event=target, conflicts=[conflict])
-                reply = self.linked(str(index), item=str(index), operation='delete' if index % 2 else 'update',
+                reply = self.linked(str(index), request=str(index), operation='delete' if index % 2 else 'update',
                                     **original)
                 self.assertEqual(self.reply(reply, **{**original, **changes})['ask'], 'confirmation')
                 self.assertNotIn('fields', self.reply(reply, **original))
-                self.assertNotIn('fields', self.run_item('confirm', item=str(index)))
+                self.assertNotIn('fields', self.run_item('confirm', request=str(index)))
 
     def test_reply_rechecks_occurrence_marker_and_color_on_target_and_conflicts(self):
         source = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'],
@@ -1199,7 +1313,7 @@ class CalendarTest(unittest.TestCase):
                 with self.subTest(kind=kind, index=index):
                     key = f'{kind}-{index}'
                     original = dict(event=source, conflicts=[dict(source, id='two')])
-                    reply = self.linked(key, item=key, scope='occurrence', **original)
+                    reply = self.linked(key, request=key, scope='occurrence', **original)
                     changes = dict(event=event) if kind == 'target' else dict(conflicts=[dict(event, id='two')])
                     self.assertEqual(self.reply(reply, **{**original, **changes}), {'ask': 'confirmation'})
                     self.assertNotIn('fields', self.reply(reply, **original))

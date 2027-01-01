@@ -1,6 +1,7 @@
 import {test, expect} from 'bun:test';
 import {deliver, nativeOutbound, type Part, type DeliveryIO} from './outbound';
 import type {Access, Origin, Result} from './contracts';
+import {Providers} from './providers';
 
 const origin:Origin = {account:'fixture',forum:'-1001234567',topic:'34',actor:'123',message:'101',update:'47',epoch:7};
 const text:Part = {kind:'text',text:'Привет'};
@@ -19,6 +20,190 @@ function fixture() {
   };
   return {grant,route,calls,receipts,io};
 }
+
+async function telegramReplies(...texts:string[]) {
+  const {grant,io} = fixture();
+  const requests:{method:string;body:{text:string}}[] = [];
+  const provider = new Providers({
+    account:grant.account,forum:grant.forum,pair:[...grant.pair],bot:grant.bot,
+    terms:{tea:'чай'},topics:{general:'General'},watchRules:[],
+  },{
+    telegram:'789:fixture',service:'https://127.0.0.1:8443',token:'a'.repeat(64),
+    voice:'fixture',ca:'-----BEGIN CERTIFICATE-----',
+  },async(url,options)=>{
+    requests.push({method:String(url).split('/').pop()!,body:JSON.parse(String(options?.body))});
+    return Response.json({ok:true,result:{chat:{id:Number(origin.forum)},message_thread_id:34,message_id:100+requests.length}});
+  });
+  io.send = (target,part)=>provider.send(target,part);
+  const claimed:Part[] = [], submitted:Part[] = [];
+  const {claim,submit} = io;
+  io.claim = async(...args)=>{claimed[args[1]]=structuredClone(args[2]);return claim(...args);};
+  io.submit = async(...args)=>{submitted[args[1]]=structuredClone(args[2]);return submit(...args);};
+  const parts = texts.map(text=>({kind:'text' as const,text}));
+  expect(await deliver(origin,parts,io)).toMatchObject({status:'ok',data:{sent:texts.length}});
+  expect(parts.map(part=>part.text)).toEqual(texts);
+  const replies = requests.map(({body})=>body.text);
+  expect(replies).toHaveLength(texts.length);
+  expect(requests).toEqual(replies.map(text=>({method:'sendMessage',body:{chat_id:origin.forum,message_thread_id:34,text}})));
+  expect(claimed).toEqual(replies.map(text=>({kind:'text',text})));
+  expect(submitted).toEqual(claimed);
+  return replies;
+}
+
+test.each(['|---|---:|','---|---:'])('Telegram trip summary with %s keeps every contribution and separates the surrounding paragraphs',async separator=>{
+  const reply = [
+    'Поездка в Казань','',
+    '| Участник | Личный вклад |',separator,
+    '| Анна | 12 345,67 ₽ |','| Иван | 0 ₽ |','| Общие расходы | 12 345,67 ₽ |',
+    'Дальше — билеты | отели.',
+  ].join('\n');
+  expect(await telegramReplies(reply)).toEqual([[
+    'Поездка в Казань','',
+    'Участник — Личный вклад','Анна — 12 345,67 ₽','Иван — 0 ₽','Общие расходы — 12 345,67 ₽',
+    '','Дальше — билеты | отели.',
+  ].join('\n')]);
+});
+
+test('wider tables without outer pipes label every field and separate rows and adjacent prose',async()=>{
+  const reply = [
+    'Бронирования',
+    'Пассажир | Маршрут | Цена',':--- | :---: | ---:',
+    'Александра Константиновна Смирнова | Томск \\| Москва | 1 234 567,89 ₽',
+    'Иван | Ереван | 75,00 €',
+    'Проверить даты.',
+  ].join('\n');
+  expect(await telegramReplies(reply)).toEqual([[
+    'Бронирования','',
+    'Пассажир: Александра Константиновна Смирнова','Маршрут: Томск | Москва','Цена: 1 234 567,89 ₽','',
+    'Пассажир: Иван','Маршрут: Ереван','Цена: 75,00 €','',
+    'Проверить даты.',
+  ].join('\n')]);
+});
+
+test('single dashes inside a table remain data under the original headers',async()=>{
+  const reply = '|Кто|Сумма|Валюта|\n|---|---|---|\n|А|1|€|\n|Б|2|₽|\n|-|-|-|\n|В|0|₽|';
+  expect(await telegramReplies(reply)).toEqual([[
+    'Кто: А\nСумма: 1\nВалюта: €','Кто: Б\nСумма: 2\nВалюта: ₽',
+    'Кто: -\nСумма: -\nВалюта: -','Кто: В\nСумма: 0\nВалюта: ₽',
+  ].join('\n\n')]);
+});
+
+test('short opening separators and conventional adjacent tables keep independent headers',async()=>{
+  const reply = 'Кто|Сумма\n-|-\nА|1 €\nГород|Цена\n---|:---:\nТомск|0 ₽';
+  expect(await telegramReplies(reply)).toEqual(['Кто — Сумма\nА — 1 €\n\nГород — Цена\nТомск — 0 ₽']);
+});
+
+test('unframed rows between framed rows stay in the same table',async()=>{
+  const reply = '|Кто|Сумма|Валюта|\n|---|---|---|\n|А|1|€|\n|Б|2|₽|\nВ|0|₽\n|Г|3|₽|';
+  expect(await telegramReplies(reply)).toEqual([[
+    'Кто: А\nСумма: 1\nВалюта: €','Кто: Б\nСумма: 2\nВалюта: ₽',
+    'Кто: В\nСумма: 0\nВалюта: ₽','Кто: Г\nСумма: 3\nВалюта: ₽',
+  ].join('\n\n')]);
+});
+
+test.each(['---|---','--- | ---'])('unframed tables with %s end at a blank line or a change from tight to spaced pipes',async separator=>{
+  const table = `A|B\n${separator}\nx|y\nчай|кофе`;
+  const rendered = 'A — B\nx — y\nчай — кофе';
+  expect(await telegramReplies(table+'\n\nвода|сок',table+'\nвода | сок')).toEqual([
+    rendered+'\n\nвода|сок',rendered+'\n\nвода | сок',
+  ]);
+});
+
+const delimiters = ['|',' |','| ',' | '];
+test.each(delimiters)('only trailing unframed changes in padding after "1%s2" can be prose',async pipe=>{
+  const table = ['A | B','--- | ---','1'+pipe+'2'].join('\n');
+  const prose = delimiters.filter(other=>other!==pipe).map(other=>'Дальше — билеты'+other+'отели.');
+  expect(await telegramReplies(...prose.map(line=>table+'\n'+line))).toEqual(
+    prose.map(line=>'A — B\n1 — 2\n\n'+line));
+  expect(await telegramReplies(table+'\n3 | 4\n5'+pipe+'6',table+'\n|7|8|\n| 9 | 0 |')).toEqual([
+    'A — B\n1 — 2\n3 — 4\n5 — 6','A — B\n1 — 2\n7 — 8\n9 — 0',
+  ]);
+});
+
+test('escaped pipes are cell contents when detecting framing and delimiter padding',async()=>{
+  expect(await telegramReplies(
+    '|A|B\n|---|---\n|1|\\|\n|2|3',
+    '|A|B\n|---|---\n|1|\\|\n2|3',
+    'A|B\n---|---\n1\\| a|2\n3|4\nбилеты |отели',
+    'A|B\n---|---\n1|2\n3\\| a|4\nбилеты | отели\\|',
+  )).toEqual([
+    'A — B\n1 — |\n2 — 3',
+    'A — B\n1 — |\n2 — 3',
+    'A — B\n1| a — 2\n3 — 4\n\nбилеты |отели',
+    'A — B\n1 — 2\n3| a — 4\n\nбилеты | отели\\|',
+  ]);
+});
+
+test('either outer pipe keeps a row with different padding in the table',async()=>{
+  expect(await telegramReplies('|A|B\n|---|---\n|1|\\|\n|2 | 3','A|B|\n---|---|\n1|2|\n3 | 4|')).toEqual([
+    'A — B\n1 — |\n2 — 3','A — B\n1 — 2\n3 — 4',
+  ]);
+});
+
+test('empty cells remain in the table even when adjacent pipes change spacing',async()=>{
+  expect(await telegramReplies('A | B | C\n--- | --- | ---\n1 | 2 | 3\n4||5')).toEqual([
+    'A: 1\nB: 2\nC: 3\n\nA: 4\nB: \nC: 5',
+  ]);
+});
+
+test.each(['---|---:','|---|---:|','--- | ---:'])('first data row sets the table boundary with mixed framing and %s',async separator=>{
+  const framed = `Кто|Вклад\n${separator}\n|Анна|1 ₽|`;
+  const tight = `|Кто|Вклад|\n${separator}\nАнна|1 ₽`;
+  const prose = 'Дальше — билеты | отели.';
+  const rendered = 'Кто — Вклад\nАнна — 1 ₽';
+  expect(await telegramReplies(
+    framed+'\n'+prose, tight+'\n'+prose,
+    framed+'\nИван | 0 ₽\n|Итого|1 ₽|\n'+prose, tight+'\n\nбилеты|отели',
+  )).toEqual([
+    rendered+'\n\n'+prose, rendered+'\n\n'+prose,
+    rendered+'\nИван — 0 ₽\nИтого — 1 ₽\n\n'+prose, rendered+'\n\nбилеты|отели',
+  ]);
+});
+
+test('inline backticks and longer fenced examples leave following tables available for formatting',async()=>{
+  const table = 'A|B\n---|---\n1|2';
+  const inline = '```Сводка```';
+  const fenced = '````md\n```\n'+table+'\n````';
+  expect(await telegramReplies(inline+'\n\n'+table,fenced+'\n\n'+table)).toEqual([
+    inline+'\n\nA — B\n1 — 2',fenced+'\n\nA — B\n1 — 2',
+  ]);
+});
+
+test('ordinary pipes, incomplete tables and fenced examples stay verbatim',async()=>{
+  const example = '| A | B |\n|---|---|\n| 1 | 2 |';
+  const unchanged = [
+    '  чай | кофе\nвода | сок  ', 'A | B\n---|---', 'A | B\n---|---|---\n1 | 2',
+    '```md\n'+example+'\n```', '~~~\n'+example+'\n~~~',
+  ];
+  expect(await telegramReplies(...unchanged)).toEqual(unchanged);
+});
+
+test('repeated labels that would overflow Telegram compact into one intact part in a full batch',async()=>{
+  const header = ['Passenger','Currency','Contribution'];
+  const rows = Array.from({length:100},(_,i)=>['Passenger'+i,'USD',i+',00']);
+  const table = [header.join('|'),'---|---|---',...rows.map(row=>row.join('|'))].join('\n');
+  const rest = Array.from({length:15},(_,i)=>'Next '+i);
+  const [compact,...following] = await telegramReplies(table,...rest);
+  expect(following).toEqual(rest);
+  expect(compact.length).toBeLessThanOrEqual(4096);
+  expect(compact).not.toMatch(/\||---/);
+  // Allow different compact separators while checking every value and its column order.
+  expect(compact.split('\n').map(line=>line.match(/[\w,]+/g))).toEqual([header,...rows]);
+});
+
+test('table formatting cannot bypass input limits or alter jobs and questions',async()=>{
+  const table:Part = {kind:'text',text:'A|B\n---|---\n1|2'};
+  const job = {scope:{account:origin.account,forum:origin.forum},job:'digest',revision:2,occurrence:1234,epoch:7};
+  for (const [source,slot] of [[job,'part'],[origin,'question']] as const) {
+    const {io,calls} = fixture();
+    expect((await deliver(source,[table],io,slot)).status).toBe('ok');
+    expect(calls).toMatchObject([{part:table}]);
+  }
+  const {io,calls} = fixture();
+  expect((await deliver(origin,[{kind:'text',text:table.text.padEnd(4097,'x')}],io)).status).toBe('denied');
+  expect((await deliver(origin,Array(17).fill(table),io)).status).toBe('denied');
+  expect(calls).toHaveLength(0);
+});
 
 test('pause after enqueue, deleted source, stale epoch and closed topic stop output', async () => {
   for (const change of [{membershipPaused:true},{ownerPaused:true},{epoch:8},{verified:false},{pair:['456','999']}]) {

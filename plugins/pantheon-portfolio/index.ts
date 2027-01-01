@@ -66,6 +66,280 @@ const blocked: { handled: true; text?: string } = { handled: true };
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object";
 const route = "agent:zeus:main";
 
+// Match deploy/telegram-boundary.mjs before any private report processing.
+// Only resolves ambiguous spaces. Unregistered slash commands are still commands.
+// Pinned getChatCommands().textAliases plus the retired Pantheon commands.
+const commandAliases = new Set(`
+  /help /commands /tools /skill /dashboard /learn /loop /status /goal /diagnostics /login /openclaw
+  /allowlist /approve /context /btw /side /fork /export-session /export /export-trajectory /trajectory
+  /tts /whoami /id /session /subagents /acp /agents /steer /tell /followup /config /mcp /plugins /plugin
+  /debug /usage /stop /restart /update /activation /send /reset /new /name /compact /think /thinking
+  /t /verbose /v /trace /fast /reasoning /reason /elevated /elev /exec /model /models /queue /bash
+  /limits /subscriptions /portfolio
+`.trim().split(/\s+/));
+
+type MentionApi = Pick<OpenClawPluginApi, "config" | "runtime">;
+
+function groupMentions(message: Record<string, unknown>, accountId: string, api: MentionApi): RegExp[] {
+  const { chat } = message;
+  if (!object(chat) || (chat.type !== "group" && chat.type !== "supergroup")) return [];
+  const cfg = api.config;
+  const { routing, mentions } = api.runtime.channel;
+  const id = String(chat.id);
+  const forum = chat.is_forum === true || (chat.type === "supergroup" && message.is_topic_message === true);
+  const topic = forum ? String(message.message_thread_id ?? 1) : undefined;
+  const route = routing.resolveAgentRoute({
+    cfg, channel: "telegram", accountId,
+    peer: { kind: "group", id: topic ? `${id}:topic:${topic}` : id },
+    parentPeer: topic ? { kind: "group", id } : undefined,
+  });
+  // Telegram applies a configured topic agent after resolving the peer binding.
+  let agentId = route.agentId;
+  if (topic) {
+    const telegram = cfg.channels?.telegram;
+    const accounts = telegram?.accounts ?? {};
+    const account = Object.keys(accounts).find((key) => key.toLowerCase() === accountId.toLowerCase());
+    const local = account ? accounts[account]?.groups : undefined;
+    // On a single account an empty groups map inherits the channel defaults.
+    const groups = local && (Object.keys(local).length || Object.keys(accounts).length > 1) ? local : telegram?.groups;
+    const topics = (groups?.[id] ?? groups?.["*"])?.topics;
+    agentId = (topics?.[topic]?.agentId ?? topics?.["*"]?.agentId)?.trim() || agentId;
+  }
+  // Match stripMentions, which uses the routed agent's patterns independently
+  // of the provider's mention admission policy. Only wrap SDK-validated regexes.
+  return mentions.buildMentionRegexes(cfg, agentId).map((pattern) =>
+    new RegExp(`(?:${pattern.source})(?:!(?=\\s|$))?`, pattern.global ? pattern.flags : pattern.flags + "g"));
+}
+
+function commandText(text: unknown, entities: unknown, check: typeof startsWithCommand) {
+  if (typeof text !== "string") return false;
+  if (!Array.isArray(entities)) return check(text);
+
+  // Mark range boundaries in UTF-16 units, then mask the union in one pass.
+  // Overlapping or out-of-order mentions must not change later offsets.
+  let edges;
+  const commands = new Set<number>();
+  for (const e of entities) {
+    if (e?.type !== "mention" && e?.type !== "text_mention" && e?.type !== "bot_command") continue;
+    const { offset, length } = e;
+    if (!Number.isInteger(offset) || !Number.isInteger(length) ||
+        offset < 0 || length <= 0 || offset + length > text.length) continue;
+    if (e.type === "bot_command") {
+      commands.add(offset);
+      continue;
+    }
+    edges ??= new Int32Array(text.length + 1);
+    edges[offset]++;
+    edges[offset + length]--;
+  }
+  const explicit = (offset: number) => commands.has(offset);
+  if (check(text, text, explicit)) return true;
+  if (!edges) return false;
+  const units = text.split("");
+  for (let i = 0, depth = 0; i < units.length; i++) {
+    depth += edges[i];
+    if (depth) units[i] = " ";
+  }
+  return check(units.join(""), text, explicit);
+}
+
+// Keep ECMAScript whitespace (including U+FEFF) as a command delimiter.
+const ignoredFormats = /(?!\s)\p{Cf}/gu;
+// Quotes, opening brackets and backticks can start a path after an address.
+// A period attached to the address itself still separates a command.
+const relativeDots = /(?:^|[\s\p{Quotation_Mark}\p{Ps}<`])\.{1,2}$/u;
+
+// Match literal names (including ZWJ) before retrying without format controls.
+// Remove only controls still present after masking, keeping both views aligned.
+function checkMentionForms(text: string, raw: string, explicit: ((offset: number) => boolean) | undefined,
+  check: typeof startsWithCommand) {
+  // Some configured nicknames require trailing whitespace. Retry their
+  // delimiters as spaces without moving the command or changing its arguments.
+  const match: typeof startsWithCommand = (input, source = input, commandAt) => {
+    if (check(input, source, commandAt)) return true;
+    const lead = input.slice(0, input.indexOf("/"));
+    // Fold only trailing delimiters. Keep punctuation inside literal names
+    // and don't turn a separate ./ or ../ into a command prefix.
+    if (relativeDots.test(lead)) return false;
+    let suffix;
+    const delimiters = /[\p{L}\p{M}\p{N}_\p{So}]((?:(?![@_~\\])[\s\p{P}\p{S}\uFE0E\uFE0F])+)/gu;
+    for (const run of lead.matchAll(delimiters)) suffix = run;
+    if (!suffix || suffix.index + suffix[0].length !== lead.length) return false;
+    const spaced = lead.slice(0, -suffix[1].length) + " ".repeat(suffix[1].length);
+    return spaced !== lead && check(spaced + input.slice(lead.length), spaced + source.slice(lead.length), commandAt);
+  };
+  if (match(text, raw, explicit)) return true;
+  const clean = text.replace(ignoredFormats, "");
+  if (clean === text) return false;
+  const source = raw === text ? clean : raw.replace(ignoredFormats,
+    (mark, index) => text.startsWith(mark, index) ? "" : mark);
+  return match(clean, source, explicit && (offset => {
+    // Restore the original UTF-16 slash offset only for ambiguous paths.
+    for (const mark of text.matchAll(ignoredFormats)) {
+      if (mark.index > offset) break;
+      offset += mark[0].length;
+    }
+    return explicit(offset);
+  }));
+}
+
+const pathMarker = /\/|\.[\p{L}\p{M}\p{N}_-]/u;
+function startsWithCommand(text: string, raw = text, explicit?: (offset: number) => boolean, isSkill?: (name: string) => boolean) {
+  // Remove invisible format controls only after applying all UTF-16 ranges.
+  const slash = text.indexOf("/");
+  if (slash < 0) return false;
+  const lead = text.slice(0, slash).replace(ignoredFormats, "").trimStart();
+  if (lead) {
+    // Punctuation alone is not an address. Only allow it after a username
+    // or a mention removed before this slash, never one later in the text.
+    const original = raw === text ? lead : raw.slice(0, slash).replace(ignoredFormats, "");
+    const masked = raw !== text && original.replace(/\s/g, "") !== lead.replace(/\s/g, "");
+    if (!masked && !lead.startsWith("@")) return false;
+    // Test the path boundary before removing the address and its spacing.
+    if (relativeDots.test(original)) return false;
+    const rest = lead.replace(/@[\p{L}\p{M}\p{N}_]+/gu, "");
+    if (/[@\\]|~$|[^\s\p{P}\p{S}\uFE0E\uFE0F]/u.test(rest)) return false;
+  }
+  const view = text.slice(slash).replace(ignoredFormats, "");
+  const prefix = /^(\/[\p{L}\p{M}\p{N}_-]+)(@[\p{L}\p{M}\p{N}_]+)?/u.exec(view);
+  if (!prefix) return false;
+  const tail = view.slice(prefix[0].length);
+  const marker = tail.search(pathMarker);
+  const component = marker < 0 ? null : tail.slice(0, marker);
+  if (component !== null && !/[\s:：]/u.test(component)) return false;
+  if (!/^(?:$|[\s\p{P}\p{S}])/u.test(tail)) return false;
+
+  // /new/file is unbroken, but /new followed by a masked mention and
+  // /file projects to a command with an argument. Prefer that reading.
+  const command = prefix[1].toLowerCase();
+  if (prefix[2] || commandAliases.has(command) || isSkill?.(command.slice(1))) return true;
+  if (raw !== text) {
+    // A mention can also be inside an ordinary path such as /docs@alice/file.
+    const [original] = raw.slice(slash + 1).split(/[\s:：]/u, 1);
+    const visible = text.slice(slash + 1, slash + 1 + original.length);
+    if (pathMarker.test(visible.replace(ignoredFormats, ""))) return !!explicit?.(slash);
+  }
+  if (!component || /[:：]|(?! )\s/u.test(component)) return true;
+  // Before the first path marker, a separate /file, ./file, ../file,
+  // ~/file or .filename is an argument. Symbols can still end a directory.
+  const last = component.slice(component.lastIndexOf(" ") + 1);
+  if (["", ".", "..", "~"].includes(last)) return true;
+
+  // A filename can precede other arguments. Keep a bare -- inside a name
+  // ambiguous, as in /Trip 2026 -- final.pdf.
+  if (/^ +-\S|\s(?:\p{Quotation_Mark}|`|--?[\p{L}\p{N}_]|(?:\.{1,2}|~)[\\/])/u.test(tail)) return true;
+  // Masking @alice in /My Files/@alice/file must not invent a new path.
+  // A later /status can illustrate a command, while /status/file is a path.
+  const source = raw === text ? tail : raw.slice(slash).replace(ignoredFormats, "");
+  // A URI scheme also covers drive letters. Backslashes can root a path
+  // on the current drive or a network share.
+  if (/\s(?:[a-z][a-z0-9+.-]*:\S|\\(?=\S|$))/i.test(source)) return true;
+  for (const [, token] of source.matchAll(/\s(\/\S*)/gu)) {
+    const alias = /^\/[\p{L}\p{M}\p{N}_-]+/u.exec(token);
+    if (!alias || pathMarker.test(token.slice(1))) return true;
+    const name = alias[0].toLowerCase();
+    if (!commandAliases.has(name) && !isSkill?.(name.slice(1))) return true;
+  }
+  return !!explicit?.(slash);
+}
+
+// The standalone webhook cannot import the gateway's getTelegramTextParts.
+// Follow its reading order. Inline runs concatenate, while blocks and captions
+// are separated by whitespace. Do not scan metadata or individual runs.
+function richText(rich: unknown, maskMentions: boolean, maskCommands = false) {
+  function record(value: unknown) {
+    if (!object(value)) throw Error("Invalid rich message");
+    return value;
+  }
+  function rows(value: unknown, render: (item: Record<string, unknown>) => string): string {
+    if (!Array.isArray(value)) throw Error("Invalid rich message");
+    return value.map((item) => render(record(item))).join("\n");
+  }
+  function inline(value: unknown): string {
+    if (value === undefined) return "";
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value.map(inline).join("");
+    const run = record(value);
+    switch (run.type) {
+      case "anchor": return "";
+      case "button": return inline(record(run.button).text);
+      case "custom_emoji": return inline(run.alternative_text);
+      case "mathematical_expression": return inline(run.expression);
+      case "bot_command": {
+        const text = inline(run.text);
+        return maskCommands ? text.replaceAll("/", "#") : text;
+      }
+      case "text_mention": {
+        const text = inline(run.text);
+        return maskMentions ? " ".repeat(text.length) : text;
+      }
+    }
+    return inline(run.text);
+  }
+  function caption(value: unknown): string {
+    if (!value) return "";
+    const { text, credit } = record(value);
+    return [inline(text), inline(credit)].join("\n");
+  }
+  function block(b: Record<string, unknown>): string {
+    switch (b.type) {
+      case "paragraph": case "heading": case "pre": case "footer": case "thinking":
+        return inline(b.text);
+      case "expandable_blockquote":
+        return "blocks" in b ? [rows(b.blocks, block), inline(b.credit)].join("\n") : caption(b);
+      case "pullquote": return caption(b);
+      case "mathematical_expression": return inline(b.expression);
+      case "blockquote": return [inline(b.credit), rows(b.blocks, block)].join("\n");
+      case "collage": case "slideshow": return [caption(b.caption), rows(b.blocks, block)].join("\n");
+      case "details": return [inline(b.summary), rows(b.blocks, block)].join("\n");
+      case "list": return rows(b.items, (item) => [inline(item.label), rows(item.blocks, block)].join("\n"));
+      case "table": {
+        if (!Array.isArray(b.cells)) throw Error("Invalid rich message");
+        return [inline(b.caption), ...b.cells.map((row) => rows(row, (cell) => inline(cell.text)))].join("\n");
+      }
+      case "animation": case "audio": case "document": case "map": case "photo": case "video": case "voice_note":
+        return caption(b.caption);
+      case "buttons": return rows(b.buttons, (button) => inline(button.text));
+      default: return "";
+    }
+  }
+  return rows(record(rich).blocks, block);
+}
+
+function hasCommand(message: unknown, accountId: string, api?: MentionApi, isSkill?: (name: string) => boolean) {
+  if (!object(message)) return false;
+  let mentions: RegExp[] | undefined;
+  const check: typeof startsWithCommand = (text, raw = text, explicit) => {
+    if (startsWithCommand(text, raw, explicit, isSkill)) return true;
+    if (!api || !text.includes("/")) return false;
+    const patterns = mentions ??= groupMentions(message, accountId, api);
+    if (!patterns.length) return false;
+    return checkMentionForms(text, raw, explicit, (input, source, commandAt) => {
+      // Trim before anchored patterns and keep UTF-16 offsets for bot_command.
+      let projected = input.trimStart();
+      for (const pattern of patterns) {
+        projected = projected.replace(pattern, (match) =>
+          /\s!$/.test(match) ? " ".repeat(match.length - 1) + "!" : " ".repeat(match.length));
+      }
+      projected = projected.padStart(input.length);
+      return projected !== input && startsWithCommand(projected, source, commandAt, isSkill);
+    });
+  };
+  if (commandText(message.text, message.entities, check) ||
+      commandText(message.caption, message.caption_entities, check)) return true;
+  if (!message.rich_message) return false;
+  try {
+    const text = richText(message.rich_message, false);
+    const explicit = (offset: number) => richText(message.rich_message, false, true)[offset] !== "/";
+    if (check(text, text, explicit)) return true;
+    const projected = richText(message.rich_message, true);
+    return projected !== text && check(projected, text, explicit);
+  } catch {
+    // Discard malformed rich bodies before any private processing or relay.
+    return true;
+  }
+}
+
 export function privateRetryLedger(directory: string): RetryLedger {
   const marker = (key: string) => {
     if (!/^-?\d+\.-?\d+$/.test(key)) throw Error("Invalid retry key");
@@ -311,7 +585,13 @@ async function relay(body: string, secret: string) {
 }
 
 // Runs ahead of Telegram's durable ingress on the pinned OpenClaw release.
-export function webhook(reports: OwnerReports, accountId: string, secret: () => string, forward: Relay = relay) {
+export function webhook(
+  reports: OwnerReports, accountId: string, secret: () => string, forward: Relay = relay, api?: MentionApi,
+) {
+  // The staged gateway caches a name-only predicate for its configured agents.
+  const commands = api?.runtime?.channel?.commands;
+  const lookup = commands && "telegramSkillLookup" in commands && commands.telegramSkillLookup;
+  const isSkill = typeof lookup === "function" && api ? lookup(api.config) : undefined;
   return async (req: IncomingMessage, res: ServerResponse) => {
     const finish = (status: number) => {
       res.statusCode = status;
@@ -338,6 +618,16 @@ export function webhook(reports: OwnerReports, accountId: string, secret: () => 
       const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       if (!object(input) || typeof input.update_id !== "number" || !Number.isSafeInteger(input.update_id))
         return finish(400);
+      // Drop commands before a report can reserve the update or hide its text behind a placeholder.
+      const messages = [
+        input.message,
+        input.edited_message,
+        input.channel_post,
+        input.edited_channel_post,
+        input.business_message,
+        input.edited_business_message,
+      ];
+      if (messages.some((message) => hasCommand(message, accountId, api, isSkill))) return finish(200);
       const safe = reports.ingress(input, { accountId, channelId: "telegram" });
       if (object(safe.message) && safe.message.text === placeholder + "denied") return finish(200);
       const status = await forward(JSON.stringify(safe), key);
@@ -376,7 +666,7 @@ export default {
         path: "/portfolio/telegram/" + id,
         auth: "plugin",
         match: "exact",
-        handler: webhook(reports, id, () => secret(id)),
+        handler: webhook(reports, id, () => secret(id), relay, api),
       });
     }
     api.on("before_dispatch", (event, ctx) => reports.dispatch(event, ctx), { priority: 10000 });

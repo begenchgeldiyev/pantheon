@@ -32,7 +32,7 @@ function selector(input: string) {
 export function parseLimits(text: string): LimitsQuery | undefined {
   if (text.length > 256) return;
   const input = text.trim().replace(/[.!?]+$/, '').replace(/[ \t]+/g, ' ').trim();
-  if (/^(?:лимиты|лиммиты|лимиьы|лимиы|kbvbns|\/limits|покажи лимиты|какие у меня лимиты)$/iu.test(input))
+  if (/^(?:лимиты|лиммиты|лимиьы|лимиы|kbvbns|покажи лимиты|какие у меня лимиты)$/iu.test(input))
     return { kind: 'all' };
   const check = input.match(/^(?:цифра выглядит неверно,? )?перепроверь (?:только (?:подписку )?|подписку |лимиты у (?:подписки )?)(.+)$/iu);
   if (check) {

@@ -29,6 +29,7 @@ deploy/**
 !deploy/agent-profiles.mjs
 !deploy/photo-context.mjs
 !deploy/telegram-boundary.mjs
+!deploy/telegram-menu.mjs
 !deploy/telegram-reactions.mjs
 !deploy/hestia-runtime.mjs
 !deploy/zeus-research.mjs

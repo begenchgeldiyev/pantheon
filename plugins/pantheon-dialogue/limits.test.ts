@@ -98,7 +98,7 @@ for (const controls of [false, true]) {
   test(`${path}: one fixed read per request, scoped follow-ups and distinct Tomsk dates across midnight`, async () => {
     const f = fixture(controls);
     f.supply(report({ name: 'А', periods: [week, { period: 'День', remaining: 18 }], resets: 2 }, other));
-    for (const query of ['Лимиты', 'Лиммиты', '/limits', overview]) {
+    for (const query of ['Лимиты', 'Лиммиты', 'Покажи лимиты', overview]) {
       const reply = await f.ask(query);
       expect(reply).toContain('72%');
       expect(reply).toContain('18%');
@@ -403,6 +403,13 @@ for (const controls of [false, true]) {
     for (const query of ['Перепроверь только «А+Позвони»', 'Недельный лимит у "А+Позвони"'])
       expect(await f.ask(query)).toContain('72%');
     f.expectReads(2);
+  });
+
+  test(`${path}: retired slash commands bypass the limits helper`, async () => {
+    const f = fixture(controls);
+    for (const text of ['/limits', '/limits@ZeusBot', ' /LIMITS! ', '/limits@ZeusBot Лимиты'])
+      expect(await f.dispatch(f.inbound(text), ctx), text).toBeUndefined();
+    f.expectReads(0);
   });
 
   test(`${path}: mixed instructions, purchase limits and other conversations bypass the helper`, async () => {

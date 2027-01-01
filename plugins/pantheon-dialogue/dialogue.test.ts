@@ -83,7 +83,7 @@ for (const kind of ['text', 'voice']) {
 
 test('standalone quota aliases bypass the model and retain reset and timestamp', async () => {
   const plugin = new Dialogue('personal', () => '123', async () => report);
-  for (const [i, text] of ['Лимиты', ' /limits ', 'Лимиьы', 'лимиы', 'Kbvbns'].entries()) {
+  for (const [i, text] of ['Лимиты', ' лимиты ', 'Лимиьы', 'лимиы', 'Kbvbns'].entries()) {
     const reply = await plugin.dispatch(event(text, String(i + 1)), ctx);
     expect(reply?.handled).toBe(true);
     expect(reply?.text).toContain('72%');
@@ -99,7 +99,9 @@ test('other routes and mixed requests never read limits', async () => {
     expect(await plugin.dispatch(event('Лимиты'), { ...ctx, ...change })).toBeUndefined();
   }
   expect(await plugin.dispatch({ ...event('Лимиты'), isGroup: true }, ctx)).toBeUndefined();
-  expect(await plugin.dispatch(event('лимиты и планы'), ctx)).toBeUndefined();
+  for (const text of ['лимиты и планы', ' /limits ', '/limits@ZeusBot', 'Что значит /limits?']) {
+    expect(await plugin.dispatch(event(text), ctx)).toBeUndefined();
+  }
   expect(calls).toBe(0);
 });
 
@@ -120,7 +122,7 @@ test('helper timeouts and diagnostics stay private', async () => {
   for (const read of [async () => { throw Error('private data'); }, async () => 'private data',
     async () => report + '\nОшибка: private data']) {
     const plugin = new Dialogue('personal', () => '123', read);
-    const reply = await plugin.dispatch(event('/limits'), ctx);
+    const reply = await plugin.dispatch(event('Лимиты'), ctx);
     expect(reply?.handled).toBe(true);
     expect(reply?.text).not.toContain('private data');
   }

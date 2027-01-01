@@ -39,7 +39,8 @@ registerHooks({load(url, context, next) {
     return {...result,source};
   }
   const expose = {
-    'transport-status-BFEwY-mj.mjs':'createTelegramCallbackRouter',
+    'pantheon-telegram-boundary.mjs':'commandAliases',
+    'transport-status-BFEwY-mj.mjs':'createTelegramCallbackRouter, registerTelegramNativeCommands, createTelegramIngressMonitor',
     'agent-turn-service-BScNfuRP.mjs':'prepareAgentContentPhase',
   }[url.split('/').at(-1)];
   return expose ? {...result, source:`${result.source}\nexport {${expose}};`} : result;
@@ -109,6 +110,362 @@ test('pre-buffer admission: neither polling nor webhook stores denied media; a p
     {...denied, update_id:45}].map(u => [accountId, u]));
 });
 
+test('Telegram startup only clears menus, even with native, skill and custom commands enabled', async t => {
+  const {registerTelegramNativeCommands:register}=await load('transport-status-BFEwY-mj');
+  const {r:setRuntime,t:getRuntime}=await load('runtime-f0I8QO6W');
+  const previous=getRuntime();
+  t.after(()=>setRuntime(previous));
+  for(const [enabled,botInfo,token,expected] of [[true,{id:456},'789:fixture','456'],
+    [false,undefined,'789:fixture','789'],[true,undefined,'invalid',undefined]]){
+    const lookups=[],deleted=[],errors=[],registered=[];
+    const ready=Promise.withResolvers();
+    setRuntime({state:{openKeyedStore:()=>({lookup:async id=>{
+      lookups.push(id);
+      return {version:1,languageCodes:['ru']};
+    }})}});
+    const bot={command:assert.fail,api:{setMyCommands:async options=>registered.push(options),deleteMyCommands:async options=>{
+      deleted.push(options);
+      if(deleted.length===(expected?8:4))ready.resolve();
+      return true;
+    }}};
+    const result=await register({bot,accountId,opts:{botInfo,token},runtime:{error:e=>errors.push(e)},
+      cfg:{},telegramCfg:{customCommands:[{command:'fixture',description:'test'}]},
+      nativeEnabled:enabled,nativeSkillsEnabled:enabled});
+    assert.deepEqual(result,{nativeCommandNames:new Map()});
+    await ready.promise;
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(registered,[]);
+    assert.equal(lookups[0],expected);
+    assert.deepEqual(deleted.filter(x=>x.language_code===(expected?'ru':undefined)).map(x=>x.scope.type).sort(),
+      ['all_chat_administrators','all_group_chats','all_private_chats','default']);
+    assert.doesNotMatch(errors.join(' '),/456|789|fixture/);
+  }
+});
+
+test('space-containing paths defer to the pinned text aliases and retired commands', async () => {
+  const {t:getChatCommands}=await load('commands-registry.data-DNuR6PSL');
+  const {commandAliases,telegramCommandMessage}=await load('pantheon-telegram-boundary');
+  const expected=new Set([...getChatCommands().flatMap(c=>c.textAliases),'/limits','/subscriptions','/portfolio']);
+  assert.deepEqual(commandAliases,expected);
+  for(const alias of expected) {
+    assert.ok(telegramCommandMessage({message:{text:alias.toUpperCase()+' file.txt'}}),alias);
+    assert.ok(!telegramCommandMessage({message:{text:alias+'/file.txt'}}),alias);
+  }
+});
+
+const staleButtons=['commands_page_2:zeus','commands_page_noop','tgcmd:/login','/new','mdl_prov','mdl_sel_openai/model'];
+const abortCommands=['/stop…','/stop@fixture_bot…',' /STOP@fixture_bot！？','/stop，；。”)]','/stop`'];
+const rich=(...blocks)=>({text:undefined,rich_message:{blocks}});
+const paragraph=text=>({type:'paragraph',text});
+const richCommand=text=>rich(paragraph({type:'bot_command',text,bot_command:text}));
+const zeusMention={type:'text_mention',offset:0,length:4,user:{id:456,is_bot:true,first_name:'Zeus'}};
+const twoMentions=[{type:'mention',offset:0,length:6},{type:'mention',offset:7,length:12}];
+const unicodeCommands=['/помощь','/лимиты@имя_бота','/статус@имя_бота, статистика сайта','/हिंदी-२'];
+const formats=['\u200b','\u200e','\u2060'];
+const formatCommands=formats.flatMap(mark=>[mark+'/status','/st'+mark+'atus file.txt','/status'+mark+', статистика сайта']);
+const bomCommands=['/new\ufeff/tmp','/reset\ufeff/var/log','/status\ufeff/tmp, статистика сайта'];
+const argumentCommands=[
+  ...['/копировать a.txt /tmp/b.txt','/unknown-name copy a.txt ./b.txt',
+    '/копировать a.txt C:/Temp/b.txt','/копировать a.txt C:\\Temp\\b.txt','/копировать a.txt \\\\server\\share\\b.txt',
+    '/выгрузить a.txt https://example.org/b',
+    '/копировать a.txt .\\b.txt','/копировать a.txt ..\\b.txt','/копировать a.txt \\b.txt',
+    '/выгрузить a.txt file:/tmp/b.txt','/выгрузить a.txt mailto:admin@example.org',
+    '/unknown-name get «report.pdf»','/unknown-name get “report.pdf”']
+    .flatMap(text=>[text,text+', статистика сайта']),
+  '@fixture_bot: /portfolio статистика сайта',
+  '/unknown-name get "report.pdf"','/unknown-name get "report.pdf", статистика сайта',
+  "/unknown-name get 'relative/file.txt'",'/unknown-name get --path=report.pdf','/unknown-name get -f report.pdf'];
+const mentionArguments=[['/new','/tmp'],['/new','.pdf'],['/reset','/var/log'],['/n\u200bew','/tmp']];
+const richArguments=[
+  ...argumentCommands.map(text=>rich(paragraph(text))),
+  ...mentionArguments.map(([name,arg])=>rich(paragraph([name,{type:'text_mention',text:'Анна'},arg]))),
+  ...formatCommands.map(text=>rich(paragraph(text))),
+  ...bomCommands.flatMap(text=>[rich(paragraph(text)),rich(paragraph([{type:'text_mention',text:'Zeus'},' '+text]))]),
+  rich(paragraph([{type:'bot_command',text:'/custom',bot_command:'/custom'},' file.txt'])),
+];
+const spacedPaths=['/Program Files/Docs/report.pdf','/Program\\ Files/Docs/report.pdf','/Мои документы/отчёт.pdf',
+  '/Music 🎵/song.mp3','/Music\\ 🎵/song.mp3','/Счета ₽/июнь.pdf',
+  '/Reports (2026)/statement.pdf','/C++ Files/Docs/report.pdf','/Trip [final]/map.png','/Budget (Q1) [draft].pdf'];
+const trailingMentions=['/new','/reset','/stop','/stop.'].map(prefix=>({
+  text:prefix+'Анна',entities:[{...zeusMention,offset:prefix.length}],
+}));
+const addressed=[
+  ...trailingMentions,
+  ...argumentCommands.map(text=>({text,entities:[{type:'code',offset:0,length:text.length}]})),
+  ...argumentCommands.map(text=>({text:'Zeus '+text,entities:[zeusMention]})),
+  ...bomCommands.map(text=>({text:'Zeus '+text,entities:[zeusMention]})),
+  ...mentionArguments.map(([name,arg])=>({text:name+'Анна'+arg,entities:[{...zeusMention,offset:name.length}]})),
+  ...formats.map(mark=>({text:'/status'+mark+', статистика сайта',entities:[{type:'bot_command',offset:0,length:7}]})),
+  {text:'/custom file.txt',entities:[{type:'bot_command',offset:0,length:7}]},
+  {text:'Zeus /stop.Анна',entities:[{...zeusMention,offset:11},zeusMention]},
+  {text:'Zeus /new',entities:[zeusMention]},
+  {text:'Zeus —/reset',entities:[zeusMention]},
+  {text:'@fixture_bot: /reset',entities:[{type:'mention',offset:0,length:12}]},
+  {text:'@alice @fixture_bot /reset',entities:twoMentions},
+  {text:'💬 Зевс /stop@fixture_bot…',entities:[{...zeusMention,length:7}]},
+];
+
+test('polling and webhook ignore commands before shared admission, queue writes and durable callbacks', async t => {
+  const {createTelegramIngressMonitor:monitor}=await load('transport-status-BFEwY-mj');
+  const {F:render}=await load('helpers-CuzSXHEV');
+  const {r:project}=await load('command-source-DRJinArP');
+  for(const {text,entities} of trailingMentions)
+    assert.equal(project(render(text,entities)).trim(),text.slice(0,entities[0].offset));
+  for(const [name,arg] of mentionArguments)
+    assert.equal(project(render(name+'Анна'+arg,[{...zeusMention,offset:name.length}])),name+'    '+arg);
+  const admitted=[],stored=[],durable=[],errors=[];
+  const gate=Symbol.for('pantheon.telegram.admission');
+  globalThis[gate]=async (_,update)=>{admitted.push(update);return true;};
+  t.after(()=>{delete globalThis[gate];});
+  const queue={prune(){},recoverStaleClaims:()=>0,listPending:()=>[],listClaims:()=>[],
+    enqueue(id,payload){stored.push(payload.update);return {kind:'accepted'};}};
+  const cfg={...shared,messages:{groupChat:{mentionPatterns:['^Гестия,?\\s+']}}};
+  const ingress=monitor({queue,accountId,getConfig:()=>cfg,onError:e=>errors.push(e),
+    onDurableAdmission:update=>durable.push(update),dispatch:assert.fail});
+  const dm={...message,chat:{id:123,type:'private'}};
+  let id=60;
+  const button=data=>({update_id:++id,callback_query:{id:String(id),from:dm.from,message:{...dm,text:'/status'},data}});
+  const commands=[...['/new',' /reset','\t/status@имя_бота','/limits','/custom-name:arg','/unknown_7 test',
+    '/approve fixture deny','/help!','@fixture_bot /stop','/status, статистика сайта','/status! статистика сайта',
+    '/STOP@fixture_bot！？\nещё текст']
+    .flatMap(text=>[dm,message].map(msg=>({
+      update_id:++id,message:{...msg,text}}))),
+    ...['message','edited_message','channel_post','edited_channel_post'].map(key=>({
+      update_id:++id,[key]:{...message,text:undefined,caption:'/status',photo:[{file_id:'fixture'}]}})),
+    {update_id:++id,message:{...message,text:'Гестия, /help'}},
+    ...staleButtons.map(button)];
+  const variants=text=>[dm,message].flatMap(msg=>['message','edited_message'].flatMap(key=>[
+    {update_id:++id,[key]:{...msg,text}},
+    {update_id:++id,[key]:{...msg,text:undefined,caption:text,photo:[{file_id:'fixture'}]}},
+  ]));
+  commands.push(...[...abortCommands,...unicodeCommands,...formatCommands,...bomCommands,...argumentCommands,
+    '/status /tmp','/new file.txt','/unknown-name /tmp/file','/status! /lost+found/report.txt','/stop@fixture_bot… /notes[1].txt',
+    '/custom-name:/C++/guide.pdf','/status@имя_бота:notes.txt'].flatMap(variants));
+  const contentVariants=content=>[dm,message].flatMap(msg=>['message','edited_message'].map(key=>({
+    update_id:++id,[key]:{...msg,...content}})));
+  for(const {text,entities} of addressed){
+    commands.push(...contentVariants({text,entities}),
+      ...contentVariants({text:undefined,caption:text,caption_entities:entities,photo:[{file_id:'fixture'}]}));
+  }
+  commands.push(...[
+    ...richArguments,richCommand('/status'),rich(paragraph('/unknown-name')),
+    rich(paragraph(['/',{type:'bold',text:'status'},'@имя_бота, статистика сайта'])),
+    rich({type:'photo',caption:{text:'/stop…'}}),
+    rich({type:'details',blocks:[{type:'slideshow',blocks:[{type:'video',caption:{credit:'/reset'}}]}]}),
+    rich(paragraph([{type:'text_mention',text:'Zeus'},' /new'])),
+    rich(paragraph([{type:'text_mention',text:'Zeus'},'：/new'])),
+    rich(paragraph(['/stop.',{type:'text_mention',text:'Анна'}])),
+    rich(paragraph('/статус@имя_бота, статистика сайта')),
+    {rich_message:{}},
+  ].flatMap(contentVariants));
+  const paths=[...spacedPaths,'@fixture_bot: "../README" существует?','/tmp/a.txt сравни с /tmp/b.txt','/notes.txt поясни «/status»',
+    '/My Report.pdf поясни /stop…','/new/file','/lost+found/report.txt','/C++/guide.pdf','/notes[1].txt','/a,b/README','/draft(2).отчёт'];
+  const pathUpdates=()=>paths.flatMap(variants).concat(spacedPaths.flatMap(text=>{
+    const entities=[{type:'code',offset:0,length:text.length}];
+    return [{text,entities},{text:undefined,caption:text,caption_entities:entities,photo:[{file_id:'fixture'}]},
+      rich(paragraph(text))].flatMap(contentVariants);
+  }));
+  const pollingPaths=pathUpdates().concat([
+    {text:'Zeus поясни /status',entities:[zeusMention]},
+    {text:'Zeus /C++/guide.pdf',entities:[zeusMention]},
+    {text:'/отчёт.Анна.pdf',entities:[{...zeusMention,offset:7}]},
+    {text:'/My Files/@alice/file',entities:[{type:'mention',offset:10,length:6}]},
+    {text:'/docs@alice/file',entities:[{type:'mention',offset:5,length:6}]},
+    rich(paragraph('Лимиты')),rich(paragraph(['Что значит ',{type:'bot_command',text:'/status'}])),
+    rich(paragraph('Пример'),paragraph('/stop')),rich(paragraph(['/C',{type:'bold',text:'++/guide.pdf'}])),
+    rich(paragraph(['/отчёт.',{type:'text_mention',text:'Анна'},'.pdf'])),
+    rich({type:'photo',caption:{text:'/notes[1].txt'}}),
+    rich({type:'details',summary:'https://example.org/help',blocks:[paragraph('/reset')]}),
+  ].flatMap(contentVariants));
+  const ordinary=['Лимиты','поясни /status и /help','спроси /model','@fixture_bot что значит /help?',
+    '/tmp/test.txt','/tmp/name','/file.ext','/stop.txt','https://example.org/help','ссылка https://example.org/status']
+    .flatMap(text=>[dm,message].map(msg=>({update_id:++id,message:{...msg,text}}))).concat(pathUpdates());
+  const buttons=['ph:keep:fixture','tga1:e:o:fixture','/approve fixture deny','tgcmd:/approve fixture allow-once',
+    'tgq1:ask_'+'a'.repeat(32)+':1','confirm:fixture'].map(button);
+  const richButton=button('confirm:rich');
+  richButton.callback_query.message={...dm,...richCommand('/status')};
+  buttons.push(richButton);
+  ingress.start();
+  try {
+    const batch=await ingress.admitBatch([...pollingPaths,...commands,ordinary[0],ordinary[1]]);
+    assert.deepEqual(batch.map(x=>x.kind),[...pollingPaths.map(()=>'durable'),...commands.map(()=>'ignored'),'durable','durable']);
+    for(const update of commands)assert.deepEqual(await ingress.admit(update),{kind:'ignored'});
+    assert.deepEqual(await ingress.admit(commands[0],{facts:{eventId:'cached',laneKey:'fake'}}),{kind:'ignored'});
+    for(const update of [...ordinary.slice(2),...buttons])await ingress.admit(update);
+    await ingress.waitForIdle();
+  } finally {await ingress.stop();}
+  assert.deepEqual(errors,[]);
+  const expected=[...pollingPaths,...ordinary];
+  assert.deepEqual(admitted,expected.filter(update=>(update.message??update.edited_message).chat===chat));
+  assert.deepEqual(stored,[...expected,...buttons]);
+  assert.deepEqual(durable,stored);
+});
+
+const groupConfig={
+  agents:{entries:{zeus:{default:true,identity:{name:'Зевс'}},
+    seneca:{groupChat:{mentionPatterns:['^Сенека,?\\s+','^👩\u200d💻\\s+','^Д-р А\\. Б\\s+']}}}},
+  bindings:[{...binding,agentId:'zeus'},{agentId:'seneca',match:{...binding.match,accountId:'other'}}],
+  channels:{telegram:{commands:{native:false,nativeSkills:false},groupAllowFrom:['123'],
+    groups:{[chat.id]:{topics:{34:{agentId:'seneca'}}}}}},
+};
+const groupCommands=['/help','/status','/status@fixture','/stop','/new','/reset','/limits','/limits@fixture'];
+
+test('polling and webhook use configured group mentions for the routed account and topic',async()=>{
+  const {createTelegramIngressMonitor:monitor}=await load('transport-status-BFEwY-mj');
+  for(const [account,name,other,topic] of [[accountId,'Зевс','Сенека,'],['other','Сенека,','Зевс'],
+    [accountId,'Сенека,','Зевс',{is_topic_message:true,message_thread_id:34}]]){
+    const stored=[],durable=[],errors=[];
+    const queue={prune(){},recoverStaleClaims:()=>0,listPending:()=>[],listClaims:()=>[],
+      enqueue(id,payload){stored.push(payload.update);return {kind:'accepted'};}};
+    const ingress=monitor({queue,accountId:account,getConfig:()=>groupConfig,onError:e=>errors.push(e),
+      onDurableAdmission:update=>durable.push(update),dispatch:assert.fail});
+    let id=800;
+    const update=(content,key='message')=>({update_id:++id,[key]:{...message,...topic,...content}});
+    const variants=text=>['message','edited_message'].flatMap(key=>[
+      {text},{text:undefined,caption:text,photo:[{file_id:'fixture'}]},rich(paragraph(text)),
+    ].map(content=>update(content,key)));
+    const ignored=groupCommands.flatMap(command=>variants(name+' '+command));
+    const splitName=name.slice(0,2)+'\u200b'+name.slice(2);
+    for(const command of ['/new','/status@fixture_bot','/unknown-name'])
+      ignored.push(...variants(splitName+' '+command));
+    if(name==='Зевс') for(const text of ['Зевс, /new',splitName+', /status@fixture_bot','Зевс—/reset',
+      'Зевс 💬️： /help','@fixture_bot: /reset']) ignored.push(...variants(text));
+    if(name==='Сенека,') ignored.push(...variants('👩\u200d💻 /new'),...variants('Се\u200bнека：/help'),
+      ...variants('👩\u200d💻, /new'),...variants('👩\u200d💻. /new'),...variants('Д-р А. Б... /reset'),
+      ...variants('Сенека. /new'),...variants('Се\u200bнека. /status@fixture_bot'),...variants('Сенека... /reset'),
+      ...variants('Сенека .… /new'),...variants('Сенека…./new'),...variants('Сенека. 💬 /new'));
+    const dotted=name.replace(/,$/,'')+'... ';
+    ignored.push(update({text:dotted+'/custom file.txt',entities:[{type:'bot_command',offset:dotted.length,length:7}]}),
+      update(rich(paragraph([dotted,{type:'bot_command',text:'/custom'},' file.txt']))));
+    // Mask a mention containing a surrogate pair and a control before matching
+    // the configured name. The command entity still uses the original offset.
+    const address='💬\u200e '+splitName+'\ufeff\u{e0001}';
+    const entities=[{...zeusMention,length:3},{type:'bot_command',offset:address.length,length:7}];
+    ignored.push(update({text:address+'/custom file.txt',entities}),
+      update({text:undefined,caption:address+'/custom file.txt',caption_entities:entities,photo:[{file_id:'fixture'}]},'edited_message'),
+      update(rich(paragraph([{type:'text_mention',text:'💬\u200e'},' '+splitName+'\ufeff\u{e0001}',
+        {type:'bot_command',text:'/custom'},' file.txt']))),
+      update({text:splitName+' /new\ufeff/tmp'}));
+    ignored.push(update({text:'Анна '+name+' /stop',entities:[zeusMention]}),
+      update({text:name+' /custom file.txt',entities:[{type:'bot_command',offset:name.length+1,length:7}]}),
+      update(rich(paragraph([name+' ',{type:'bot_command',text:'/custom'},' file.txt']))),
+      update(rich(paragraph([{type:'text_mention',text:'Анна'},' '+name+' /reset']))));
+    const ordinary=[name+' поясни /status',name+' /tmp/example.txt',name+' /Music 🎵/song.mp3',
+      ...['./file','../file','«./src»','“../README”','`./src`','(../README)','~/file','.\\file','/tmp/example.txt','поясни /status','/custom file.txt']
+        .flatMap(path=>[name+' '+path,dotted+path]),
+      splitName+' поясни /status',splitName+' /custom file.txt',splitName+' /new/file',
+      splitName+' https://example.org/help',other.slice(0,2)+'\u200b'+other.slice(2)+' /new',
+      name+' https://example.org/help',name+' /custom file.txt','поясни /help',other+' /status'].flatMap(variants);
+    ordinary.push(...['Зевс, «./src» — это каталог?','Зевс, поясни /status','Зевс, /tmp/example.txt','@fixture_bot: /My Report.pdf',
+      '💬 /status','— /new','Анна, /reset'].flatMap(variants));
+    ordinary.push(update({text:address+'/custom file.txt',entities:[entities[0]]}),
+      update({text:name.slice(0,2)+'\ufeff'+name.slice(2)+' /new'}));
+    ordinary.push(update({text:address+'/docs@alice/file',entities:[entities[0],
+      {type:'mention',offset:address.length+5,length:6}]}));
+    ordinary.push(update({text:name+' /docs@alice/file',entities:[{type:'mention',offset:name.length+6,length:6}]}));
+    ordinary.push({update_id:++id,message:{...message,chat:{type:'private',id:123},text:name+' /help'}});
+    ingress.start();
+    try {
+      const batch=[...ignored,...ordinary];
+      const results=await ingress.admitBatch(batch);
+      for(const [i,result] of results.entries())assert.equal(result.kind,i<ignored.length?'ignored':'durable',
+        JSON.stringify(batch[i]));
+      for(const event of [...ignored,...ordinary])
+        assert.equal((await ingress.admit(event)).kind,ignored.includes(event)?'ignored':'durable',JSON.stringify(event));
+      await ingress.waitForIdle();
+    } finally {await ingress.stop();}
+    assert.deepEqual(errors,[]);
+    assert.deepEqual(stored,[...ordinary,...ordinary]);
+    assert.deepEqual(durable,stored);
+  }
+});
+
+test('Telegram restart drops old addressed group commands before superseding ambient work',async t=>{
+  const {createTelegramIngressMonitor:monitor}=await load('transport-status-BFEwY-mj');
+  const {t:createQueue}=await load('ingress-queue-DfM2j_UN');
+  const stateDir=mkdtempSync(join(tmpdir(),'telegram-group-restart-'));
+  t.after(()=>rmSync(stateDir,{recursive:true,force:true}));
+  const open=()=>createQueue({channelId:'telegram',accountId,stateDir});
+  const queue=open(),seen=[],errors=[];
+  const group={...chat,is_forum:false};
+  const rows=[{message:{...message,chat:group,text:'Зевс поясни /status'}},
+    {message_reaction:{chat:group,message_id:21,user:message.from,old_reaction:[],new_reaction:[]}},
+    {message:{...message,chat:group,text:'Зевс, «./src» — это каталог?'}},
+    ...groupCommands.map(command=>({message:{...message,chat:group,text:'Зевс '+command}})),
+    {message:{...message,chat:group,text:'Зе\u200bвс /new'}},
+    {message:{...message,chat:group,text:'Зевс, /new'}},
+    {message:{...message,message_thread_id:34,is_topic_message:true,text:'Сенека... /reset'}},
+    {edited_message:{...message,chat:group,...rich(paragraph('Зе\u200bвс, /status@fixture_bot'))}},
+    {edited_message:{...message,chat:group,text:undefined,caption:'@fixture_bot: /reset'}},
+    ...argumentCommands.map(text=>({message:{...message,chat:group,text}})),
+    {edited_message:{...message,message_thread_id:34,is_topic_message:true,text:undefined,
+      caption:'Се\u200bнека, /status@fixture_bot',photo:[{file_id:'fixture'}]}},
+    {edited_message:{...message,chat:group,...rich(paragraph('Зе\u200bвс /unknown-name'))}},
+    {edited_message:{...message,chat:group,text:undefined,caption:'Зевс /new',photo:[{file_id:'fixture'}]}},
+    {message:{...message,chat:group,...rich(paragraph('Зевс /stop'))}}];
+  for(const [i,event] of rows.entries()){
+    const updateId=100+i;
+    await queue.enqueue(String(updateId).padStart(16,'0'),{version:1,updateId,receivedAt:Date.now(),
+      update:{update_id:updateId,...event}},{laneKey:'telegram:'+group.id});
+  }
+  for(let restart=0;restart<2;restart++){
+    const ingress=monitor({queue:open(),accountId,getConfig:()=>groupConfig,onError:e=>errors.push(e),
+      dispatch:async update=>{seen.push(update.update_id);return {kind:'completed'};}});
+    ingress.start();
+    try {
+      await ingress.waitForIdle();
+      const event={update_id:200+restart,message:{...message,chat:group,text:'Зевс /help'}};
+      assert.deepEqual(await ingress.admit(event),{kind:'ignored'});
+      assert.deepEqual(await ingress.admitBatch([event]),[{kind:'ignored'}]);
+    } finally {await ingress.stop();}
+    assert.deepEqual(errors,[]);
+    assert.deepEqual(seen,[100,101,102]);
+    assert.deepEqual(await queue.listUnsettled(),{pending:[],claims:[]});
+    assert.deepEqual(await queue.listFailed(),[]);
+  }
+});
+
+test('Telegram restart drains old commands without superseding or dispatching ordinary work twice', async t => {
+  const {createTelegramIngressMonitor:monitor}=await load('transport-status-BFEwY-mj');
+  const {t:createQueue}=await load('ingress-queue-DfM2j_UN');
+  const {n:isAbortRequestText}=await load('abort-primitives-DtMeZjin');
+  for(const text of abortCommands)assert.equal(isAbortRequestText(text,{botUsername:'fixture_bot'}),true,text);
+  const stateDir=mkdtempSync(join(tmpdir(),'telegram-restart-'));
+  t.after(()=>rmSync(stateDir,{recursive:true,force:true}));
+  const open=()=>createQueue({channelId:'telegram',accountId,stateDir});
+  const queue=open(),seen=[],errors=[];
+  const cfg={channels:{telegram:{dmPolicy:'allowlist',allowFrom:['123']}}};
+  const dm={...message,chat:{id:123,type:'private'}};
+  const rows=['обычный вопрос',...abortCommands,...unicodeCommands,...bomCommands,...argumentCommands,
+    '/new','/reset','/custom-name:arg'].map(text=>({message:{...dm,text}}));
+  rows.splice(1,0,{message:{...dm,...rich(paragraph('Лимиты'))}},
+    {message:{...dm,text:'/tmp/a.txt сравни с /tmp/b.txt'}});
+  for(const content of richArguments)rows.push({message:{...dm,...content}});
+  for(const text of ['/stop','/new','/reset'])rows.push({message:{...dm,...richCommand(text)}});
+  for(const {text,entities} of addressed){
+    rows.push({message:{...dm,text,entities}},
+      {edited_message:{...dm,text:undefined,caption:text,caption_entities:entities,photo:[{file_id:'fixture'}]}});
+  }
+  rows.push({edited_message:{...dm,...rich({type:'photo',caption:{text:['/st',{type:'bold',text:'op'}]}})}});
+  rows.push({edited_message:{...dm,text:undefined,caption:'/stop@fixture_bot…',photo:[{file_id:'fixture'}]}});
+  rows.push({callback_query:{id:'old',from:dm.from,message:dm,data:'commands_page_2'}});
+  for(const [i,event] of rows.entries()){
+    const updateId=100+i;
+    await queue.enqueue(String(updateId).padStart(16,'0'),{version:1,updateId,receivedAt:Date.now(),
+      update:{update_id:updateId,...event}},{laneKey:'telegram:123'});
+  }
+  for(let restart=0;restart<2;restart++){
+    const ingress=monitor({queue:open(),accountId,getConfig:()=>cfg,onError:e=>errors.push(e),
+      dispatch:async update=>{seen.push(update.update_id);return {kind:'completed'};}});
+    ingress.start();
+    try {await ingress.waitForIdle();} finally {await ingress.stop();}
+    assert.deepEqual(errors,[]);
+    assert.deepEqual(seen,[100,101,102]);
+    assert.deepEqual(await queue.listUnsettled(),{pending:[],claims:[]});
+    assert.deepEqual(await queue.listFailed(),[]);
+  }
+});
+
 test('only an original owner DM button reaches the profile callback', async t => {
   const {createTelegramCallbackRouter} = await load('transport-status-BFEwY-mj');
   const {O: setConfig, t: clear} = await load('runtime-snapshot-CHOx-IX-');
@@ -125,8 +482,9 @@ test('only an original owner DM button reaches the profile callback', async t =>
     runtime:{error:assert.fail}},message:{},authorization:{
       resolveTelegramEventAuthorizationContext:async ({threadSpec}) => ({threadSpec,cfg,storeAllowFrom:[]}),
       authorizeTelegramEventSender:async () => true, isTelegramModelCallbackAuthorized:async () => false}});
-  const click = (id, overrides={}) => router.route({me:{id:999},callbackQuery:{id:`fixture-${id}`,data:'ph:fixture',
+  const click = (id, overrides={}, data='ph:fixture') => router.route({me:{id:999},callbackQuery:{id:`fixture-${id}`,data,
     from:{id,is_bot:false},message:{message_id:55,chat:{type:'private',id:123},from:{id:999},...overrides}}});
+  for(const data of staleButtons)await click(123,{},data);
   await click(321);
   await click(123,{forward_origin:{type:'user'}});
   await click(123,{chat});

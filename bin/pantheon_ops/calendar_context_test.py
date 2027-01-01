@@ -1532,6 +1532,48 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.run_item('resolve', item='mail', event=created)['status'], 'verified')
         self.assertEqual(self.prepare_mail(), {'status': 'verified'})
 
+    def test_skipped_create_keeps_its_dependency_across_prepare_and_stage(self):
+        move = dict(request='msg1', item='move')
+        lunch = dict(item='lunch', operation='create', summary='Обед', **self.window('12:00', '13:00'))
+        skipped = dict(status='skipped', reason='unverified_dependency')
+        for linked in (False, True):
+            for rejected in (False, True):
+                with self.subTest(linked=linked, rejected=rejected):
+                    self.db = self.root / f'dependency-{linked}-{rejected}.sqlite'
+                    write = self.prepare(**move, event=self.book, minutes=60)
+                    if linked:
+                        group = self.run_item('stage', **self.latest, related=move, revision=0, events=[self.book],
+                                              operation='create', summary='Почта', **self.window('15:00', '16:00'))
+                        self.assertEqual(group['write'], move)
+                    evidence = dict(rejected=True) if rejected else dict(error='timeout')
+                    if linked:
+                        self.settle(group, **evidence)
+                    else:
+                        self.run_item('resolve', **move, **evidence)
+                    self.assertEqual(self.run_item('prepare', **lunch, dependsOn='move'), skipped)
+                    self.assertNotIn('fields', self.run_item('prepare', **lunch))
+                    self.assertNotIn('revision', self.run_item('stage', **lunch, events=[]))
+                    self.assertNotIn('fields', self.run_item('advance', related=dict(request='msg1', item='lunch'),
+                                                             revision=1, events=[], approved=True))
+                    other = dict(self.book, id='other')
+                    alternate = self.prepare(item='alternate', event=other, minutes=120)
+                    moved = dict(other, **alternate['fields'])
+                    self.assertEqual(self.run_item('resolve', item='alternate', event=moved)['status'], 'verified')
+                    self.assertNotIn('fields', self.run_item('prepare', **lunch, dependsOn='alternate'))
+                    self.assertNotIn('revision', self.run_item('stage', **lunch, related=move, revision=0,
+                                                               events=[self.book]))
+                    for scope in (dict(owner='other'), dict(calendar='other'), dict(request='other')):
+                        self.assertEqual(self.run_item('prepare', **lunch, **scope)['status'], 'ready')
+                    if not rejected:
+                        event = dict(self.book, **write['fields'])
+                        self.assertEqual(self.run_item('resolve', **move, event=event)['status'], 'verified')
+                    retry = self.run_item('prepare', **lunch, dependsOn='move')
+                    if linked or rejected:
+                        self.assertEqual(retry, skipped)
+                    else:
+                        self.assertEqual(retry['status'], 'ready')
+                        self.assertNotIn('fields', self.run_item('prepare', **lunch, dependsOn='move'))
+
     def test_dependent_create_requires_exact_freed_interval(self):
         for part, minutes, change in [('short', 60, dict(end='2026-12-19T15:30:00+07:00')),
                                       ('early', 60, dict(start='2026-12-19T14:30:00+07:00')),
@@ -1555,6 +1597,8 @@ class CalendarTest(unittest.TestCase):
                 self.assertNotIn('fields', result)
         self.assertEqual(self.prepare(item='b', dependsOn='a'),
                          {'status': 'skipped', 'reason': 'invalid_dependency'})
+        # A missing or malformed reference, or a deletion, never reserves the key.
+        self.assertEqual(self.prepare_mail()['status'], 'ready')
 
     def test_pending_or_rejected_move_never_authorizes_dependent_confirmation(self):
         self.prepare(event=self.reading, minutes=60, ask=True)

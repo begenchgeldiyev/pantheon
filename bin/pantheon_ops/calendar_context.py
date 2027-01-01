@@ -440,7 +440,15 @@ def resolve(db, key, item, now, status, plan):
     return receipt(status, plan)
 
 
-def dependency_error(db, key, item):
+def reserve_intent(db, key, relation, target):
+    """Keep a refused change bound to its original target across retries."""
+    db.execute(f"""INSERT OR IGNORE INTO calendar_intents
+                   SELECT ?,?,?,?,?,request,item FROM operations WHERE {KEY}
+                   AND (? != 'dependsOn' OR json_extract(plan, '$.operation')='update')""",
+               (*key, relation, *target, relation))
+
+
+def dependency_error(db, key, item, *, reserve=False):
     """Check the vacated slot under the same write lock as the new receipt."""
     if item['operation'] != 'create':
         return 'invalid_dependency'
@@ -448,6 +456,8 @@ def dependency_error(db, key, item):
         dependency = (*key[:-1], identifier(item['dependsOn']))
     except ValueError:
         return 'invalid_dependency'
+    if reserve:
+        reserve_intent(db, key, 'dependsOn', dependency)
     verified = db.execute(f"SELECT plan FROM operations WHERE {KEY} AND status='verified'",
                           dependency).fetchone()
     if not verified or db.execute(f'SELECT 1 FROM calendar_links WHERE {KEY}', dependency).fetchone():
@@ -704,11 +714,7 @@ def linked_request(db, key, item, now, existing):
         target = (*key[:2], identifier(ref['request']), identifier(ref['item']))
         if (action == 'stage' and item.get('operation') in ('create', 'update')
                 and type(item.get('revision')) is int and item['revision'] >= 0):
-            # Bind a real reference before any refusal, including a stale or
-            # superseded target. The same turn can reconcile and retry it.
-            db.execute(f"""INSERT OR IGNORE INTO calendar_intents
-                           SELECT ?,?,?,?,?,request,item FROM operations WHERE {KEY}""",
-                       (*key, 'replaces' if replacing else 'related', *target))
+            reserve_intent(db, key, 'replaces' if replacing else 'related', target)
         group, pos = find_group(db, target, inspect=action == 'inspect')
         if not group:
             return UNKNOWN
@@ -911,7 +917,10 @@ def request(db, item, now):
         if row is None and action in ('stage', 'prepare', 'remember'):
             intent = db.execute(f'SELECT relation, target_request, target_item FROM calendar_intents WHERE {KEY}',
                                 key).fetchone()
-            if intent and (action != 'stage' or item.get(intent[0]) != dict(request=intent[1], item=intent[2])):
+            if intent and intent[0] == 'dependsOn':
+                if action != 'prepare' or (key[2], item.get('dependsOn')) != intent[1:]:
+                    return UNKNOWN
+            elif intent and (action != 'stage' or item.get(intent[0]) != dict(request=intent[1], item=intent[2])):
                 return UNKNOWN
         if action in ('stage', 'advance', 'inspect', 'settle'):
             return linked_request(db, key, item, now, row)
@@ -931,7 +940,7 @@ def request(db, item, now):
             if action != 'prepare':
                 return UNKNOWN
             if 'dependsOn' in item:
-                reason = dependency_error(db, key, item)
+                reason = dependency_error(db, key, item, reserve=True)
                 if reason:
                     return {'status': 'skipped', 'reason': reason}
             plan = prepare(db, scope, item)

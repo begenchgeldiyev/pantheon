@@ -188,6 +188,43 @@ class CalendarTest(unittest.TestCase):
         self.resolve_classified('msg1', event, self.work)
         self.classified_fields(self.prepare(request='move', event=event), self.work)
 
+    def test_create_identity_survives_wrong_or_missing_time_until_reconciled(self):
+        self.remember()
+        for item, end in [('wrong', '2026-12-24T11:50:00+07:00'), ('missing', None)]:
+            with self.subTest(item=item):
+                ready = self.run_item('prepare', item=item, override=self.personal, **self.lighthouse)
+                event = dict(self.classified_fields(ready, self.personal), id=item)
+                observed = dict(event, colorId='9', end=end)
+                if end is None:
+                    del observed['end']
+                unknown = dict(status='unknown', lookup=event['extendedProperties']['private'])
+                self.assertEqual(self.run_item('resolve', item=item, event=observed), unknown)
+                self.assertEqual(self.run_item('status', item=item), unknown)
+                self.assertEqual(self.run_item('resolve', item=item, rejected=True), unknown)
+                stale = {**event, **observed}
+                del stale['extendedProperties']
+                move = dict(request='move', item=item)
+                self.assertEqual(self.prepare(event=stale, **move),
+                                 dict(status='unknown', lookup={'eventId': item}))
+                self.assertEqual(self.run_item('resolve', item=item, event=dict(event, id='other')), unknown)
+                self.resolve_classified('msg1', event, self.personal, item=item)
+                self.classified_fields(self.prepare(event=event, **move), self.personal)
+
+    def test_lost_create_blocks_exact_marker_without_guessing_from_title_or_time(self):
+        self.remember()
+        event = dict(self.run_item('prepare', **self.lighthouse)['fields'], id='one')
+        self.assertEqual(self.prepare(request='move', event=event)['status'], 'unknown')
+        other = dict(event, id='other', extendedProperties={'private': {'pantheonRequest': 'wrong'}})
+        for observed in (other, dict(other, extendedProperties={}),
+                         dict(event, id='other', recurringEventId='s')):
+            self.assertEqual(self.run_item('resolve', event=observed)['status'], 'unknown')
+        for conflict in (dict(error='timeout'), dict(rejected=True)):
+            result = self.run_item('resolve', event=dict(event, id='other'), **conflict)
+            self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(self.prepare(request='other', event=other)['status'], 'ready')
+        self.resolve_classified('msg1', event, self.work)
+        self.classified_fields(self.prepare(request='move', event=event), self.work)
+
     def test_partial_readback_can_be_reconciled_but_never_replayed(self):
         self.remember()
         for field, wrong in [('summary', 'Работа над Маяком'), ('colorId', '2')]:

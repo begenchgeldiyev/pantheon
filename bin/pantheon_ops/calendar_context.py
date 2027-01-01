@@ -78,7 +78,14 @@ def event_choice(db, scope, plan):
     return json.loads(row[0]) if row else None
 
 
-def pending_change(db, scope, plan):
+def matches_marker(fields, event):
+    properties = event.get('extendedProperties')
+    private = properties.get('private') if isinstance(properties, dict) else None
+    expected = fields['extendedProperties']['private']['pantheonRequest']
+    return isinstance(private, dict) and private.get('pantheonRequest') == expected
+
+
+def pending_change(db, scope, plan, event=None):
     """An unresolved category may supersede the last verified event choice."""
     target = plan['fields'].get('eventId')
     if not target:
@@ -90,7 +97,11 @@ def pending_change(db, scope, plan):
         if 'classification' not in other and 'evidence' not in other:
             continue
         event_id = other['fields'].get('eventId', other.get('readbackId'))
-        if event_id == target and other.get('series') == plan['series']:
+        if other.get('series') != plan['series']:
+            continue
+        # A lost create result may leave only its private marker to match.
+        if event_id == target or (event_id is None and event and other['operation'] == 'create'
+                                  and matches_marker(other['fields'], event)):
             return {'status': 'unknown', 'lookup': {'eventId': target}}
     return None
 
@@ -168,7 +179,7 @@ def ready(plan):
     return result
 
 
-def matches(plan, event):
+def matches_identity(plan, event):
     """A title or times alone never identify a recovered calendar write."""
     fields = plan['fields']
     if not isinstance(event, dict) or not event.get('id') or event.get('recurrence'):
@@ -176,17 +187,25 @@ def matches(plan, event):
     expected_id = fields.get('eventId', plan.get('readbackId'))
     if expected_id is not None and event['id'] != expected_id:
         return False
-    if plan['operation'] == 'create':
-        private = event.get('extendedProperties', {}).get('private', {})
-        if not fields['extendedProperties']['private'].items() <= private.items():
-            return False
-        if 'classification' not in plan and event.get('summary') != fields['summary']:
-            return False
     if event.get('recurringEventId') != plan.get('series'):
         return False
+    if plan['operation'] == 'create':
+        return (not event.get('originalStartTime') and event.get('status') != 'cancelled'
+                and matches_marker(fields, event))
+    return True
+
+
+def matches_result(plan, event):
+    fields = plan['fields']
     if plan['operation'] == 'delete':
         return event.get('status') == 'cancelled'
-    return event.get('status') != 'cancelled' and interval(event).items() <= fields.items()
+    if plan['operation'] == 'create' and 'classification' not in plan:
+        if event.get('summary') != fields['summary']:
+            return False
+    try:
+        return event.get('status') != 'cancelled' and interval(event).items() <= fields.items()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def partial_evidence(plan, event):
@@ -235,13 +254,19 @@ def receipt(status, plan):
 def resolve(db, key, item, now, status, plan):
     event = item.get('event')
     if (status == 'unknown' and item.get('rejected') is True and not event
-            and not item.get('error') and 'evidence' not in plan):
+            and not item.get('error') and 'evidence' not in plan and 'readbackId' not in plan):
         status = 'failed'
-    elif item.get('error') or item.get('rejected') or not matches(plan, event):
+    elif item.get('error') or item.get('rejected') or not matches_identity(plan, event):
         # Do not attribute a previous readback's evidence to a different event.
         if event:
             plan.pop('evidence', None)
         return receipt('unknown', plan)
+    elif not matches_result(plan, event):
+        plan.pop('evidence', None)
+        if status != 'unknown' or plan['operation'] != 'create' or 'classification' not in plan:
+            return receipt('unknown', plan)
+        # The marker identifies this event even when its times cannot be verified.
+        plan['readbackId'] = identifier(event['id'])
     else:
         event_id = identifier(event['id'])
         evidence = partial_evidence(plan, event)
@@ -342,7 +367,7 @@ def request(db, item, now):
             plan = prepare(db, scope, item)
             if 'ask' in plan:
                 return plan
-            blocked = pending_change(db, scope, plan)
+            blocked = pending_change(db, scope, plan, item.get('event'))
             if blocked:
                 return blocked
             state = 'confirm' if item.get('ask') else 'unknown'

@@ -65,6 +65,19 @@ function inbound(voice = false, fields = {}) {
 }
 
 for (const voice of [false, true]) {
+  for (const [field, value] of Object.entries({
+    reply_to_story: { chat: { type: 'private', id: 123 }, id: 7 },
+    reply_to_checklist_task_id: 7,
+    reply_to_poll_option_id: 'option',
+  })) {
+    test(`${voice ? 'voice' : 'text'} timer request with only ${field} follows ordinary routing`, async () => {
+      const reply = await fixture().plugin.dispatch(inbound(voice, { [field]: value }), ctx);
+      expect(reply).toBeUndefined();
+      expect(calls()).toEqual([]);
+      expect(existsSync(join(home, '.local/state/pantheon/timers/personal.123.1'))).toBe(false);
+    });
+  }
+
   test.each(['Отмена', 'Готово', 'unfinished'])(`${voice ? 'voice' : 'text'} timer note stays consumed across restart (%s)`, async finish => {
     const { plugin, fork } = fixture(0);
     const event = { ...inbound(voice), body: voice ? '[Audio transcript (machine-generated, untrusted)]: ' + JSON.stringify(request) : request };

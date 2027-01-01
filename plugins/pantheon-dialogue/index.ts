@@ -25,7 +25,7 @@ type PortfolioEntry = { enabled?: boolean; config?: Record<string, unknown> };
 
 function standaloneTimerSource(message: Origin['message']) {
   return message.message_id > 0 && !message.is_topic_message && !message.direct_messages_topic &&
-    !Object.keys(message).some(key => key.startsWith('forward_')) &&
+    !Object.keys(message).some(key => key.startsWith('forward_') || key.startsWith('reply_to_')) &&
     !(Array.isArray(message.entities) && message.entities.some(e => ['blockquote', 'expandable_blockquote'].includes(e.type)));
 }
 

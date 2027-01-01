@@ -11,7 +11,7 @@ import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
 import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
-import {flightRequest} from './flights.ts';
+import {FlightDrafts} from './flight-drafts.ts';
 import type {Providers,Rule} from './providers.ts';
 
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
@@ -121,9 +121,10 @@ export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
 export class Bridge {
   private rpc:RPC;
   private settings!:Settings;
-  private turns=new WeakMap<TrustedTurn,Message>();
+  private turns=new WeakMap<TrustedTurn,Message & {entities?:unknown}>();
   private plans=new Plans();
   private decisions=new WeakMap<TrustedTurn,{op:string;args:Data;result:Promise<Result>}>();
+  private flights=new FlightDrafts();
   private rate:ReturnType<typeof historicalRate>;
   scope!:Scope;
   private readonly names:ReturnType<typeof loadPublicNames>;
@@ -156,7 +157,7 @@ export class Bridge {
     const saved=await this.call('controls',{paused,calendarEnabled});
     return saved.ownerPaused===paused && saved.calendarEnabled===calendarEnabled;
   }
-  async admit(account:string,update:Record<string,unknown>):Promise<TrustedTurn|null> {
+  async admit(account:string,update:Record<string,unknown>,numberedChoice?:(text:string)=>boolean):Promise<TrustedTurn|null> {
     const input={account,update};
     const evidence=membershipChange(input,this.scope);
     if(evidence){await this.call('observe',{evidence});return null}
@@ -180,6 +181,7 @@ export class Bridge {
     const sessionKey=`agent:hestia:telegram:group:${origin.forum}:topic:${topic==='general'?'1':topic}`;
     const turn=Object.freeze({origin:Object.freeze(origin),sessionKey});
     this.turns.set(turn,structuredClone(msg));
+    this.flights.observe(turn,msg,participantText(msg),this.names,{numberedChoice});
     return turn;
   }
   bindVoice(turn:TrustedTurn,media:MediaContext){
@@ -189,10 +191,18 @@ export class Bridge {
        msg.quote || msg.reply_to_message || media.clarify || media.items.length!==1 || item.expires<=now() ||
        !item.transcript.trim() || Object.entries(turn.origin).some(([k,v])=>item.origin[k as keyof Origin]!==v))return false;
     msg.text=item.transcript;
+    this.flights.observe(turn,msg,participantText(msg),this.names,{verifiedVoice:true});
     this.plans.observe(turn.origin,msg);
     return true;
   }
-  close(turn:TrustedTurn){this.turns.delete(turn)}
+  resolvePhotoChoice(turn:TrustedTurn,selected:boolean){
+    if(this.turns.has(turn))this.flights.resolveChoice(turn,selected);
+  }
+  close(turn:TrustedTurn){
+    this.resolvePhotoChoice(turn,false);
+    this.flights.deferReply(turn,true);
+    this.turns.delete(turn);
+  }
   async current(turn:TrustedTurn,research?:Research){
     try {
       if(!this.turns.has(turn)||research?.current && await research.current()!==true)return false;
@@ -228,7 +238,7 @@ export class Bridge {
     return outcome;
   }
   async invoke(ctx:TrustedTurn|JobRef,op:Operation,args:Data):Promise<Result>{
-    if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx))return denied;
+    if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx)||!this.allowed(ctx,op))return denied;
     try {
       const msg=this.turns.get(ctx)!;
       if(op.startsWith('reminder.') && op!=='reminder.list' &&
@@ -249,8 +259,12 @@ export class Bridge {
     } catch {return {status:'unknown',data:{}}}
   }
   calendarReply(turn:TrustedTurn){
-    return this.plans.reply(turn.origin)??(this.decisions.has(turn)?
+    const reply=this.plans.reply(turn.origin)??(this.decisions.has(turn)?
       'Не удалось проверить результат записи события и напоминания.':undefined);
+    // A flight edit can also withdraw a calendar offer. The calendar reply
+    // owns the output, so include the revised summary and confirmation here.
+    const clarification=reply&&this.flight(turn)?.clarify;
+    return clarification?reply+'\n\n'+clarification:reply;
   }
   blocksReaction(turn:TrustedTurn):boolean{
     const msg=this.turns.get(turn);
@@ -258,7 +272,7 @@ export class Bridge {
   }
   async plan(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
     const msg=this.turns.get(turn);
-    if(!writes.includes(op)||!msg||!args||Object.getPrototypeOf(args)!==Object.prototype)return denied;
+    if(!writes.includes(op)||!msg||!args||Object.getPrototypeOf(args)!==Object.prototype||!this.allowed(turn,op,args))return denied;
     // A discarded proposal must not claim the reminder's decision or reply.
     if(calendarIntent(msg)==='reminder')return denied;
     const previous=this.decisions.get(turn);
@@ -284,16 +298,31 @@ export class Bridge {
     const msg=this.turns.get(turn);
     return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
   }
-  flight(turn:TrustedTurn){
+  allowed(turn:TrustedTurn,op:string,args?:Data){
+    if(this.flights.allows(turn,op))return true;
+    if(op!=='reminder.list'&&!writes.some(write=>write===op))return false;
     const msg=this.turns.get(turn);
-    return msg?flightRequest(participantText(msg),this.names):undefined;
+    if(!msg?.text||msg.quote||msg.reply_to_message||msg.caption||msg.document||msg.photo||msg.video||msg.media_group_id||
+       participantText(msg)!==msg.text||Array.isArray(msg.entities)&&msg.entities.some(e=>e?.type==='code'||e?.type==='pre')||
+       !this.plans.current(turn.origin))return false;
+    // Plans retains a proposal only for assent. Once consumed, its decision
+    // still needs the reminder read and may answer the same call again.
+    const proposal=this.decisions.get(turn)??this.plans.context(turn.origin).proposal;
+    return !!proposal&&typeof proposal==='object'&&'op' in proposal&&
+      (op==='reminder.list'||op===proposal.op&&(!args||isDeepStrictEqual(args,proposal.args)));
+  }
+  flight(turn:TrustedTurn,ending=false){
+    if(!this.turns.has(turn))return;
+    if(ending)this.flights.deferReply(turn);
+    return this.flights.flight(turn);
   }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
-    const flight=this.flight(turn);
+    const flight=this.flights.flight(turn,!signal.aborted);
     const query=flight?flight.query:publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
     if(!query)return {status:'clarify',data:{}};
-    const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted;
+    if(signal.aborted)return {status:'failed',data:{}};
+    const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted&&this.flights.current(turn);
     let evidence=null;
     if(research&&!signal.aborted){
       const deadline=Promise.withResolvers<null>();
@@ -303,7 +332,7 @@ export class Bridge {
       catch { /* No fallback, even for a transient provider failure. */ }
       finally {signal.removeEventListener('abort',cancel)}
     }
-    if(!await this.current(turn,research))return denied;
+    if(!this.flights.finish(turn)||!await this.current(turn,research))return denied;
     return evidence&&!signal.aborted?{status:'ok',data:evidence}:{status:'failed',data:{}};
   }
   async poll(provider:PollProvider,dispatch?:()=>Promise<void>){

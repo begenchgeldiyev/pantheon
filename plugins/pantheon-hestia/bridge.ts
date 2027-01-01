@@ -157,7 +157,7 @@ export class Bridge {
     const saved=await this.call('controls',{paused,calendarEnabled});
     return saved.ownerPaused===paused && saved.calendarEnabled===calendarEnabled;
   }
-  async admit(account:string,update:Record<string,unknown>):Promise<TrustedTurn|null> {
+  async admit(account:string,update:Record<string,unknown>,numberedChoice?:(text:string)=>boolean):Promise<TrustedTurn|null> {
     const input={account,update};
     const evidence=membershipChange(input,this.scope);
     if(evidence){await this.call('observe',{evidence});return null}
@@ -181,7 +181,7 @@ export class Bridge {
     const sessionKey=`agent:hestia:telegram:group:${origin.forum}:topic:${topic==='general'?'1':topic}`;
     const turn=Object.freeze({origin:Object.freeze(origin),sessionKey});
     this.turns.set(turn,structuredClone(msg));
-    this.flights.observe(turn,msg,participantText(msg),this.names);
+    this.flights.observe(turn,msg,participantText(msg),this.names,{numberedChoice});
     return turn;
   }
   bindVoice(turn:TrustedTurn,media:MediaContext){
@@ -191,11 +191,17 @@ export class Bridge {
        msg.quote || msg.reply_to_message || media.clarify || media.items.length!==1 || item.expires<=now() ||
        !item.transcript.trim() || Object.entries(turn.origin).some(([k,v])=>item.origin[k as keyof Origin]!==v))return false;
     msg.text=item.transcript;
-    this.flights.observe(turn,msg,participantText(msg),this.names,true);
+    this.flights.observe(turn,msg,participantText(msg),this.names,{verifiedVoice:true});
     this.plans.observe(turn.origin,msg);
     return true;
   }
-  close(turn:TrustedTurn){this.turns.delete(turn)}
+  resolvePhotoChoice(turn:TrustedTurn,selected:boolean){
+    if(this.turns.has(turn))this.flights.resolveChoice(turn,selected);
+  }
+  close(turn:TrustedTurn){
+    this.resolvePhotoChoice(turn,false);
+    this.turns.delete(turn);
+  }
   async current(turn:TrustedTurn,research?:Research){
     try {
       if(!this.turns.has(turn)||research?.current && await research.current()!==true)return false;

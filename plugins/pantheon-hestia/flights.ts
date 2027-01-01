@@ -498,24 +498,44 @@ function routeChoice(text:string,names:PublicNames){
   return result;
 }
 
-function withoutDeparture(value:string){
-  return value.replace(/#/gu,'?').replace(dates,'#')
-    .replace(/(?:^| )(?:(?:на|вылет) )?#(?: года?)?(?= |$)/gu,' ').replace(/ +/gu,' ').trim()
-    .replace(/^и | и$/gu,'');
+function trimDetails(text:string){
+  return text.replace(/ +/gu,' ').trim().replace(/^и | и$/gu,'');
 }
 
-// A date or fare beside a list of cities need not have its own comma.
+function withoutDeparture(value:string){
+  return trimDetails(value.replace(/#/gu,'?').replace(dates,'#')
+    .replace(/(?:^| )(?:(?:на|вылет) )?#(?: года?)?(?= |$)/gu,' '));
+}
+
+function dateChoice(text:string){
+  const shape=dateShape(text);
+  return dayChoice.test(shape)||yearChoice.test(shape);
+}
+
+// A following fare choice can have its own "или". Ignore only complete
+// fare options here. details() still sees every alternative as written.
+function departureWords(text:string){
+  const choices=[...text.matchAll(alternative)];
+  while(choices.length>1){
+    const last=choices.pop()!;
+    const fare=text.slice(last.index+last[0].length).trim();
+    if(!fareField(fare,'start')||!fareDetails(fare))break;
+    text=text.slice(0,last.index);
+  }
+  return trimDetails(withoutFare(text));
+}
+
+// A date or fare beside a route need not have its own comma.
 // Only separate it when every remaining option is a whole endpoint or
 // route. A bare word outside the catalogue could be another instruction.
 function routeWithDetails(text:string,names:PublicNames){
-  // Keep a second choice ("... или Коломбо на 19 или 20 мая") intact.
+  // Validate a date choice separately from any accompanying fare. Keep
+  // the original words for details(), including the year and fare.
   const tail=text.match(/ (?:и )?((?:на )?\d.*)$/u);
-  const shape=tail&&dateShape(tail[1]);
-  const datesOnly=shape&&(dayChoice.test(shape)||yearChoice.test(shape))?tail:undefined;
-  const options=text.slice(0,datesOnly?.index).split(alternative).map(value=>value.trim());
-  if(options.length<2)return;
+  const dateTail=tail&&dateChoice(departureWords(tail[1]))?tail:undefined;
+  const options=text.slice(0,dateTail?.index).split(alternative).map(value=>value.trim());
   const paths=options.map(value=>withoutDeparture(withoutFare(value)));
-  if(!datesOnly&&paths.every((path,i)=>path===options[i]))return;
+  if(!dateTail&&paths.every((path,i)=>path===options[i]))return;
   const last=paths.at(-1)!;
   qualifyRoute(paths,names);
   if(paths.at(-1)!==last&&endpointName(names,last.split(/ (?:из|в|до) /u,1)[0],false)===undefined)return;
@@ -525,7 +545,7 @@ function routeWithDetails(text:string,names:PublicNames){
     const single=path.match(/^(?:(из|в|до) )?(.+)$/u);
     if(!single||endpointName(names,single[2],!!single[1])===undefined)return;
   }
-  return {path:paths.join(' или '),values:options.join(', ')+(datesOnly?.[0]??'')};
+  return {path:paths.join(' или '),values:options.join(', ')+(dateTail?.[0]??'')};
 }
 
 function parseChoice(saved:Fields,text:string,names:PublicNames,context:Fields):Fields|undefined {
@@ -535,12 +555,12 @@ function parseChoice(saved:Fields,text:string,names:PublicNames,context:Fields):
   const validCounts=[...text.matchAll(passengers)].every(m=>shortCount(m[1]??m[2]));
   // Keep the other explicit details beside a date or fare choice too.
   const fares=withoutDeparture(text);
-  const departureOnly=withoutFare(text).replace(/ +/gu,' ').trim().replace(/^и | и$/gu,'');
+  const departureOnly=departureWords(text);
   const city=departureOnly.match(/^(.+?) (?:и )?((?:из|в|до) (.+))$/u);
   const dateList=city&&endpointName(names,city[3])!==undefined?city[1]:departureOnly;
   const fareChoice=fares!==text&&fares.split(alternative).every(value=>value.trim()&&
     (shortCount(value.trim())||fareDetails(value)))&&fareDetails(fares);
-  if(validCounts&&(fareChoice||dateList!==text&&dayChoice.test(dateShape(dateList)))){
+  if(validCounts&&(fareChoice||dateList!==text&&dateChoice(dateList))){
     const fields={...saved};
     details(fields,text);
     return city&&dateList===city[1]?parseOption(fields,city[2],names,context):fields;
@@ -550,6 +570,7 @@ function parseChoice(saved:Fields,text:string,names:PublicNames,context:Fields):
     saved={...saved};
     details(saved,routeDetails.values);
     text=routeDetails.path;
+    if(!text.match(alternative))return parseOption(saved,text,names,context);
   }
   const [option,...others]=text.split(alternative);
   const right=others[0];

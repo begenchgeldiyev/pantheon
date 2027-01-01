@@ -175,8 +175,7 @@ function dishList(text:string,terms:Record<string,string>){
   return keys;
 }
 
-function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>,
-    resolveSubjects:(args:unknown)=>{name:string}[]|undefined){
+function photoIntent(terms:Record<string,string>){
   function choiceLabels(keys:string[]){
     const labels=new Map<string,string>();
     for(const [i,key] of keys.entries()){
@@ -196,7 +195,7 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
   // The backward scan has no menu yet. Resolve actual choices only against
   // the pending question so an off-menu compound name cannot hide two dishes.
   const catalog=choiceLabels(Object.keys(terms));
-  function intent(value:unknown,menu?:string[]):'ask'|string[]|undefined{
+  return function intent(value:unknown,menu?:string[]):'ask'|string[]|undefined{
     if(typeof value!=='string')return;
     if(asksForPhotos(value))return 'ask';
     const clean=value.trim().toLowerCase().replace(/[.!?…]+$/u,'').trim()
@@ -227,7 +226,11 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
       }
     }
     return [...selected];
-  }
+  };
+}
+
+function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>,
+    resolveSubjects:(args:unknown)=>{name:string}[]|undefined,intent:ReturnType<typeof photoIntent>){
   function priorIntent(item:Message,menu?:string[]){
     const text=historyText(item.content);
     return intent(historyResult(text)?.text??text,menu);
@@ -315,6 +318,10 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const request=resolveSubjects({subjects:[key]})?.[0];
     return request?[[key,request.name]]:[];
   }));
+  const intent=photoIntent(photoTerms);
+  // The catalogue can flag a possible numbered answer, including a mix
+  // of names and numbers. Only the actual pending menu can resolve it.
+  const numberedChoice=(text:string)=>/(?:^|[\s,;])[1-6](?!\d)/u.test(text)&&Array.isArray(intent(text));
   const {processingReaction}=createRequire(boundary)('./pantheon-telegram-reactions.mjs');
   if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
@@ -398,7 +405,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   async function ingress(account:string,update:Record<string,unknown>,research?:Research){
     try {
       if(stopped)return false;
-      const turn=await bridge.admit(account,update);
+      const turn=await bridge.admit(account,update,numberedChoice);
       if(!turn||stopped)return false;
       const msg=structuredClone(update.message as Message);
       if(!msg.text&&!upload(msg)){bridge.close(turn);return false}
@@ -443,7 +450,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       const history=body.input.slice(0,index+1).filter((item:Message,i:number)=>
         item.role!=='user'||body.input[i-1]?.role!=='user');
       history.pop();
-      const {pending,photoOnly}=photoFollowup(entry.msg,history,photoTerms,resolveSubjects);
+      const {pending,photoOnly}=photoFollowup(entry.msg,history,photoTerms,resolveSubjects,intent);
+      bridge.resolvePhotoChoice(turn,!!pending&&!!photoOnly?.subjects);
       run.photoQuestionPending=!!pending;
       run.photoOnly=photoOnly;
     }
@@ -455,6 +463,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     if(!run.ready||!input||Object.keys(input).some(k=>!['op','args'].includes(k))||!ops.includes(input.op)||
         !input.args||Object.getPrototypeOf(input.args)!==Object.prototype)return denied;
     const {op,args}=input;
+    if(run.photoQuestionPending&&run.photoOnly?.subjects&&op!=='photo')return denied;
     const requests=op==='photo'?photoRequests(args,msg,settings.terms):undefined;
     const expected=run.photoOnly?.subjects;
     if(requests&&expected){

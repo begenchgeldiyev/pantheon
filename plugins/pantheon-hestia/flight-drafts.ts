@@ -4,8 +4,9 @@ import type {Message} from './plans.ts';
 import {matchedNames,type PublicNames} from './research.ts';
 import {cancelled,flightFields,flightQuestion,flightResult,flightSummary,normalize,replySentences,reviseFlight,type Fields,type Flight} from './flights.ts';
 
-type Draft={topic:string;fields:Fields;after:number;issued:number;expires:number;code?:string;claimed?:boolean};
-type Decision={flight:Flight;draft?:Draft;trip?:boolean;consumed?:boolean};
+type Draft={topic:string;fields:Fields;after:number;issued:number;expires:number;code?:string;claimed?:boolean;
+  pending?:{count:number;edit?:Draft}};
+type Decision={flight:Flight;draft?:Draft;trip?:boolean;consumed?:boolean;choice?:{previous?:Draft};photo?:boolean};
 const silent={clarify:''};
 const lifetime=600000;
 const topicKey=({origin:o}:TrustedTurn)=>JSON.stringify([o.account,o.forum,o.topic,o.epoch]);
@@ -169,7 +170,8 @@ export class FlightDrafts {
 
   // Decide once, when the original message is admitted. Never reinterpret a
   // pending run using a later route, a model argument or a voice transcript.
-  observe(turn:TrustedTurn,msg:Message & {entities?:unknown},participant:string,names:PublicNames,verifiedVoice=false){
+  observe(turn:TrustedTurn,msg:Message & {entities?:unknown},participant:string,names:PublicNames,
+      {verifiedVoice,numberedChoice}:{verifiedVoice?:boolean;numberedChoice?:(text:string)=>boolean}={}){
     const now=Date.now();
     for(const [id,draft] of this.drafts)if(draft.expires<=now)this.drafts.delete(id);
     const id=key(turn),saved=this.drafts.get(id),sequence=Number(turn.origin.message);
@@ -194,7 +196,20 @@ export class FlightDrafts {
     const original=clean&&!msg.voice;
     const fresh=msg.date*1000>now-lifetime&&msg.date*1000<=now+60000;
     const later=!saved||sequence>saved.after&&msg.date>=Math.floor(saved.issued/1000);
-    const record=(flight:Flight=silent,draft?:Draft,trip=false)=>this.decisions.set(turn,{flight,draft,trip});
+    const choice=original&&fresh&&later&&!start&&!initial&&!attempted&&numberedChoice?.(raw);
+    const record=(flight:Flight=silent,draft?:Draft,trip=false)=>{
+      const decision:Decision={flight,draft,trip};
+      if(choice)decision.choice={};
+      if(draft&&draft!==saved){
+        // A bare number may answer a photo question. Fence dispatch now,
+        // but keep the proposed edit separate until the first payload.
+        if(decision.choice&&saved){
+          (saved.pending??={count:0}).count++;
+          decision.choice.previous=saved;
+        }else this.drafts.set(id,draft);
+      }
+      this.decisions.set(turn,decision);
+    };
 
     const active=saved??[...this.drafts.values()].find(d=>d.topic===topicKey(turn));
     const code=text.match(confirmation)?.[1];
@@ -243,7 +258,6 @@ export class FlightDrafts {
         // Change identity to revoke even an already admitted confirmation.
         // Keep the known fields and original deadline, without issuing a code.
         const draft={topic:saved.topic,fields:saved.fields,expires:saved.expires,after:sequence,issued:now};
-        this.drafts.set(id,draft);
         record({clarify:'Что изменить в параметрах перелёта?'},draft);
       }else if(reply||alfa&&/(?:не |нельзя |отмени )/u.test(text))record();
       return;
@@ -259,7 +273,6 @@ export class FlightDrafts {
     }
     const expires=initial?now+lifetime:saved!.expires;
     const draft:Draft={topic:topicKey(turn),fields,after:sequence,issued:now,expires};
-    this.drafts.set(id,draft);
     if(question||!flight.query){
       record({clarify:question?flightSummary(fields)+'. '+question:flight.clarify},draft,trip);
       return;
@@ -268,14 +281,32 @@ export class FlightDrafts {
     record({clarify:`${flightSummary(fields)}. Для поиска ответьте «Подтверждаю поиск ${draft.code}».`},draft);
   }
 
+  resolveChoice(turn:TrustedTurn,photo:boolean){
+    const decision=this.decisions.get(turn);
+    if(!decision?.choice)return;
+    const {previous}=decision.choice;
+    delete decision.choice;
+    if(photo)this.decisions.set(turn,{flight:silent,photo:true});
+    if(!previous?.pending||!decision.draft||this.drafts.get(key(turn))!==previous||previous.expires<=Date.now())return;
+    const {pending}=previous;
+    // Payloads can arrive out of order. Only the latest real edit wins,
+    // and only if nothing else superseded the original version.
+    if(!photo&&(!pending.edit||decision.draft.after>pending.edit.after))pending.edit=decision.draft;
+    if(--pending.count===0){
+      delete previous.pending;
+      if(pending.edit)this.drafts.set(key(turn),pending.edit);
+    }
+  }
+
   allows(turn:TrustedTurn,op:string){
     const decision=this.decisions.get(turn);
+    if(decision?.photo)return op==='context'||op==='photo';
     return !decision||op==='context'||op==='search'||op==='budget.trip'&&decision.trip===true;
   }
 
   current(turn:TrustedTurn){
     const draft=this.decisions.get(turn)?.draft;
-    return !draft||draft.expires>Date.now()&&this.drafts.get(key(turn))===draft;
+    return !draft||!draft.pending&&draft.expires>Date.now()&&this.drafts.get(key(turn))===draft;
   }
 
   // The provider can await further access checks before making its request.

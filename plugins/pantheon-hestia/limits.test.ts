@@ -122,6 +122,21 @@ test('duplicate aliases suppress only their own period, even for failed or empty
   }
 });
 
+test('legacy duplicates after whitespace or separators suppress only the earlier matching period', () => {
+  for (const gap of ['', ' \t ', '  ─── ', '———', '---']) {
+    const text = format('День — осталось 41%', 'Неделя — осталось 72%', gap, 'Сутки — осталось 42%');
+    expect(text).toBe('Лимиты всей подписки Гестии (время по Томску)\n' +
+      'Неделя — осталось 72%, срок сброса неизвестен.\nЧасть данных недоступна.');
+  }
+});
+
+test('legacy duplicate checks stop at other subscriptions, malformed headings and stray lines', () => {
+  for (const boundary of ['**Another**', '**Another*', 'Unexpected · secret']) {
+    const text = format('День — осталось 41%', '', 'Месяц — осталось 88%', boundary, 'Сутки — осталось 42%');
+    expect(text).toBe('Лимиты всей подписки Гестии (время по Томску)\nДень — осталось 41%, срок сброса неизвестен.');
+  }
+});
+
 test('masked legacy duplicates suppress only the ambiguous period', () => {
   const text = format('День — осталось 41%', 'Сутки — осталось **% · сброс в 13:15', 'Неделя — осталось 72%');
   expect(text).toContain('Неделя — осталось 72%');

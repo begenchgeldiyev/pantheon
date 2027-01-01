@@ -97,20 +97,33 @@ function legacyReadings(raw: string, key: string): Reading[] | undefined {
   if (start < 0) return;
 
   const rows: Reading[] = [];
+  const priorPeriods = new Set<string>();
+  let duplicatesOnly = false;
   for (const rawLine of lines.slice(start + 1)) {
     const line = rawLine.trim();
-    if (!line || /^[—─-]+$/.test(line) || line.startsWith('**')) break;
+    if (line.startsWith('**')) break;
+    if (!line || /^[—─-]+$/.test(line)) {
+      // Zeus skips these lines within a block. Later labels can invalidate earlier readings only.
+      duplicatesOnly = true;
+      continue;
+    }
     if (/^Недоступно · .+$/u.test(line)) {
-      rows.push({});
+      if (!duplicatesOnly) rows.push({});
       continue;
     }
     // Masks belong in values, never in labels. Validate each field independently.
     const row = line.match(/^([^*\r\n]{1,72}) — (?:осталось(?: ([^·\r\n]*))?(?: · сброс(?: (.*))?)?|сброс(?: (.*))?)$/u);
     if (!row) {
       // An unknown line may begin another subscription. Never resume after it.
-      rows.push({});
+      if (!duplicatesOnly) rows.push({});
       break;
     }
+    const name = period(row[1]);
+    if (duplicatesOnly) {
+      if (name && priorPeriods.has(name)) rows.push({period: name});
+      continue;
+    }
+    if (name) priorPeriods.add(name);
     const percent = row[2]?.match(/^((?:100|\d{1,2})(?:\.\d+)?)%$/);
     rows.push({period: row[1], remaining: percent ? Number(percent[1]) : undefined,
       reset: resetTime(row[3] ?? row[4] ?? '')});

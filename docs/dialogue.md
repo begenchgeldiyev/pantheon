@@ -243,7 +243,9 @@ Treat each of the following as a separate step.
    cancelled event on deletion. Pass the actual event to `resolve`. For creates
    and updates, check the ID, both times, private properties, saved `summary`
    and `colorId`. A missing or changed known `pantheonRequest` leaves identity
-   unverified. If another observed private property is missing or changed,
+   unverified. If a move with a known marker is unresolved, reconcile it
+   before another move or confirmation, even for an event without a category.
+   If another observed private property is missing or changed,
    `privateProperties:"unknown"` keeps the move pending. Extra keys are fine.
    Never fill missing evidence from `ready`.
    Only authoritative rejection permits `rejected:true`.
@@ -417,8 +419,9 @@ model. Never paste them into either receipt tool.
 3. Check the receipt and reconcile with authoritative readback from the same
    calendar. Never replay the write.
    Older recurring plans that never recorded `originalStartTime` still use
-   the event ID, series and times. New plans distinguish an omitted timestamp
-   from a supplied one and require the same evidence on readback.
+   the event ID, series and times. Successful reconciliation retains a valid
+   occurrence timestamp when supplied. New plans distinguish an omitted
+   timestamp from a supplied one and require the same evidence on readback.
 
    ```json
    {"action":"status","owner":"123","calendar":"primary","request":"m42","item":"a"}

@@ -109,7 +109,9 @@ def verified_marker(db, scope, plan):
     known = None
     for encoded, in rows:
         prior = json.loads(encoded)
-        if prior.get('originalStartTime') != plan.get('originalStartTime'):
+        # Legacy recurring receipts can identify only the event ID and series.
+        if ('originalStartTime' in prior and 'originalStartTime' in plan
+                and prior['originalStartTime'] != plan['originalStartTime']):
             continue
         if prior['operation'] == 'delete':
             break
@@ -137,7 +139,7 @@ def retain_update_marker(plan, event):
 
 
 def pending_change(db, scope, plan, event=None):
-    """An unresolved category may supersede the last verified event choice."""
+    """Reconcile pending category or marker evidence before allowing another move."""
     target = plan['fields'].get('eventId')
     if not target:
         return None
@@ -145,7 +147,8 @@ def pending_change(db, scope, plan, event=None):
                          AND status='unknown'""", scope)
     for encoded, in rows:
         other = json.loads(encoded)
-        if 'classification' not in other and 'evidence' not in other:
+        marked_move = other['operation'] == 'update' and plan_marker(other) is not None
+        if not marked_move and 'classification' not in other and 'evidence' not in other:
             continue
         event_id = other['fields'].get('eventId', other.get('readbackId'))
         if other.get('series') != plan['series']:
@@ -303,6 +306,12 @@ def record_event(db, scope, plan, event):
     plan['fields']['eventId'] = event_id
     plan.pop('readbackId', None)
     plan.pop('evidence', None)
+    if plan.get('series') and 'originalStartTime' not in plan and 'originalStartTime' in event:
+        # Older plans did not require this evidence. Retain it when available.
+        try:
+            plan['originalStartTime'] = original_start(event)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
     identity = (*scope, event_id, plan.get('series') or '')
     if 'classification' in plan:
         choice = plan['classification'].copy()
@@ -482,6 +491,11 @@ def request(db, item, now):
                     return blocked
                 if 'originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice']:
                     return {'ask': 'target'}
+                if plan['operation'] == 'update':
+                    # A plain move may have learned a marker since this proposal.
+                    known = verified_marker(db, scope, plan)
+                    if known is not None and known != plan_marker(plan):
+                        return {'ask': 'target'}
             status = 'cancelled' if action == 'cancel' else 'unknown'
             db.execute(f'UPDATE operations SET status=?, touched=? WHERE {KEY}', (status, now, *key))
             if status == 'cancelled':

@@ -215,6 +215,32 @@ class CalendarTest(unittest.TestCase):
             self.assertEqual(self.run_item('resolve', event={**disputed, **fields})['status'], 'unknown')
         self.resolve_classified('msg1', {**marked, **fields}, self.personal)
 
+    def test_pending_plain_marker_blocks_override_and_stale_confirmation(self):
+        source = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'])
+        marked = dict(source, extendedProperties={'private': {'pantheonRequest': 'A'}})
+        conflict = dict(source, extendedProperties={'private': {'pantheonRequest': 'B'}})
+        override = dict(scope='occurrence', override=self.personal, minutes=120)
+        self.assertEqual(self.prepare(request='old', event=source, ask=True, **override)['status'], 'confirm')
+        plain = self.prepare(request='plain', event=source, scope='occurrence', minutes=60)
+        unknown = dict(status='unknown', lookup={'eventId': 'one'})
+        self.assertEqual(self.run_item('resolve', request='plain', event=marked), unknown)
+        for event in (source, conflict, marked):
+            with self.subTest(event=event):
+                self.assertEqual(self.prepare(event=event, **override), unknown)
+                self.assertEqual(self.prepare_mail()['reason'], 'unverified_dependency')
+        self.assertEqual(self.run_item('confirm', request='old'), unknown)
+        for i, other in enumerate([dict(owner='456'), dict(calendar='other'),
+                                   dict(event=dict(conflict, id='two')),
+                                   dict(event=dict(conflict, recurringEventId='other'))]):
+            move = self.prepare(request=f'other-{i}', **{'event': conflict, **override, **other})
+            self.assertEqual(move['status'], 'ready')
+        moved = {**marked, **plain['fields']}
+        self.assertEqual(self.run_item('resolve', request='plain', event=moved), {'status': 'verified'})
+        self.assertEqual(self.run_item('confirm', request='old'), {'ask': 'target'})
+        self.assertEqual(self.prepare(event={**conflict, **plain['fields']}, **override), {'ask': 'target'})
+        fields = self.classified_fields(self.prepare(event=moved, **override), self.personal, 'Чтение')
+        self.resolve_classified('msg1', {**moved, **fields}, self.personal)
+
     def test_legacy_plain_create_marker_is_scoped_and_does_not_assign_a_category(self):
         properties = {'private': {'pantheonRequest': 'original'}}
         fields = dict(eventId='one', summary=self.reading['summary'], extendedProperties=properties,
@@ -495,7 +521,7 @@ class CalendarTest(unittest.TestCase):
                                  dict(status='unknown', lookup={'eventId': 'one'}))
                 self.resolve_classified('msg1', moved, self.work, item=item)
 
-    def test_legacy_recurring_confirm_and_unknown_reconcile_with_provider_original_start(self):
+    def legacy_recurring_plans(self, *statuses):
         # The operations-only schema and revised plan produced by 13dfc9f.
         fields = dict(eventId='one', start=self.reading['end'], end='2026-12-19T17:00:00+07:00')
         original = dict(start=self.reading['start'], end=self.reading['end'])
@@ -504,10 +530,14 @@ class CalendarTest(unittest.TestCase):
             db.execute('''CREATE TABLE operations (
                 owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
                 PRIMARY KEY(owner, calendar, request, item))''')
-            for status in ('confirm', 'unknown'):
+            for status in statuses:
                 db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
                            ('123', 'primary', status, 'a', status, json.dumps(plan), 100))
-        moved = dict(id='one', recurringEventId='series', originalStartTime={'dateTime': original['start']},
+        return fields
+
+    def test_legacy_recurring_confirm_and_unknown_reconcile_with_provider_original_start(self):
+        fields = self.legacy_recurring_plans('confirm', 'unknown')
+        moved = dict(id='one', recurringEventId='series', originalStartTime={'dateTime': self.reading['start']},
                      start=fields['start'], end=fields['end'])
         unknown = dict(status='unknown', lookup={'eventId': 'one'})
         for request in ('confirm', 'unknown'):
@@ -525,6 +555,35 @@ class CalendarTest(unittest.TestCase):
                 self.assertEqual(self.prepare_mail(request=request)['status'], 'ready')
                 self.assertNotIn('fields', self.run_item('confirm', request=request, revision=1))
                 self.assertNotIn('fields', self.prepare_mail(request=request))
+
+    def test_legacy_recurring_readback_binds_marker_to_reconciled_occurrence(self):
+        fields = self.legacy_recurring_plans('unknown')
+        moved = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'], **fields)
+        marked = dict(moved, originalStartTime={'dateTime': '2026-12-19T08:00:00Z'},
+                      extendedProperties={'private': {'pantheonRequest': 'A'}})
+        self.assertEqual(self.run_item('resolve', request='unknown', event=marked), {'status': 'verified'})
+        with closing(sqlite3.connect(self.db)) as db:
+            plan = json.loads(db.execute('SELECT plan FROM operations').fetchone()[0])
+            self.assertEqual(plan['originalStartTime'], moved['originalStartTime'])
+        conflict = dict(moved, extendedProperties={'private': {'pantheonRequest': 'B'}})
+        override = dict(scope='occurrence', override=self.personal, minutes=60)
+        self.assertEqual(self.prepare(event=conflict, **override), {'ask': 'target'})
+        patch = self.classified_fields(self.prepare(event=moved, **override), self.personal, 'Чтение')
+        slot = dict(start=moved['start'], end=moved['end'])
+        for event in (moved, conflict):
+            self.assertEqual(self.run_item('resolve', event={**event, **patch})['status'], 'unknown')
+            self.assertEqual(self.prepare_mail(**slot)['reason'], 'unverified_dependency')
+        self.resolve_classified('msg1', {**marked, **patch}, self.personal)
+        self.assertEqual(self.prepare_mail(**slot)['status'], 'ready')
+
+    def test_previously_reconciled_legacy_marker_without_original_start(self):
+        fields = self.legacy_recurring_plans('verified')
+        with closing(sqlite3.connect(self.db)) as db, db:
+            # Earlier reconciliation saved the marker but discarded the occurrence timestamp.
+            db.execute("UPDATE operations SET plan=json_set(plan, '$.private.pantheonRequest', 'A')")
+        event = dict(self.reading, recurringEventId='series', originalStartTime=self.reading['start'],
+                     extendedProperties={'private': {'pantheonRequest': 'B'}}, **fields)
+        self.assertEqual(self.prepare(event=event, scope='occurrence'), {'ask': 'target'})
 
     def test_new_unclassified_recurring_plan_distinguishes_omitted_original_start(self):
         event = dict(self.reading, recurringEventId='series')

@@ -515,6 +515,66 @@ class CalendarTest(unittest.TestCase):
                                           **dict(create, **self.window('13:10', '13:20')))
                     self.assertEqual(retry['status'], 'staged')
 
+    def test_correction_of_a_refused_link_cannot_become_an_independent_create(self):
+        create = dict(operation='create', summary='Обед', **self.window('12:30', '13:00'))
+        extension = dict(create, **self.window('12:30', '13:10'))
+        for rejected in (False, True):
+            for retry in ('prepare', 'stage'):
+                with self.subTest(rejected=rejected, retry=retry):
+                    self.db = self.root / f'chain-{rejected}-{retry}.sqlite'
+                    self.events = []
+                    if rejected:
+                        self.prepare(event=self.book, change='shorten', minutes=30)
+                        self.run_item('resolve', rejected=True)
+                        refused = self.run_item('stage', **self.lunch, related=self.first, revision=0,
+                                                events=[self.book], **create)
+                        self.assertEqual(refused['status'], 'failed')
+                        target, correction = self.lunch, self.latest
+                    else:
+                        write = self.run_item('prepare', **self.lunch, **create)
+                        self.run_item('resolve', **self.lunch, error='timeout')
+                        self.assertEqual(self.correct_lunch(0)['status'], 'unknown')
+                        target, correction = self.latest, dict(request='again', item='d')
+                    attempt = self.run_item('stage', **correction, replaces=target, revision=0,
+                                            events=self.events, **extension)
+                    self.assertEqual(attempt, {'status': 'unknown'})
+                    if retry == 'prepare':
+                        self.assertNotIn('fields', self.run_item('prepare', **correction, **extension))
+                    else:
+                        standalone = self.run_item('stage', **correction, events=[], **extension)
+                        replay = self.run_item('advance', related=correction, events=[], approved=True,
+                                               revision=standalone.get('revision', 1))
+                        self.assertNotIn('fields', replay)
+                        self.assertNotIn('revision', standalone)
+                    if not rejected:
+                        meal = dict(write['fields'], id='meal')
+                        self.run_item('resolve', **self.lunch, event=meal)
+                        self.events = [meal]
+                        update = dict(operation='update', event=meal, events=self.events)
+                        first = self.run_item('stage', **target, replaces=self.lunch, revision=0,
+                                              **update, **self.window('12:30', '13:05'))
+                        final = self.run_item('stage', **correction, replaces=target, revision=first['revision'],
+                                              **update, **self.window('12:30', '13:10'))
+                        ready = self.advance(final, related=correction)
+                        self.assertEqual((ready['operation'], ready['fields']['eventId']), ('update', 'meal'))
+
+    def test_legacy_dependency_on_a_refused_change_is_reserved_only_in_its_scope(self):
+        self.prepare(event=self.book, change='shorten', minutes=30)
+        self.run_item('resolve', rejected=True)
+        refused = self.run_item('stage', **self.lunch, related=self.first, revision=0, events=[self.book],
+                                operation='update', event=self.call, change='move', minutes=60)
+        self.assertEqual(refused['status'], 'failed')
+        create = dict(operation='create', summary='Обед', **self.window('13:00', '14:00'))
+        dependent = dict(request=self.lunch['request'], item='meal', **create)
+        for scope in ({}, dict(owner='other'), dict(calendar='other')):
+            with self.subTest(scope=scope):
+                result = self.run_item('prepare', **scope, **dependent, dependsOn=self.lunch['item'])
+                self.assertEqual(result, {'status': 'skipped', 'reason': 'unverified_dependency'})
+                expected = 'ready' if scope else 'unknown'
+                self.assertEqual(self.run_item('prepare', **scope, **dependent)['status'], expected)
+                self.run_item('stage', **scope, **self.latest, events=[], replaces=self.lunch, revision=0, **create)
+                self.assertEqual(self.run_item('prepare', **scope, **self.latest, **create)['status'], expected)
+
     def test_invalid_or_out_of_scope_reference_does_not_reserve_an_independent_key(self):
         create = dict(operation='create', summary='Обед', **self.window('12:30', '13:10'))
         self.run_item('prepare', owner='other', **self.lunch, **create)

@@ -442,10 +442,16 @@ def resolve(db, key, item, now, status, plan):
 
 def reserve_intent(db, key, relation, target):
     """Keep a refused change bound to its original target across retries."""
-    db.execute(f"""INSERT OR IGNORE INTO calendar_intents
-                   SELECT ?,?,?,?,?,request,item FROM operations WHERE {KEY}
-                   AND (? != 'dependsOn' OR json_extract(plan, '$.operation')='update')""",
-               (*key, relation, *target, relation))
+    operation = db.execute(f"SELECT json_extract(plan, '$.operation') FROM operations WHERE {KEY}",
+                           target).fetchone()
+    if operation:
+        if relation == 'dependsOn' and operation[0] != 'update':
+            return
+    elif not db.execute(f'SELECT 1 FROM calendar_intents WHERE {KEY}', target).fetchone():
+        # A refused predecessor has only an intent. A missing reference has neither.
+        return
+    db.execute('INSERT OR IGNORE INTO calendar_intents VALUES (?,?,?,?,?,?,?)',
+               (*key, relation, *target[2:]))
 
 
 def dependency_error(db, key, item, *, reserve=False):

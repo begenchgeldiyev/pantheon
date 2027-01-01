@@ -125,12 +125,12 @@ function asksForPhotos(text:string){
 const photoQuestion='Какие 1–3 блюда показать на фото? Укажите названия или номера.';
 
 function containsPhotoLink(text:string){
-  // Even a capitalized word after a number can be a bare domain (e.g. 1.Москва).
-  if(/^[ \t]*\d{1,2}\.(?:москва|онлайн|сайт|рус|дети|орг|ком|нет|католик|бел|мон|срб|мкд|укр)(?:\s|$)/imu.test(text))return true;
-  // Insert spaces only for detection. Keep the original prose and check the rest of each line.
+  // A numbered word can itself be a domain, even before punctuation (e.g. 1.Москва.).
+  if(/^[ \t]*\d{1,2}\.(?:рф|москва|онлайн|сайт|рус|дети|орг|ком|нет|католик|бел|мон|срб|мкд|укр|бг|ею)(?!\p{L})/imu.test(text))return true;
+  // Space compact prose only for detection. Leave any following .рф or other link intact.
   return containsLink(text
-    .replace(/^([ \t]*\d{1,2})\.(?=[А-ЯЁ][а-яё]{2,}(?:\s|$))/gmu,'$1. ')
-    .replace(/(^|\s)(ст|ч)\.(?=лож(?:к[аиу]|ек)(?:\s|$))/giu,'$1$2. '));
+    .replace(/^([ \t]*\d{1,2})\.(?=[а-яё]+(?![\p{L}\p{M}\p{N}_/-]))/gimu,'$1. ')
+    .replace(/(^|\s)(ст|ч)\.(?=лож(?:к[аиу]|ек)(?![\p{L}\p{M}\p{N}_/-]))/giu,'$1$2. '));
 }
 
 function renderPhotoQuestion(requests:{name:string}[]){

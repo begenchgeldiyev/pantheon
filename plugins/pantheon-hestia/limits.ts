@@ -23,20 +23,41 @@ export async function readLimits(): Promise<string> {
   }
 }
 
-const periods = new Map([
-  ['час', '1 ч'], ['окно', 'Окно'], ['день', 'День'], ['сутки', 'День'],
-  ['неделя', 'Неделя'], ['месяц', 'Месяц'],
-]);
+const normalize = (value: string) => value.trim().replace(/ +/g, ' ').toLowerCase();
 
-function period(label: string) {
-  const name = label.toLowerCase();
+// Keep the helper's aliases in sync with pantheon-dialogue, but only print known periods.
+function period(label: unknown) {
+  if (typeof label !== 'string') return;
+  const name = normalize(label);
+  if (/^(?:неделя|недельный|7 дней|weekly)$/.test(name)) return 'Неделя';
+  if (/^(?:день|сутки|дневной|суточный|24 часа|daily)$/.test(name)) return 'День';
+  if (/^(?:месяц|месячный|monthly)$/.test(name)) return 'Месяц';
+  if (/^(?:пятичасовой|5-часовой|5 ?h)$/.test(name)) return '5 ч';
+  if (name === 'окно') return 'Окно';
+  if (name === 'час') return '1 ч';
   const hours = name.match(/^(?:окно (?:· )?)?([1-9]\d?) ?ч(?:ас|аса|асов|\.)?$/u);
-  return hours ? `${hours[1]} ч` : periods.get(name);
+  if (hours) return hours[1] === '24' ? 'День' : hours[1] + ' ч';
+}
+
+const tomsk = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Asia/Tomsk', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+});
+
+function timestamp(value: unknown, allowDate = false) {
+  if (typeof value !== 'string') return;
+  const match = value.match(/^([1-9]\d{3})-(\d\d)-(\d\d)(T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/);
+  if (!match) return;
+  const [, year, month, day, time] = match;
+  const date = new Date(Date.UTC(+year, +month - 1, +day));
+  if (date.toISOString().slice(0, 10) !== value.slice(0, 10)) return;
+  if (!time) return allowDate ? day + '.' + month + '.' + year + ' (точное время неизвестно)' : undefined;
+  const instant = Date.parse(value);
+  if (Number.isFinite(instant)) return tomsk.format(instant).replace(',', '');
 }
 
 const months = [
-  'янв января', 'фев февраля', 'мар марта', 'апр апреля', 'май мая', 'июн июня',
-  'июл июля', 'авг августа', 'сен сент сентября', 'окт октября', 'ноя ноября', 'дек декабря',
+  'янв января', 'фев февр февраля', 'мар марта', 'апр апреля', 'май мая', 'июн июня',
+  'июл июля', 'авг августа', 'сен сент сентября', 'окт октября', 'ноя нояб ноября', 'дек декабря',
 ];
 
 function resetTime(value: string) {
@@ -49,43 +70,87 @@ function resetTime(value: string) {
   return `${date[1]} ${day} ${date[3]} (точное время неизвестно)`;
 }
 
-export function formatLimits(raw: string, key: string): string {
-  if (!key || key !== key.trim() || /[*\r\n]/.test(key) || key === 'Сбросы' ||
-      key.startsWith('Осталось лимитов · ')) return limitsUnavailable;
-  const lines = raw.split(/\r?\n/);
-  const header = `**${key}**`;
-  const start = lines.indexOf(header);
-  if (start < 0 || lines.some((line, i) =>
-    i !== start && line.trim().match(/^\*\*([^*]+)\*\*$/)?.[1].trim() === key)) return limitsUnavailable;
+type Reading = {period?: unknown; remaining?: unknown; reset?: string; source?: unknown; observed?: string};
 
-  const readings = new Map<string, string>();
-  let partial = false;
+function jsonReadings(raw: string, key: string): Reading[] | undefined {
+  let data;
+  try { data = JSON.parse(raw); } catch { return; }
+  if (data?.version !== 1 || !Array.isArray(data.subscriptions)) return;
+  const matches = data.subscriptions.filter((s: {name?: unknown}) =>
+    typeof s?.name === 'string' && normalize(s.name) === key);
+  if (matches.length !== 1 || !Array.isArray(matches[0].periods)) return;
+  return matches[0].periods.map((p: Record<string, unknown> | null) => ({
+    period: p?.period, remaining: p?.remaining, source: p?.source,
+    reset: timestamp(p?.reset, true), observed: timestamp(p?.observedAt),
+  }));
+}
+
+function legacyReadings(raw: string, key: string): Reading[] | undefined {
+  const lines = raw.split(/\r?\n/);
+  let start = -1;
+  for (const [i, line] of lines.entries()) {
+    const heading = line.trim().match(/^\*\*([^*]+)\*\*$/)?.[1];
+    if (!heading || normalize(heading) !== key) continue;
+    if (start !== -1) return;
+    start = i;
+  }
+  if (start < 0) return;
+
+  const rows: Reading[] = [];
   for (const line of lines.slice(start + 1)) {
     if (!line || /^[—─-]+$/.test(line) || /^\*\*.+\*\*$/.test(line)) break;
-    // Never resume after a malformed heading or a diagnostic. The next
-    // reading could belong to a different subscription.
-    const row = line.match(/^([^*\r\n]{1,72}) — (?:осталось ([^ ]+)(?: · сброс(?: (.*))?)?|сброс (.+))$/u);
+    if (/^Недоступно · [^*]+$/.test(line)) {
+      rows.push({});
+      continue;
+    }
+    const row = line.match(/^([^*\r\n]{1,72}) — (?:осталось(?: ([^·*]*))?(?: · сброс(?: ([^*]*))?)?|сброс(?: ([^*]*))?)$/u);
     if (!row) {
-      partial = true;
+      // An unknown line may begin another subscription. Never resume after it.
+      rows.push({});
       break;
     }
-    const name = period(row[1]);
+    const percent = row[2]?.match(/^((?:100|\d{1,2})(?:\.\d+)?)%$/);
+    rows.push({period: row[1], remaining: percent ? Number(percent[1]) : undefined,
+      reset: resetTime(row[3] ?? row[4] ?? '')});
+  }
+  return rows;
+}
+
+export function formatLimits(raw: string, key: string): string {
+  if (typeof raw !== 'string' || typeof key !== 'string' || Buffer.byteLength(raw) > 16384) return limitsUnavailable;
+  const id = normalize(key);
+  if (!id || /[*\r\n]/.test(key) || id === 'сбросы' || id.startsWith('осталось лимитов · ')) return limitsUnavailable;
+  const input = raw.trim();
+  const json = input.startsWith('{');
+  const rows = json ? jsonReadings(input, id) : input.startsWith('**') && legacyReadings(input, id);
+  if (!rows) return limitsUnavailable;
+
+  const readings = new Map<string, string | null>();
+  let partial = false;
+  for (const row of rows) {
+    const name = period(row.period);
     if (!name) {
       partial = true;
       continue;
     }
-    if (readings.has(name)) return limitsUnavailable;
-    const percent = /^(?:100|[1-9]?\d)%$/.test(row[2]) ? row[2] : undefined;
-    const reset = resetTime(row[3] ?? row[4] ?? '');
-    if (!percent && !reset) {
+    const {remaining, reset, source, observed} = row;
+    const valid = typeof remaining === 'number' && Number.isFinite(remaining) && remaining >= 0 && remaining <= 100;
+    // Even an unusable reading counts when checking for duplicate periods.
+    if (readings.has(name) || source === 'failed' || (!valid && !reset)) {
+      readings.set(name, null);
       partial = true;
       continue;
     }
-    const left = percent ? `осталось ${percent}` : 'остаток неизвестен';
-    readings.set(name, `${name} — ${left}, ${reset ? 'сброс ' + reset : 'срок сброса неизвестен'}.`);
+    const left = valid ? `осталось ${remaining}%` : 'остаток неизвестен';
+    const parts = [left, reset ? 'сброс ' + reset : 'срок сброса неизвестен'];
+    if (source === 'cached') parts.push('данные из кеша');
+    else if (json && source !== 'fresh') parts.push('свежесть неизвестна');
+    if (observed) parts.push('замер ' + observed);
+    readings.set(name, `${name} — ${parts.join(', ')}.`);
   }
-  if (!readings.size) return limitsUnavailable;
-  const reply = ['Лимиты всей подписки Гестии (время по Томску)', ...readings.values()];
+  const lines = [...readings.values()].filter(Boolean);
+  if (!lines.length) return limitsUnavailable;
+  const reply = ['Лимиты всей подписки Гестии (время по Томску)', ...lines];
   if (partial) reply.push('Часть данных недоступна.');
   const text = reply.join('\n');
   return text.length <= 3800 ? text : limitsUnavailable;

@@ -89,8 +89,17 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
     assert.equal(await admitTelegram(cfg,account,{update_id:id+1000,message}),false);
     await gateway.idle();
   }
-  for(const actor of [11,22])for(const question of ['Лимиты','Сколько токенов осталось?','Когда обновится лимит?']){
-    await ask(actor,question);
+  const header={message_id:34,forum_topic_created:{name:'Еда',icon_color:7322096}};
+  const entity=type=>({type,offset:0,length:6});
+  const questions=[
+    ['Лимиты'],['Сколько токенов осталось?'],['Когда обновится лимит?'],
+    ['Лимиты',{reply_to_message:header}],
+    ['Лимиты',{entities:[entity('bold')]}],
+    ['Когда обновится лимит?',{reply_to_message:{...header,chat:{id:Number(forum)},message_thread_id:34},
+      entities:['italic','underline','strikethrough','spoiler'].map(entity)}],
+  ];
+  for(const actor of [11,22])for(const [question,extra] of questions){
+    await ask(actor,question,extra);
     assert.equal(sent.length,1);
     const {target,part}=sent.pop();
     assert.deepEqual(target,{account,forum,topic:'34',message:String(id)});
@@ -101,21 +110,41 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
   }
   assert.equal(readFileSync(file,'utf8'),JSON.stringify(state));
   await ask(99,'Лимиты');
-  await ask(22,'Лимиты',{forward_origin:{}});
+  for(const actor of [11,22])await ask(actor,'Лимиты',{reply_to_message:header,forward_origin:{}});
   access.membershipPaused=true;
   await ask(11,'Лимиты');
   access.membershipPaused=false;
   assert.equal(sent.length,0);
   assert.equal(runs.length,0);
   for(const text of ['Лимиты бюджета','Переведи Гестию на GPT Personal','/status'])await ask(22,text);
-  await ask(11,'Лимиты',{entities:[{type:'blockquote',offset:0,length:6}]});
-  assert.deepEqual(runs.map(r=>r.text),['Лимиты бюджета','Переведи Гестию на GPT Personal','/status','Лимиты']);
-  assert.equal(reads(),6);
+  assert.deepEqual(runs.map(r=>r.text),['Лимиты бюджета','Переведи Гестию на GPT Personal','/status']);
+  const excluded=[
+    {reply_to_message:{message_id:34,text:'Расходы'}},
+    {reply_to_message:{...header,text:'Расходы'}},
+    {reply_to_message:{...header,message_id:35}},
+    {reply_to_message:{...header,message_thread_id:35}},
+    {reply_to_message:{...header,chat:{id:-100222}}},
+    {reply_to_message:header,quote:{text:'Лимиты'}},
+    {external_reply:{}},{audio:{file_id:'fixture'}},
+    {entities:[{...entity('bold'),length:7}]},
+    ...['blockquote','expandable_blockquote','text_link','url','code','pre'].map(type=>({
+      entities:[entity('bold'),entity(type)]})),
+  ];
+  for(const actor of [11,22])for(const extra of excluded){
+    await ask(actor,'Лимиты',extra);
+    const run=runs.pop();
+    assert.equal(run.actor,String(actor));
+    assert.equal(run.text,'Лимиты');
+    assert.equal(sent.length,0);
+  }
+  const direct=2*questions.length;
+  assert.equal(runs.length,3);
+  assert.equal(reads(),direct);
 
   rmSync(file);
   await ask(22,'Лимиты');
   assert.equal(sent.pop().part.text,limitsUnavailable);
-  assert.equal(reads(),6);
+  assert.equal(reads(),direct);
   publish();
   rmSync(helper);
   await ask(11,'Лимиты');
@@ -124,9 +153,9 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
   // A new revision during lookup invalidates even an otherwise identical selection.
   install(`printf '%s' '${JSON.stringify({...state,revision:2})}' > "$HOME/profiles.json"`);
   await ask(11,'Лимиты');
-  assert.equal(claims.length,8);
+  assert.equal(claims.length,direct+2);
   assert.doesNotMatch(JSON.stringify(claims),/Private|Other|GPT Team|51%/);
-  assert.equal(reads(),7);
+  assert.equal(reads(),direct+1);
   publish();
   install();
   for(const revoke of [()=>{state.revision++;publish()},()=>{access.membershipPaused=true},
@@ -139,5 +168,5 @@ printf '%s\\n' '**Осталось лимитов · 11:11**' '**Private**' 'Н�
     assert.ok(reached);
     assert.equal(sent.length,0);
   }
-  assert.equal(runs.length,4);
+  assert.equal(runs.length,3);
 });

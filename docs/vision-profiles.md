@@ -16,7 +16,9 @@ For a verified forum candidate only, pass `reserves=[...]` to `prepare` with an 
 
 Use the owner's original private Telegram message to Zeus. «Переведи Гестию на GPT Personal» selects an independent profile; «Переведи Гестию на общий профиль» requires the three profiles to agree and follows subsequent common changes. «Резерв Гестии: GPT Team, Kimi» replaces the ordered list, «Резерв Гестии: нет» clears it. The primary cannot also be a reserve. Both roles prevent connection removal, even during a pause. «Модели» shows the configured and currently available choices. «Лимиты Гестии» reports tracked account limits, not usage attributed to this agent.
 
-In the forum, either participant can ask «Лимиты», «Сколько токенов осталось?» or «Когда обновится лимит?» as a standalone text message. Hestia answers in the same topic without a model call. The figures cover the entire active tracked subscription, including a reserve when selected. Only available period readings and Tomsk reset times are shown. Missing data is marked unavailable. Account details, the full report and management controls stay private to Zeus.
+In the forum, either participant can ask «Лимиты», «Сколько токенов осталось?» or «Когда обновится лимит?» as a standalone text message. Hestia answers in the same topic without a model call. The figures cover the entire active tracked subscription, including a reserve when selected.
+
+Hestia reads either [helper format](dialogue.md#subscription-limits) locally, the Russian text report or version 1 JSON. It shows remaining percentages and resets by period, uses Tomsk time and marks cached or incomplete readings. A duplicate subscription block makes the answer unavailable. A duplicate period affects only that period. Account details, reset counts, the full report and management controls stay private to Zeus.
 
 «Пауза Гестии», «Возобнови Гестию», «Отключи календарь Гестии» and «Включи календарь Гестии» require the private permission handler. The membership pause is independent. Reconcile the profile snapshot against the access store before restart after an interrupted settings change.
 

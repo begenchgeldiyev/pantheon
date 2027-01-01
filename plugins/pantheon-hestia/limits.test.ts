@@ -58,11 +58,77 @@ test('fails closed on missing, ambiguous or unreadable data', () => {
 });
 
 test('separators, malformed headings and stray lines end attribution', () => {
-  for (const boundary of ['———', '', '**Other*', ' **Other**', 'Other', 'Недоступно · secret']) {
+  for (const boundary of ['———', '', '**Other*', ' **Other**', 'Other', 'Unexpected · secret', '**Сбросы**']) {
     expect(format(boundary, 'Неделя — осталось 74%')).toBe(limitsUnavailable);
     const text = format('День — осталось 40%', boundary, 'Неделя — осталось 74%');
     expect(text).toContain('40%');
     expect(text).not.toContain('74%');
+  }
+});
+
+const report = (...subscriptions: unknown[]) => JSON.stringify({version: 1, subscriptions});
+const json = (...periods: unknown[]) => formatLimits(report(
+  {name: ' OWNER   Private ', periods, resets: 941, error: 'secret'},
+  {name: 'Other', periods: [{period: 'monthly', remaining: 78}]}), 'Owner Private');
+
+test('v1 renders only known readings, converting instants across midnight and marking cache', () => {
+  const text = json(
+    {period: 'weekly', remaining: 83.5, reset: '2026-12-10T19:45:00Z', source: 'fresh'},
+    {period: '5h', remaining: 11, observedAt: '2026-12-10T22:05:00+05:00', source: 'cached'},
+    {period: 'День', remaining: 98, reset: '2026-12-17', source: 'failed'},
+    {period: 'private label', remaining: 94});
+  expect(text).toContain('по Томску');
+  expect(text).toContain('Неделя — осталось 83.5%, сброс 11.12.2026 02:45');
+  expect(text).toMatch(/5 ч — осталось 11%.*кеш.*11\.12\.2026 00:05/);
+  expect(text).toContain('Часть данных недоступна');
+  expect(text).not.toMatch(/98%|94%|78%|941|17\.12|День|owner|private|other|secret|fresh|failed/i);
+});
+
+test('v1 validates dates, offsets and percentages independently', () => {
+  const text = json(null, {period: 'daily', reset: '2028-02-29', source: 'secret'},
+    {period: 'monthly', remaining: 0, reset: '2027-02-29T11:00Z'},
+    {period: '7 дней', remaining: 100, reset: '2027-02-21T11:00', observedAt: '2027-02-21'});
+  expect(text).toContain('День — остаток неизвестен, сброс 29.02.2028 (точное время неизвестно)');
+  expect(text).toContain('Месяц — осталось 0%, срок сброса неизвестен');
+  expect(text).toContain('Неделя — осталось 100%, срок сброса неизвестен');
+  expect(text).not.toMatch(/secret|2027|\d\d:\d\d/i);
+  for (const remaining of ['8%', '73', null, [], true, -0.1, 100.1]) {
+    expect(json({period: '5h', remaining})).toBe(limitsUnavailable);
+  }
+});
+
+test('both formats reject normalized duplicate blocks, even when one has no periods', () => {
+  const plan = {name: 'Owner Private', periods: [{period: 'weekly', remaining: 83}]};
+  const legacy = '**Осталось лимитов · 11:15**\n** owner   PRIVATE **\nНеделя — осталось 83%';
+  expect(formatLimits(legacy, plan.name)).toContain('83%');
+  for (const raw of [report(plan, {name: '  OWNER   PRIVATE '}), legacy + '\n**Owner Private**',
+    report({name: plan.name, periods: {}}), report(plan).slice(0, -1), report(plan).replace('"version":1', '"version":2'),
+    '{\n' + legacy, report(plan) + ' '.repeat(16384)])
+    expect(formatLimits(raw, plan.name)).toBe(limitsUnavailable);
+});
+
+test('duplicate aliases suppress only their own period, even for failed or empty rows', () => {
+  expect(json({period: 'daily', source: 'failed'}, {period: 'День', remaining: 22})).toBe(limitsUnavailable);
+  expect(format('Неделя — осталось 22%', '7 дней — осталось')).toBe(limitsUnavailable);
+  for (const text of [
+    json({period: '5h', remaining: 22}, {period: '5-часовой', source: 'failed'},
+      {period: 'пятичасовой', remaining: 44}, {period: 'недельный', remaining: 83}),
+    format('24 часа — осталось 22%', 'суточный — осталось', 'Дневной — осталось 44%', 'Weekly — осталось 83%'),
+  ]) {
+    expect(text).toContain('Неделя — осталось 83%');
+    expect(text).toContain('Часть данных недоступна');
+    expect(text).not.toMatch(/22%|44%|День|5 ч/);
+  }
+});
+
+test('recognized partial legacy rows keep safe values and later periods', () => {
+  for (const value of ['', ' --%', ' bad value', ' 101%', ' 1e1%']) {
+    const text = format('Недоступно · secret', 'День — осталось' + value + ' · сброс в 13:15',
+      'Месячный — осталось 48.5% · сброс', 'Неделя — осталось 72% · сброс чт 29 февр');
+    expect(text).toContain('День — остаток неизвестен, сброс в 13:15');
+    expect(text).toContain('Месяц — осталось 48.5%, срок сброса неизвестен');
+    expect(text).toContain('Неделя — осталось 72%, сброс чт 29 февр');
+    expect(text).not.toMatch(/secret|bad|101%|1e1%|51%/);
   }
 });
 

@@ -73,7 +73,7 @@ test('quota failover returns to primary; invalid routes, permissions and generat
   assert.equal(sharedQuotaSource(cfg),null);
 });
 
-test('shared quota reads one private snapshot and respects tracking, identity and fences', t=>{
+function quotaFixture(t) {
   const dir=mkdtempSync(join(tmpdir(),'shared-quota-'));
   t.after(()=>{delete process.env.PANTHEON_PROFILE_FILE;rmSync(dir,{recursive:true});});
   const file=process.env.PANTHEON_PROFILE_FILE=join(dir,'profiles.json');
@@ -89,6 +89,51 @@ test('shared quota reads one private snapshot and respects tracking, identity an
     writeFileSync(inventory,JSON.stringify(rows),{mode:0o600});
   };
   const expected={key:'Kimi',connectionId:'kimi',generation:'v3',route:p.route,revision:7};
+  return {file,inventory,p,state,row,rows,cfg,save,expected};
+}
+
+test('shared quota checks display names and effective helper labels separately, even for missing connections', t=>{
+  const {state,row,rows,cfg,save,expected}=quotaFixture(t);
+  row.quotaName='Owner private';
+  const source={...expected,key:row.quotaName};
+  for (const [name,quotaName] of [
+    [' KIMI   pro ','Different'],
+    ['Hidden','OWNER  PRIVATE'],
+    [' Owner   Private ',undefined],
+  ]) {
+    delete state.labels;
+    delete state.quotaLabels;
+    rows[1]={id:'other',generation:'v4',name,quotaName,models:[]};
+    state.tracking={kimi:'tracked',other:'hidden'};
+    save();
+    assert.equal(sharedQuotaSource(cfg),null);
+    delete state.tracking.other;
+    save();
+    assert.equal(sharedQuotaSource(cfg),null);
+    rows.pop();
+    state.labels={other:name};
+    state.quotaLabels={other:quotaName};
+    save();
+    assert.equal(sharedQuotaSource(cfg),null);
+  }
+  delete state.labels;
+  state.quotaLabels={other:'OWNER  PRIVATE'};
+  save();
+  assert.equal(sharedQuotaSource(cfg),null);
+  // An explicit alias replaces the display name for helper matching only.
+  state.labels={other:'Owner private'};
+  state.quotaLabels={other:'Kimi Pro'};
+  save();
+  assert.deepEqual(sharedQuotaSource(cfg),source);
+  state.labels.other='Kimi Pro';
+  state.quotaLabels.other='Owner private';
+  rows.push({id:'other',generation:'v4',name:'Owner private',quotaName:'Kimi Pro',models:[]});
+  save();
+  assert.deepEqual(sharedQuotaSource(cfg),source);
+});
+
+test('shared quota reads one private snapshot and respects tracking, identity and fences', t=>{
+  const {file,inventory,p,state,row,rows,cfg,save,expected}=quotaFixture(t);
   save();
   assert.deepEqual(sharedQuotaSource(cfg),expected);
   assert.equal(readFileSync(file,'utf8'),JSON.stringify(state));

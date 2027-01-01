@@ -119,6 +119,23 @@ function quotaIdentifier(id) {
   return typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(id) && !Object.hasOwn(Object.prototype, id);
 }
 
+function ambiguousQuotaSource(state, rows, row) {
+  // Zeus checks display names and helper labels independently, before filtering by tracking.
+  const normalize = value => value?.trim().replace(/ +/g, ' ').toLowerCase();
+  const display = normalize(row.name);
+  const label = normalize(row.quotaName ?? row.name);
+  const conflicts = (name, quotaName) => normalize(name) === display || normalize(quotaName ?? name) === label;
+  if (rows.some(r => r !== row && conflicts(r.name, r.quotaName))) return true;
+
+  // A cached reading may still refer to a missing connection. Live rows supersede saved labels.
+  const present = new Set(rows.map(r => r.id));
+  const saved = new Set([...Object.keys(state.labels ?? {}), ...Object.keys(state.quotaLabels ?? {})]);
+  for (const id of saved) {
+    if (!present.has(id) && conflicts(state.labels?.[id], state.quotaLabels?.[id])) return true;
+  }
+  return false;
+}
+
 export function sharedQuotaSource(cfg) {
   try {
     const registry = cfg?.models?.providers;
@@ -136,7 +153,7 @@ export function sharedQuotaSource(cfg) {
     const key = row.quotaName ?? row.name;
     if (typeof key !== 'string' || !/^[\p{L}\d ._()+/-]{1,72}$/u.test(key) || !/[\p{L}\d]/u.test(key) ||
         key !== key.trim() || /^(?:Сбросы|Осталось лимитов|Лимиты|Недоступно)$/iu.test(key) ||
-        rows.some(r=>r !== row && (r.quotaName ?? r.name) === key)) return null;
+        ambiguousQuotaSource(state, rows, row)) return null;
     return {key, connectionId, generation, route, revision};
   } catch { return null; }
 }

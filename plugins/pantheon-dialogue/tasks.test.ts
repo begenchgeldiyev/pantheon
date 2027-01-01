@@ -113,12 +113,41 @@ for (const voice of [false, true]) {
     expect(completed).toMatch(/✅|☑|✓|\[x\]|выполн|готов|заверш|сделан/u);
   });
 
-  test(`«пока не записывай» leaves the whole list unchanged (${voice ? 'voice' : 'text'})`, async () => {
+  test(`conflicting instructions ask once and leave both projects unchanged (${voice ? 'voice' : 'text'})`, async () => {
     const f = fixture();
     await f.reply(save, voice);
-    const before = await f.reply(all);
-    await f.dispatch(update + ', но пока не записывай', voice);
-    expect(await f.reply(all)).toBe(before);
+    await f.reply('Запомни задачи проекта Атлас: карта', voice);
+    const lists = async () => [await f.reply(all), await f.reply('Покажи все задачи проекта Атлас')];
+    const before = await lists();
+    for (const command of [
+      update + ', но пока не записывай',
+      update + '. Не записывать!',
+      update + ' — пока не сохранять',
+      update + ' пока не вносить',
+      update + ' в проекте Атлас',
+      'В задачи проекта Маяк добавь поиск, а в проект Атлас — импорт',
+      'В задачи проекта Маяк добавь поиск и импорт для проекта Атлас',
+      'Запомни задачи проекта Маяк: поиск. Потом обсудим',
+      'Переименуй задачу экспорт в импорт по проекту Атлас в проекте Маяк',
+    ]) {
+      const question = await f.reply(command, voice);
+      expect(question.match(/\?/g)).toHaveLength(1);
+      expect(await lists()).toEqual(before);
+    }
+  });
+
+  test(`single-project titles stay editable (${voice ? 'voice' : 'text'})`, async () => {
+    const f = fixture();
+    const show = 'Покажи все задачи проекта «Проект А»';
+    await f.reply('В задачи проекта «Проект А» добавь вход в проект, релиз v1.2 и экспорт!', voice);
+    once(await f.reply(show), 'вход в проект', 'релиз v1.2', 'экспорт');
+    await f.reply('Переименуй задачу вход в проект в выход из проекта в проекте Проект А', voice);
+    await f.reply('Отметь задачу выход из проекта выполненной в проекте Проект А', voice);
+    expect(await f.reply(show)).toContain('выход из проекта — выполнено');
+    await f.reply('Удали задачу выход из проекта из проекта Проект А', voice);
+    const remaining = await f.reply(show);
+    expect(remaining).not.toMatch(/вход|выход/);
+    once(remaining, 'релиз v1.2', 'экспорт');
   });
 }
 

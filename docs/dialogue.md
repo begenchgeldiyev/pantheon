@@ -561,9 +561,10 @@ Try these as separate messages. Project names may be quoted or spoken.
    only its ID so a replay cannot change a project added later.
    A question such as «Экспорт уже готов, ещё нужен импорт?» with a matching
    task prompts one clarification and leaves the list unchanged. The same
-   applies to conflicting instructions such as «Экспорт уже готов, ещё нужен
-   импорт, но пока не записывай». Send a new instruction to make the change.
-   List queries can end in a question mark.
+   applies to a refusal such as «Экспорт уже готов, ещё нужен импорт. Не
+   записывать!» or an additional project such as «В задачи проекта Маяк
+   добавь поиск, а в проект Атлас — импорт». Neither list changes. Send a
+   separate instruction for each project. List queries can end in a question mark.
 3. After a different topic or restart, «Покажи, что осталось по Маяку» or
    «Покажи задачи проекта Маяк» lists фильтр and импорт. «Покажи все задачи
    проекта Маяк» also shows экспорт marked complete.

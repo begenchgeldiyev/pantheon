@@ -14,6 +14,7 @@ type Command =
   | { op: 'followup'; task: string; items: string[] };
 
 const clarify = 'Какой проект и какую задачу ты имеешь в виду?';
+const clarifyChange = 'Какое изменение внести в список задач?';
 const tooLong = 'Слишком длинный список. Изменения не сохранены.';
 const key = (text: string) => text.toLowerCase().replace(/ё/g, 'е');
 const same = (a: string, b: string) => key(a) === key(b);
@@ -42,7 +43,9 @@ function parse(raw: string): Command | undefined {
   if (rename) return { op: 'rename', project: unquote(rename[2]), change: rename[1] };
   const complete = text.match(/^отметь задачу (.+?) выполненной(?: в проекте (.+))?$/iu);
   if (complete) return { op: 'done', task: unquote(complete[1]), project: complete[2] && unquote(complete[2]) };
-  const remove = text.match(/^удали задачу (.+?)(?: из проекта (.+))?$/iu);
+  // Match the final qualifier so a title can itself end in «из проекта».
+  const remove = text.match(/^удали задачу (.+) из проекта (.+)$/iu) ??
+    text.match(/^удали задачу (.+)$/iu);
   if (remove) return { op: 'remove', task: unquote(remove[1]), project: remove[2] && unquote(remove[2]) };
   const follow = text.match(/^(.+?) уже готов[аоы]?(?:[,.]|\?[.!?]*)? (?:и )?ещ[её] нуж(?:ен|на|но|ны) (.+)$/iu);
   if (follow) return { op: 'followup', task: unquote(follow[1]), items: items(follow[2]) };
@@ -93,14 +96,15 @@ function resolveRename(project: Project, change: string) {
   return { task, replacement };
 }
 
-// Only inspect recognized writes. A refusal or a second instruction can
-// otherwise become a literal title when splitting the list on commas and «и».
-function unclearWrite(raw: string, cmd: Command) {
-  if (raw.includes('?') || /(?:^|[\s,;:.!])(?:или|но|а не)(?=$|[\s,;:.!])/iu.test(raw)) return true;
-  if (/(?:^|[\s,;:.!])не\s+(?:записывай|сохраняй|запоминай|вноси|добавляй|отмечай|удаляй|меняй|трогай|делай|надо|нужно|стоит)(?!\p{L})/iu.test(raw)) return true;
-  const titles = 'items' in cmd ? cmd.items : cmd.op === 'rename' ? [cmd.change] : [];
-  return titles.some(title => /^не\s/iu.test(title) ||
-    /(?:^|[\s,;:.!])(?:добавь|запиши|запомни|отметь|удали|переименуй|напомни|запланируй|поставь|покажи)(?!\p{L})/iu.test(title));
+// Check free text after consuming the supported clauses and project suffix.
+// A standalone «не» negates a write regardless of the following verb form.
+function unclearName(text: string, field: 'project' | 'task') {
+  if (/[;!…]|[.:](?=\s|$)|\s[-–—]\s|(?:^|,\s*)а\s/iu.test(text)) return true;
+  const words = key(text).match(/[\p{L}\d]+/gu) ?? [];
+  return words.some((word, i) =>
+    /^(?:не|нет|нельзя|но|или|либо)$/u.test(word) ||
+    /^(?:добавь|запиши|запомни|отметь|удали|переименуй|напомни|запланируй|поставь|покажи)$/u.test(word) ||
+    /^проект(?:а|е|у|ом)?$/u.test(word) && i + 1 < words.length && (i > 0 || field === 'task'));
 }
 
 function apply(state: State, cmd: Command, raw: string): { text?: string; changed?: boolean } | undefined {
@@ -120,7 +124,8 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
   // Let ordinary conversation through once. A future project could match
   // these words, so remember the ID even when there is no reply.
   if (cmd.op === 'followup' && !matches.length) return;
-  if (unclearWrite(raw, cmd)) return { text: 'Какое изменение внести в список задач?' };
+  if (raw.includes('?') || ('project' in cmd && cmd.project && unclearName(cmd.project, 'project')) ||
+      ('items' in cmd && cmd.items.some(item => unclearName(item, 'task')))) return { text: clarifyChange };
 
   let project: Project;
   let result = '';
@@ -132,6 +137,7 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
     if (!target) return { text: clarify };
     const edit = resolveRename(target, cmd.change);
     if (!edit) return { text: 'Укажешь старое и новое названия задачи в кавычках?' };
+    if (unclearName(edit.replacement, 'task')) return { text: clarifyChange };
     project = target;
     edit.task.text = edit.replacement;
     result = 'Новая формулировка задачи — «' + edit.task.text + '».';

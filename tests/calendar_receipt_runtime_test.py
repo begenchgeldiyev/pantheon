@@ -98,7 +98,7 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         plan.chmod(0o700)
 
     def call(self, message_id, *, photo=False, **args):
-        payload = dict(request=str(message_id), photo=photo, args=dict(calendar='primary', item='one', **args))
+        payload = dict(request=str(message_id), photo=photo, args={'calendar': 'primary', 'item': 'one', **args})
         result = subprocess.run([self.engine, 'run.mjs'], cwd=self.home, text=True,
                                 env=dict(HOME=str(self.home), TMPDIR=str(self.home), PATH=os.defpath,
                                          PYTHONDONTWRITEBYTECODE='1', PANTHEON_PROFILE_FILE=str(self.home / 'profile')),
@@ -120,6 +120,9 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 self.assertEqual((event['summary'], event['colorId']), ('[work] Работа над Маяком', '9'))
                 self.assertEqual(self.call(request, photo=photo, action='resolve', label='personal', event=event),
                                  {'denied': True})
+                for injection in (dict(requireLabel=False), dict(verifiedLabel='work')):
+                    self.assertEqual(self.call(request, photo=photo, action='resolve', event=event, **injection),
+                                     {'denied': True})
                 partial = self.call(request, photo=photo, action='resolve', event=dict(event, colorId='2'))
                 self.assertEqual((partial['status'], partial['time'], partial['color']), ('unknown', 'verified', 'unknown'))
                 self.assertNotIn('fields', self.call(request, photo=photo, **CREATE))
@@ -133,18 +136,45 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 self.assertNotIn('fields', uncertain)
                 for args in [CREATE, dict(action='status')]:
                     replay = self.call(request, photo=photo, **args)
-                    self.assertEqual(replay['status'], 'unknown')
-                    self.assertNotIn('fields', replay)
+                    self.assertEqual(replay, uncertain)
                 fault.unlink()
                 wrong = self.call(request, photo=photo, action='resolve', event=dict(event, id='another'))
                 self.assertEqual(wrong['status'], 'unknown')
                 checked = self.call(request, photo=photo, action='resolve', event=event)
                 self.assertEqual((checked['status'], checked['labelStatus'], checked['label']),
                                  ('verified', 'verified', 'work'))
+                self.assertEqual(self.call(request, photo=photo, action='status'), checked)
         calls = [json.loads(line) for line in (self.home / 'calls').read_text().splitlines()]
         self.assertEqual(calls, [[['verify-label'], dict(calendar='primary', label='work',
                                  event=dict(id=f'event-{request}', summary='[work] Работа над Маяком', colorId='9'))]
                                  for request in (2, 2, 3, 3)])
+
+    def test_mapping_disagreement_keeps_move_and_dependent_create_pending(self):
+        for request, choice in [(10, WORK), (20, PERSONAL)]:
+            with self.subTest(label=choice['label']):
+                original = dict(id=f'event-{request}', summary=CREATE['summary'],
+                                start=CREATE['start'], end=CREATE['end'])
+                move = dict(action='prepare', operation='update', change='move', minutes=60)
+                ready = self.call(request, **move, event=original, override=choice)
+                moved = {**original, **ready['fields']}
+                dependent = dict(action='prepare', item='mail', operation='create', dependsOn='one',
+                                 summary='Почта', start=original['start'], end=original['end'])
+                fault = self.home / 'disagree'
+                fault.touch()
+                pending = self.call(request, action='resolve', event=moved)
+                self.assertEqual(pending['status'], 'unknown')
+                self.assertEqual(pending['labelStatus'], 'unknown')
+                self.assertEqual(pending['lookup'], {'eventId': original['id']})
+                self.assertEqual(self.call(request, action='status'), pending)
+                self.assertEqual(self.call(request, **dependent)['reason'], 'unverified_dependency')
+                self.assertNotIn('fields', self.call(request + 1, photo=True, **move, event=moved))
+                fault.unlink()
+                checked = self.call(request, action='resolve', event=moved)
+                self.assertEqual((checked['status'], checked['labelStatus'], checked['label']),
+                                 ('verified', 'verified', choice['label']))
+                self.assertEqual(self.call(request, action='status'), checked)
+                self.assertEqual(self.call(request, **dependent)['status'], 'ready')
+                self.assertEqual(self.call(request + 1, photo=True, **move, event=moved)['label'], choice['label'])
 
     def test_photo_exception_survives_text_move_and_legacy_check_is_unchanged(self):
         self.call(1, action='remember', project='Маяк', classification=WORK)

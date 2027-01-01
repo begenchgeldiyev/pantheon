@@ -43,7 +43,7 @@ class CalendarTest(unittest.TestCase):
 
     def verify_move(self, item='a', minutes=60):
         move = self.prepare(item=item, event=self.reading, minutes=minutes)
-        event = dict(move['fields'], id='one')
+        event = {**self.reading, **move['fields']}
         self.assertEqual(self.run_item('resolve', item=item, event=event)['status'], 'verified')
 
     def remember(self, request='save', project='Маяк', classification=None, **values):
@@ -136,6 +136,57 @@ class CalendarTest(unittest.TestCase):
                 self.assertEqual(result['status'], 'unknown')
                 self.assertEqual(result['time'], 'verified')
         self.assertEqual(self.run_item('resolve', event=moved)['status'], 'verified')
+
+    def test_untracked_move_checks_each_observed_field_independently(self):
+        for key, value, wrong, evidence in [('summary', 'Чтение', 'Другое', 'summary'),
+                                             ('colorId', '5', '9', 'color')]:
+            with self.subTest(key=key):
+                original = dict(self.event, **{key: value})
+                fields = self.prepare(item=key, event=original)['fields']
+                self.assertEqual(set(fields), {'start', 'end', 'eventId'})
+                moved = {**original, **fields}
+                for observed in (dict(fields, id='one'), {**moved, key: wrong}):
+                    partial = self.run_item('resolve', item=key, event=observed)
+                    self.assertEqual(partial, {'status': 'unknown', 'time': 'verified',
+                                               evidence: 'unknown', 'lookup': {'eventId': 'one'}})
+                self.assertEqual(self.run_item('resolve', item=key, event=moved), {'status': 'verified'})
+
+    def test_unresolved_override_blocks_stale_moves_only_for_this_occurrence(self):
+        original = dict(self.reading, recurringEventId='series')
+        first = self.prepare(event=original, scope='occurrence', override=self.work)
+        work = {**original, **first['fields']}
+        self.resolve_classified('msg1', work, self.work)
+        pending = self.prepare(request='old', event=work, scope='occurrence', ask=True)
+        self.assertEqual(pending['status'], 'confirm')
+        change = self.prepare(request='today', event=work, scope='occurrence', override=self.personal)
+        personal = {**work, **change['fields']}
+        partial = dict(personal, colorId='9')
+        self.assertEqual(self.run_item('resolve', request='today', event=partial)['color'], 'unknown')
+        blocked = self.prepare(request='later', event=partial, scope='occurrence', at=5000)
+        self.assertEqual(blocked['status'], 'unknown')
+        self.assertNotIn('fields', blocked)
+        self.assertNotIn('fields', self.run_item('confirm', request='old'))
+        for i, other in enumerate([dict(owner='456'), dict(calendar='other'),
+                                   dict(event=dict(partial, id='two')),
+                                   dict(event=dict(partial, recurringEventId='other'))]):
+            with self.subTest(other=other):
+                move = self.prepare(request=f'other-{i}', scope='occurrence', **{'event': partial, **other})
+                self.assertEqual(move['status'], 'ready')
+        self.resolve_classified('today', personal, self.personal)
+        self.assertNotIn('fields', self.run_item('confirm', request='old'))
+        move = self.prepare(request='later', event=personal, scope='occurrence')
+        self.classified_fields(move, self.personal, 'Чтение')
+
+    def test_partial_create_blocks_moves_until_same_event_is_reconciled(self):
+        self.remember()
+        ready = self.run_item('prepare', **self.lighthouse)
+        event = dict(ready['fields'], id='one')
+        partial = dict(event, colorId='2')
+        self.assertEqual(self.run_item('resolve', event=partial)['status'], 'unknown')
+        self.assertEqual(self.run_item('resolve', event=dict(event, id='two'))['status'], 'unknown')
+        self.assertNotIn('fields', self.prepare(request='move', event=partial))
+        self.resolve_classified('msg1', event, self.work)
+        self.classified_fields(self.prepare(request='move', event=event), self.work)
 
     def test_partial_readback_can_be_reconciled_but_never_replayed(self):
         self.remember()

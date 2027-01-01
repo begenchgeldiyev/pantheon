@@ -306,7 +306,8 @@ function validReceiptArgs(args,properties,isText) {
     return Object.keys(args).every(key=>['action','calendar','item','project','classification','ambiguous'].includes(key)) &&
       (args.ambiguous===true || (nonempty(args.project) && !!args.classification));
   if ('label' in args || 'classification' in args) return false;
-  if (isText && Object.keys(args).some(key=>!Object.hasOwn(properties,key))) return false;
+  if (Object.keys(args).some(key=>!Object.hasOwn(properties,key) &&
+      (isText || !['owner','request'].includes(key)))) return false;
   if (('project' in args || 'override' in args || 'ambiguous' in args) &&
       !(args.action==='prepare' && ['create','update'].includes(args.operation))) return false;
   return !('dependsOn' in args) ||
@@ -335,24 +336,28 @@ function receiptTool(file,{owner,request},current) {
     parameters:{type:'object',required:['action','calendar','item'],properties,additionalProperties:false},
     async execute(_callId,args,signal) {
       if (!actions.includes(args?.action)) throw Error('Unsupported calendar action');
-      if (current && (!current() || signal?.aborted)) throw Error('Calendar instruction expired');
+      const checkInstruction = () => {
+        if (signal?.aborted || (current && !current())) throw Error('Calendar instruction expired');
+      };
+      checkInstruction();
       if (!validReceiptArgs(args,properties,!!current)) throw Error('Invalid calendar arguments');
-      const result = args.action==='verify_label' ? await verifyLabel(args,signal) :
-        await runCalendarHelper(join(homedir(),'bin','pantheon-dialogue','pantheon-calendar'),
-          ['--state-dir',join(dirname(file),'calendar')],{...args,owner,request},signal);
-      if (current && (!current() || signal?.aborted)) throw Error('Calendar instruction expired');
-      const details = {...result,request};
-      if (result?.status==='verified' && result.label && args.action!=='verify_label') {
-        // Only resolve carries a provider readback. A local receipt replay alone
-        // cannot establish agreement with the operator's label mapping.
-        const evidence = args.action==='resolve' ? await verifyLabel({
-          calendar:args.calendar,label:result.label,event:args.event
-        },signal) : {status:'unknown'};
-        if (current && (!current() || signal?.aborted)) throw Error('Calendar instruction expired');
-        Object.assign(details,{time:'verified',summary:'verified',color:'verified',
-          labelStatus:evidence.status,status:evidence.status});
-        if (args.action==='resolve' && evidence.status==='unknown' && args.event?.id) details.lookup = {eventId:args.event.id};
+      const local = verifiedLabel => runCalendarHelper(join(homedir(),'bin','pantheon-dialogue','pantheon-calendar'),
+        ['--state-dir',join(dirname(file),'calendar')],{...args,owner,request,requireLabel:true,verifiedLabel},signal);
+      let result = args.action==='verify_label' ? await verifyLabel(args,signal) : await local();
+      checkInstruction();
+      if (args.action==='resolve' && args.event && !args.error && !args.rejected &&
+          result?.labelStatus==='unknown' && result.label) {
+        // Only the stored intent selects the label. Finalize the same readback
+        // under the helper's write lock after the independent check succeeds.
+        const evidence = await verifyLabel({calendar:args.calendar,label:result.label,event:args.event},signal);
+        checkInstruction();
+        if (evidence.status==='verified') {
+          const confirmed = await local(evidence.label);
+          checkInstruction();
+          if (confirmed?.status==='verified') result = confirmed;
+        }
       }
+      const details = {...result,request};
       return {content:[{type:'text',text:JSON.stringify(details)}],details};
     }
   };

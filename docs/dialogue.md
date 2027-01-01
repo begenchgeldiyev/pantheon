@@ -248,8 +248,11 @@ Treat each of the following as a separate step.
    asking for a check.
 4. For classified events, Python checks identity, time, summary and color.
    Both receipt tools then call `pantheon-plan verify-label` automatically on
-   matching `resolve`. Only `labelStatus:"verified"` confirms the mapping.
-   A local `verified` receipt or a `status` lookup alone cannot confirm it.
+   matching `resolve`. Until the mapping agrees, the receipt stays `unknown`
+   across restarts. Its `lookup` and the verified provider fields remain
+   available through `status`. Only `labelStatus:"verified"` confirms the
+   mapping. A later `status` reports that saved result without a new check.
+   Standalone local CLI checks do not verify the operator's mapping.
    For other intended labels on text requests, keep using `verify_label`
    separately with the observed `id`, `summary` and `colorId`. Leave unlabelled
    events unlabelled.
@@ -280,8 +283,10 @@ category or filler like `[work] Рабочая работа`. For «До 11:30, 
 identify that event again and prepare an update with `change:"shorten"` and
 `minutes:30`. Check one agreed prefix, the current title and the same color
 after every move. For an older event without a saved choice, change only
-the times and verify the observed title and color stayed intact unless the
-owner explicitly reclassifies it.
+the times unless the owner explicitly reclassifies it. Check each observed
+field independently. If the calendar uses its default color and omits
+`colorId`, leave it omitted and still check the title. Never claim to have
+verified a color the calendar did not supply.
 
 - For «Только сегодня это личное», add
   `"override":{"label":"personal","prefix":"[personal]","colorId":"2"}`
@@ -299,8 +304,11 @@ owner explicitly reclassifies it.
   до 11:30. Цвет подтвердить не удалось». If only the mapping is uncertain,
   say «В календаре „[work] Работа над Маяком“, 11:00–11:30. Цвет сохранён,
   но соответствие метке подтвердить не удалось». Read again and resolve the
-  original item without replaying the write. If the original instruction has
-  expired, leave its receipt for operator reconciliation.
+  original item without replaying the write. While a category change is
+  unresolved, further moves of that event or occurrence are blocked, including
+  after a partial create with a known event ID. Reconcile first, then read
+  the event again before preparing a new move. If the original instruction
+  has expired, leave its receipt for operator reconciliation.
 
 ### Move and dependent create
 
@@ -323,7 +331,8 @@ actual ID in place of the example `ev1`.
 Resolve and check the move before creating anything. Recheck the vacated slot
 for conflicts. Always set `dependsOn` to the move item for this create. The
 helper requires a verified move freeing that interval under the same owner,
-calendar and request. On `skipped`, stop. Never drop the dependency to retry.
+calendar and request. For a classified move this includes the mapping check.
+On `skipped`, stop. Never drop the dependency to retry.
 
 ```json
 {"action":"prepare","calendar":"primary","item":"mail","operation":"create","dependsOn":"move","summary":"Разбор почты","start":"2026-12-24T15:00:00+07:00","end":"2026-12-24T16:00:00+07:00"}

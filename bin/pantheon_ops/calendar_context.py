@@ -71,6 +71,30 @@ def classification(value):
     return choice
 
 
+def event_choice(db, scope, plan):
+    row = db.execute('''SELECT choice FROM event_categories WHERE owner=? AND calendar=?
+                        AND event=? AND series=?''',
+                     (*scope, plan['fields']['eventId'], plan['series'] or '')).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def pending_change(db, scope, plan):
+    """An unresolved category may supersede the last verified event choice."""
+    target = plan['fields'].get('eventId')
+    if not target:
+        return None
+    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=?
+                         AND status='unknown'""", scope)
+    for encoded, in rows:
+        other = json.loads(encoded)
+        if 'classification' not in other and 'evidence' not in other:
+            continue
+        event_id = other['fields'].get('eventId', other.get('readbackId'))
+        if event_id == target and other.get('series') == plan['series']:
+            return {'status': 'unknown', 'lookup': {'eventId': target}}
+    return None
+
+
 def classify(db, scope, item, plan):
     """Use project defaults only on creation. Moves follow the event's own choice."""
     fields = plan['fields']
@@ -88,15 +112,12 @@ def classify(db, scope, item, plan):
             return {'ask': 'category'}
         choice = json.loads(row[0])
     else:
-        row = db.execute('''SELECT choice FROM event_categories WHERE owner=? AND calendar=?
-                            AND event=? AND series=?''',
-                         (*scope, fields['eventId'], plan['series'] or '')).fetchone()
-        if not row:
+        choice = event_choice(db, scope, plan)
+        if not choice:
             # Verify preservation without sending these values in a time-only patch.
-            if all(isinstance(source.get(k), str) and source[k].strip() for k in ('summary', 'colorId')):
-                plan['observed'] = {k: source[k] for k in ('summary', 'colorId')}
+            plan['observed'] = {k: source[k] for k in ('summary', 'colorId')
+                                if isinstance(source.get(k), str) and source[k].strip()}
             return plan
-        choice = json.loads(row[0])
 
     # Use the current provider title on every move, including after an external rename.
     title = re.sub(r'^(?:\[[^\[\]\r\n]*\]\s*)+', '', source.get('summary', '').strip())
@@ -104,6 +125,8 @@ def classify(db, scope, item, plan):
         return {'ask': 'target'}
     fields.update(summary=choice['prefix'] + ' ' + title, colorId=choice['colorId'])
     plan['classification'] = choice
+    if item.get('requireLabel') is True:
+        plan['requireLabel'] = True
     return plan
 
 
@@ -173,7 +196,8 @@ def partial_evidence(plan, event):
         return {}
     evidence = {'time': 'verified'}
     for name, key in [('summary', 'summary'), ('color', 'colorId')]:
-        evidence[name] = 'verified' if event.get(key) == expected[key] else 'unknown'
+        if key in expected:
+            evidence[name] = 'verified' if event.get(key) == expected[key] else 'unknown'
     return evidence if 'unknown' in evidence.values() else {}
 
 
@@ -194,11 +218,17 @@ def receipt(status, plan):
     answer = {'status': status}
     if status == 'verified' and 'classification' in plan:
         answer['label'] = plan['classification']['label']
+        if plan.get('requireLabel'):
+            answer.update(time='verified', summary='verified', color='verified', labelStatus='verified')
     if status == 'unknown':
         fields = plan['fields']
         answer.update(plan.get('evidence', {}))
-        answer['lookup'] = ({'eventId': fields['eventId']} if 'eventId' in fields else
-                            fields['extendedProperties']['private'])
+        if 'labelStatus' in answer:
+            answer['label'] = plan['classification']['label']
+            answer['lookup'] = {'eventId': plan['readbackId']}
+        else:
+            answer['lookup'] = ({'eventId': fields['eventId']} if 'eventId' in fields else
+                                fields['extendedProperties']['private'])
     return answer
 
 
@@ -219,6 +249,11 @@ def resolve(db, key, item, now, status, plan):
             # Recheck the event going to the independent label verifier.
             # A later lookup must never reinstate an older event choice.
             return receipt('unknown' if evidence else 'verified', dict(plan, evidence=evidence))
+        if 'classification' in plan and item.get('requireLabel') is True:
+            plan['requireLabel'] = True
+        if not evidence and plan.get('requireLabel') and item.get('verifiedLabel') != plan['classification']['label']:
+            # Persist the readback before the runtime checks the operator's mapping.
+            evidence = dict(time='verified', summary='verified', color='verified', labelStatus='unknown')
         if evidence:
             plan.update(evidence=evidence, readbackId=event_id)
         else:
@@ -307,7 +342,12 @@ def request(db, item, now):
             plan = prepare(db, scope, item)
             if 'ask' in plan:
                 return plan
+            blocked = pending_change(db, scope, plan)
+            if blocked:
+                return blocked
             state = 'confirm' if item.get('ask') else 'unknown'
+            if state == 'confirm' and plan['operation'] == 'update':
+                plan['originalChoice'] = event_choice(db, scope, plan)
             db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)', (*key, state, json.dumps(plan), now))
             if state == 'confirm':
                 return {'status': state, 'proposal': plan['fields']}
@@ -322,6 +362,12 @@ def request(db, item, now):
         if action in ('confirm', 'cancel') and status == 'confirm' and fresh:
             if not revision_matches:
                 return {'ask': 'confirmation'}
+            if action == 'confirm':
+                blocked = pending_change(db, scope, plan)
+                if blocked:
+                    return blocked
+                if 'originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice']:
+                    return {'ask': 'target'}
             status = 'cancelled' if action == 'cancel' else 'unknown'
             db.execute(f'UPDATE operations SET status=?, touched=? WHERE {KEY}', (status, now, *key))
             if status == 'cancelled':

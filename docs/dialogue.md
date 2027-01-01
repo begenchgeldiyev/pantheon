@@ -363,6 +363,62 @@ use a separately reviewed unfiltered deployment for notes. Limits remain availab
   fails, retry `Готово`. The plugin stores drafts only in memory; cancellation,
   restart and 30 idle minutes discard them. Normal channel retention still applies.
 
+### Short timers
+
+For a separately approved rollout, stage the matching gateway and
+`dialogue-plugin` package together. Check the owner's `telegram:<id>` entry in
+`commands.ownerAllowFrom` and configure Telegram preflight transcription for
+voice notes. The [staged gateway](../deploy/native_images.py) supplies the
+original message, including its Telegram date, and any preflight transcript
+to `before_dispatch` through `pantheon.telegram.origin`. This works with
+`PANTHEON_PROFILE_FILE` unset. Formatted message bodies cannot authorize a timer.
+
+Manually verify that the gateway user has Hermes's executable `~/bin/remind`
+wrapper pinned to `main`, the matching `remind-impl` helpers, the private
+`owner-chat` above and access to the reviewed scheduler CLI. The plugin
+installer provisions none of these. Keep the existing exec allowlists. Check
+the scheduler's one-shot command jobs and Telegram announcement settings
+offline with fixtures before activation.
+
+Outside note capture, a standalone Russian request such as «Поставь таймер
+на минуту» in the owner's private Zeus chat takes the same path for text
+and a single uncaptioned voice note. The shortcut accepts durations from
+1 through 3,600 seconds, expressed in seconds or minutes. It skips model
+hand-off, history lookup and calendar work. Replies, quotes, forwards, topics,
+batches, mixed requests and general reminders keep their existing routing.
+The relative `remind-in` helper is unchanged.
+
+The plugin adds the duration to the original Telegram timestamp and passes
+an absolute deadline to `~/bin/remind`. A minute requested at 12:00:00 and
+processed at 12:00:18 still ends at 12:01:00. At or past the deadline the
+plugin reports elapsed time immediately without starting another minute.
+It never substitutes processing time for a missing or invalid date. A short
+confirmation in Asia/Tomsk means the scheduler returned a matching job for
+Hermes, the deadline, the fixed command and the owner's Telegram destination.
+If the scheduler includes a delivery preview, it must also confirm a Telegram
+announcement to that owner with one external notification. An unavailable or
+conflicting preview leaves the result uncertain. Confirmation proves neither
+execution nor delivery.
+
+Keep `~/.local/state/pantheon/timers/` on durable storage, owned by the gateway
+user with mode 0700. Before invoking the wrapper the plugin exclusively creates
+an empty mode-0600 file keyed by account, owner and Telegram message ID.
+During note capture the plugin reserves the same identity for standalone text
+timer requests and every eligible standalone voice fragment, even when its
+transcript is missing. The marker stores no text or audio and schedules no job.
+Ordinary messages outside capture and unrelated text notes create no timer state.
+Markers survive cancellation, draft expiry and restart. Before interpreting
+any shortcut, the plugin silently consumes a replay if the matching entry
+exists in the validated private directory, even if the entry is damaged or
+the transcript has changed. If marker storage is unavailable, note capture
+continues without durable replay protection and new timers cannot launch. A crash
+between recording intent and submission can leave no job. A timeout or
+unverifiable result can also leave a scheduled job. Check the scheduler's job list and run history
+privately before deciding on any new request. Never delete the record to
+force a retry. Preserve this directory with the corresponding job state in
+the [recovery capture](openclaw-recovery.md#2-prepare-a-consistent-recovery-capture)
+and retain it on rollback.
+
 ### Voice and text replies
 
 Stage the matching gateway and `pantheon-dialogue` together. Rehearse offline

@@ -303,8 +303,8 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
     assert.deepEqual(pair.conflicts,[]);
     const lunchRef={request:pair.request,item:add.item};
     let current=lunch,related=lunchRef,plan=pair;
-    const revise={action:'stage',calendar,item:'extend',operation:'create',summary:'Обед',
-      start:half,end:ten,replaces:lunchRef,revision:pair.revision,events:await list()};
+    const extend={calendar,item:'extend',operation:'create',summary:'Обед',start:half,end:ten};
+    const revise={action:'stage',...extend,replaces:lunchRef,revision:pair.revision,events:await list()};
     if(!late){
       current=await admit(2,correction,route);
       plan=route===handoff?await embeddedReceipt(current.request,'calendar_receipt',revise):await current.receipt(revise);
@@ -348,14 +348,28 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
     const added=await create(secondWrite.fields);
     failure=undefined;
     if(lostCreate){
-      noWrite(await settle(secondWrite.write,added));
+      const timedOut=await settle(secondWrite.write,added);
+      noWrite(timedOut);
+      assert.deepEqual(timedOut.write,lunchRef);
       current=await admit(2,correction);
-      const unresolved=await current.receipt({...revise,events:await list()});
+      const unresolved=await current.receipt({...revise,revision:timedOut.revision,events:await list()});
       noWrite(unresolved);
       assert.equal(unresolved.status,'unknown');
-      assert.deepEqual(unresolved.write,related);
+      assert.deepEqual(unresolved.write,lunchRef);
       assert.match(unresolved.summary,/12:00–12:30/);
       noWrite(await advance(unresolved.revision));
+
+      // Dropping the link must not turn this same correction into a fresh create.
+      noWrite(await current.receipt({action:'prepare',...extend}));
+      const standalone=await current.receipt({action:'stage',...extend,events:await list()});
+      noWrite(standalone);
+      const correctionRef={request:unresolved.request,item:extend.item};
+      noWrite(await advance(standalone.revision??1,{item:extend.item,related:correctionRef,approved:true}));
+      assert.ok(!['staged','confirm'].includes(standalone.status));
+      const pending=await inspect();
+      assert.equal(pending.status,'unknown');
+      assert.deepEqual(pending.write,lunchRef);
+      assert.deepEqual(pending.lookup,secondWrite.fields.extendedProperties.private);
       assert.deepEqual(calls().map(([op])=>op),['update','create']);
       return;
     }
@@ -409,5 +423,5 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,send
   await linkedEdits(30,{fault:{error:'timeout'}});
   await linkedEdits(40,{fault:{rejected:true}});
   await linkedEdits(50,{late:true});
-  await linkedEdits(60,{lostCreate:true});
+  await linkedEdits(60,{late:true,lostCreate:true});
 }

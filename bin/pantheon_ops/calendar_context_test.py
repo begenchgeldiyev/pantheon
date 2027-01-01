@@ -254,6 +254,37 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.advance(stale)['status'], 'confirm')
         self.assertEqual(self.advance(stale, approved=True)['write'], self.lunch)
 
+    def test_new_correction_excludes_settled_conflicts_and_old_consent_requests(self):
+        for ask, conflict, second in [(True, False, False), (False, True, False), (False, True, True)]:
+            with self.subTest(ask=ask, conflict=conflict, second=second):
+                self.db = self.root / f'approved-{ask}-{second}.sqlite'
+                self.events = [self.book]
+                if conflict:
+                    self.events.append(dict(id='early', **self.window('12:10', '12:20')))
+                if second:
+                    self.events.append(dict(id='late', **self.window('12:40', '12:50')))
+                first = self.run_item('stage', operation='update', event=self.book, ask=ask,
+                                      events=self.events, change='shorten', minutes=30)
+                pair = self.run_item('stage', **self.lunch, related=self.first, revision=first['revision'],
+                                     operation='create', summary='Обед', events=self.events, **self.window('12:30', '13:00'))
+                self.assertEqual(pair['status'], 'confirm')
+                self.assertEqual(len(pair['conflicts']), int(conflict) + int(second))
+                move = self.advance(pair, approved=True)
+                self.events[0] = dict(self.book, **move['fields'])
+                settled = self.settle(move, event=self.events[0])
+                write = self.advance(settled)
+                self.assertEqual(write['write'], self.lunch)
+                meal = dict(write['fields'], id='meal')
+                self.events.append(meal)
+                done = self.settle(write, event=meal)
+                correction = self.run_item('stage', **self.latest, replaces=self.lunch, revision=done['revision'],
+                                           operation='update', event=meal, events=self.events,
+                                           **self.window('12:30', '13:10'))
+                self.assertEqual(correction['conflicts'], [self.window('12:40', '12:50')] if second else [])
+                self.assertEqual(correction['status'], 'confirm' if second else 'staged')
+                self.assertEqual(correction['summary'].count('?'), int(second))
+                self.assertEqual(self.advance(correction, approved=second)['write'], self.latest)
+
     def test_stale_snapshots_and_changed_conflicts_need_new_decision(self):
         pair = self.stage_pair()
         moved = dict(self.book, **self.window('12:00', '12:50'))
@@ -435,6 +466,52 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(ready['fields']['eventId'], 'existing')
         self.assertEqual(ready['write'], self.latest)
 
+    def test_refused_link_reserves_only_the_attempted_relationship(self):
+        create = dict(operation='create', summary='Обед', **self.window('12:30', '13:10'))
+        for reason in ('unknown', 'verified', 'failed', 'stale', 'superseded'):
+            with self.subTest(reason=reason):
+                self.db = self.root / f'reserved-{reason}.sqlite'
+                self.events = []
+                original = self.run_item('prepare', **self.lunch, **dict(create, **self.window('12:30', '13:00')))
+                event = dict(original['fields'], id='meal')
+                if reason == 'failed':
+                    self.run_item('resolve', **self.lunch, rejected=True)
+                elif reason != 'unknown':
+                    self.run_item('resolve', **self.lunch, event=event)
+                    self.events.append(event)
+                if reason == 'superseded':
+                    self.run_item('stage', request='earlier', replaces=self.lunch, revision=0, operation='update',
+                                  event=event, events=self.events, **self.window('12:30', '13:15'))
+                link = dict(related=self.lunch) if reason in ('failed', 'stale') else dict(replaces=self.lunch)
+                attempt = self.run_item('stage', **self.latest, **link, revision=1 if reason == 'stale' else 0,
+                                        events=self.events, **create)
+                self.assertNotIn('fields', attempt)
+                self.assertNotIn('fields', self.run_item('prepare', **self.latest, **create))
+                self.assertNotIn('revision', self.run_item('stage', **self.latest, events=[], **create))
+                swapped = dict(related=self.lunch) if 'replaces' in link else dict(replaces=self.lunch)
+                self.assertNotIn('revision', self.run_item('stage', **self.latest, revision=0, events=self.events,
+                                                           **swapped, **create))
+                for scope in (dict(owner='other'), dict(calendar='other')):
+                    self.assertEqual(self.run_item('prepare', **self.latest, **scope, **create)['status'], 'ready')
+                if reason == 'unknown':
+                    self.run_item('resolve', **self.lunch, event=event)
+                if reason in ('unknown', 'verified'):
+                    correction = self.run_item('stage', **self.latest, **link, revision=0, operation='update',
+                                               event=event, events=[event], **self.window('12:30', '13:20'))
+                    self.assertEqual(correction['status'], 'staged')
+                if reason == 'stale':
+                    retry = self.run_item('stage', **self.latest, **link, revision=0, events=self.events,
+                                          **dict(create, **self.window('13:10', '13:20')))
+                    self.assertEqual(retry['status'], 'staged')
+
+    def test_invalid_or_out_of_scope_reference_does_not_reserve_an_independent_key(self):
+        create = dict(operation='create', summary='Обед', **self.window('12:30', '13:10'))
+        self.run_item('prepare', owner='other', **self.lunch, **create)
+        for ref in (dict(self.lunch, owner='other'), self.lunch):
+            self.assertEqual(self.run_item('stage', **self.latest, revision=0, events=[], related=ref, **create),
+                             {'status': 'unknown'})
+        self.assertEqual(self.run_item('prepare', **self.latest, **create)['status'], 'ready')
+
     def test_verified_source_cannot_spawn_two_outstanding_corrections(self):
         self.prepare(event=self.book, change='shorten', minutes=30)
         current = dict(self.book, **self.window('12:00', '12:30'))
@@ -458,7 +535,8 @@ class CalendarTest(unittest.TestCase):
         current = dict(current, **write['fields'])
         self.events = [current]
         done = self.settle(write, event=current)
-        self.assertEqual(correct(self.lunch, done['revision'], **self.latest)['status'], 'staged')
+        self.assertNotIn('revision', correct(self.lunch, done['revision'], **self.latest))
+        self.assertEqual(correct(self.lunch, done['revision'], request='fresh', item='c')['status'], 'staged')
         self.assertEqual(self.run_item('inspect', related=self.lunch)['status'], 'verified')
         self.assertNotIn('fields', self.advance(done, related=self.lunch))
 
@@ -480,6 +558,39 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(group['status'], 'staged')
         self.assertNotIn('fields', self.run_item('confirm', item='mail'))
         self.assertNotIn('fields', self.prepare_mail(item='other', dependsOn='move'))
+
+    def test_pre_upgrade_dependent_proposal_cannot_bypass_linked_move_correction(self):
+        old = self.window('15:00', '16:00')
+        moved = dict(self.reading, **self.window('16:00', '17:00'))
+        move = dict(operation='update', series=None, original=old,
+                    fields=dict(eventId='one', **self.window('16:00', '17:00')))
+
+        # Older helpers stored no dependsOn, even when the owner requested a dependent create.
+        def proposal(window):
+            return dict(operation='create', fields=dict(summary='Почта', **window,
+                        extendedProperties={'private': {'pantheonRequest': 'legacy'}}))
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("""CREATE TABLE operations (
+                owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
+                PRIMARY KEY(owner, calendar, request, item))""")
+            for request, item, state, plan in [('msg1', 'a', 'verified', move), ('msg1', 'mail', 'confirm', proposal(old)),
+                                               ('msg1', 'other', 'confirm', proposal(self.window('17:00', '18:00'))),
+                                               ('other', 'mail', 'confirm', proposal(old))]:
+                db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
+                           ('123', 'primary', request, item, state, json.dumps(plan), 99))
+        mail = dict(request='msg1', item='mail')
+        self.assertNotIn('revision', self.run_item('stage', **self.lunch, replaces=mail, revision=0,
+                                                   operation='create', summary='Почта', events=[moved], **old))
+        self.events = [moved]
+        back = self.run_item('stage', **self.latest, replaces=self.first, revision=0,
+                             operation='update', event=moved, events=self.events, **old)
+        write = self.advance(back, related=self.latest)
+        self.assertEqual(write['operation'], 'update')
+        self.assertEqual(self.settle(write, event=self.reading)['status'], 'verified')
+        self.assertEqual(self.run_item('confirm', **mail), {'status': 'skipped', 'reason': 'unverified_dependency'})
+        self.assertEqual(self.run_item('confirm', item='other')['status'], 'ready')
+        self.assertEqual(self.run_item('confirm', request='other', item='mail')['status'], 'ready')
 
     def test_lost_create_holds_correction_until_marker_readback(self):
         pair = self.stage_pair()

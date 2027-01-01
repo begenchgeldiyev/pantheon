@@ -462,6 +462,24 @@ def dependency_error(db, key, item):
     return None
 
 
+def proposal_dependencies(db, key, plan):
+    if plan['operation'] != 'create':
+        return
+    if 'dependsOn' in plan:
+        if plan['dependsOn']:
+            yield plan['dependsOn']
+        return
+    # Older proposals omitted dependsOn. Only a verified move in the same
+    # request freeing this exact slot could have authorized the create.
+    rows = db.execute("""SELECT item, plan FROM operations WHERE owner=? AND calendar=? AND request=?
+                         AND status='verified' AND json_extract(plan, '$.operation')='update'""", key[:3])
+    slot = interval(plan['fields'])
+    for part, encoded in rows:
+        move = json.loads(encoded)
+        if move['original'] == slot and not overlap(slot, move['fields']):
+            yield part
+
+
 @dataclass
 class Member:
     key: tuple
@@ -508,13 +526,23 @@ class Group:
         # never revoke consent for a newer plan.
         if self.id is None:
             return {'status': 'stale'}
-        if any(m.status == 'staged' for m in self.members):
+        pending = next((m for m in self.members if m.status == 'staged'), None)
+        if pending:
+            if self.approved and not self.pending_conflicts(self.conflicts):
+                # The original consent may have been requested by a now
+                # verified member. Reconfirm this interrupted plan once.
+                pending.plan['ask'] = True
+                db.execute(f'UPDATE operations SET plan=? WHERE {KEY}', (json.dumps(pending.plan), *pending.key))
             self.approved = False
             self.save(db)
         return self.response(now, 'stale')
 
+    def pending_conflicts(self, encoded):
+        pending = [m.ref for m in self.members if m.status in ('staged', 'unknown')]
+        return [pair for pair in json.loads(encoded) if pair[0] in pending or pair[1] in pending]
+
     def response(self, now, status=None):
-        windows = [window for _, _, window in json.loads(self.conflicts)]
+        windows = [window for _, _, window in self.pending_conflicts(self.conflicts)]
         pending = [m for m in self.members if m.status == 'staged']
         unknown = next((m for m in self.members if m.status == 'unknown'), None)
         if unknown:
@@ -525,7 +553,7 @@ class Group:
             state = 'verified'
         elif self.expired(now):
             state = 'expired'
-        elif not self.approved and (windows or any(m.plan.get('ask') for m in self.members)):
+        elif not self.approved and (windows or any(m.plan.get('ask') for m in pending)):
             state = 'confirm'
         else:
             state = 'staged'
@@ -651,7 +679,7 @@ def find_group(db, key, *, inspect=False):
     if plan['operation'] == 'delete':
         return None, None
     if status == 'confirm':
-        if 'dependsOn' in plan:
+        if any(proposal_dependencies(db, key, plan)):
             return None, None
         status, plan['ask'] = 'staged', True
     return Group([Member(key, status, plan, touched)], plan.get('revision', 0)), 0
@@ -674,6 +702,13 @@ def linked_request(db, key, item, now, existing):
         if not isinstance(ref, dict) or set(ref) != {'request', 'item'} or replacing and action != 'stage':
             return UNKNOWN
         target = (*key[:2], identifier(ref['request']), identifier(ref['item']))
+        if (action == 'stage' and item.get('operation') in ('create', 'update')
+                and type(item.get('revision')) is int and item['revision'] >= 0):
+            # Bind a real reference before any refusal, including a stale or
+            # superseded target. The same turn can reconcile and retry it.
+            db.execute(f"""INSERT OR IGNORE INTO calendar_intents
+                           SELECT ?,?,?,?,?,request,item FROM operations WHERE {KEY}""",
+                       (*key, 'replaces' if replacing else 'related', *target))
         group, pos = find_group(db, target, inspect=action == 'inspect')
         if not group:
             return UNKNOWN
@@ -792,7 +827,7 @@ def advance(db, group, item, now):
     conflicts = snapshot_conflicts(db, group.members, item.get('events'))
     if conflicts is None:
         return group.stale_target(db, now)
-    if conflicts != group.conflicts:
+    if group.pending_conflicts(conflicts) != group.pending_conflicts(group.conflicts):
         group.conflicts, group.approved = conflicts, False
         group.save(db)
         return group.response(now)
@@ -823,6 +858,9 @@ def request(db, item, now):
             id INTEGER PRIMARY KEY, revision INTEGER, conflicts TEXT, approved INTEGER)""")
         db.execute("""CREATE TABLE IF NOT EXISTS calendar_links (
             owner TEXT, calendar TEXT, request TEXT, item TEXT, group_id INTEGER, position INTEGER,
+            PRIMARY KEY(owner, calendar, request, item))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS calendar_intents (
+            owner TEXT, calendar TEXT, request TEXT, item TEXT, relation TEXT, target_request TEXT, target_item TEXT,
             PRIMARY KEY(owner, calendar, request, item))""")
         # Append once per instruction. Replaying an earlier save cannot make it newest.
         db.execute('''CREATE TABLE IF NOT EXISTS project_rules (
@@ -857,6 +895,11 @@ def request(db, item, now):
         row = db.execute(f'SELECT status, plan, touched FROM operations WHERE {KEY}', key).fetchone()
         if row is None and db.execute(f'SELECT 1 FROM project_rules WHERE {KEY}', key).fetchone():
             return {'status': 'remembered'}
+        if row is None and action in ('stage', 'prepare', 'remember'):
+            intent = db.execute(f'SELECT relation, target_request, target_item FROM calendar_intents WHERE {KEY}',
+                                key).fetchone()
+            if intent and (action != 'stage' or item.get(intent[0]) != dict(request=intent[1], item=intent[2])):
+                return UNKNOWN
         if action in ('stage', 'advance', 'inspect', 'settle'):
             return linked_request(db, key, item, now, row)
         if any(k in item for k in ('related', 'replaces', 'events', 'approved')):
@@ -881,8 +924,9 @@ def request(db, item, now):
             plan = prepare(db, scope, item)
             if 'ask' in plan:
                 return plan
-            if 'dependsOn' in item:
-                plan['dependsOn'] = item['dependsOn']
+            if 'dependsOn' in item or (plan['operation'] == 'create' and item.get('ask')):
+                # An explicit null distinguishes an independent proposal from a legacy one.
+                plan['dependsOn'] = item.get('dependsOn')
             blocked = pending_change(db, scope, plan, item.get('event'))
             if blocked:
                 return blocked
@@ -903,11 +947,11 @@ def request(db, item, now):
         if action in ('confirm', 'cancel') and status == 'confirm' and fresh:
             if not revision_matches:
                 return {'ask': 'confirmation'}
-            if action == 'confirm' and 'dependsOn' in plan:
-                reason = dependency_error(db, key, {**plan, **fields})
-                if reason:
-                    return {'status': 'skipped', 'reason': reason}
             if action == 'confirm':
+                for dependency in proposal_dependencies(db, key, plan):
+                    reason = dependency_error(db, key, {**plan, **fields, 'dependsOn': dependency})
+                    if reason:
+                        return {'status': 'skipped', 'reason': reason}
                 blocked = confirmation_error(db, scope, plan)
                 if blocked:
                     return blocked

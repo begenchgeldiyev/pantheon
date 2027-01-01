@@ -125,22 +125,25 @@ for (const voice of [false, true]) {
       update + ' — пока не сохранять',
       update + ' пока не вносить',
       update + ' в проекте Атлас',
+      update + ' по Атласу',
       'В задачи проекта Маяк добавь поиск, а в проект Атлас — импорт',
       'В задачи проекта Маяк добавь поиск и импорт для проекта Атлас',
+      'В задачи проекта Атлас добавь поиск и импорт по Маяку',
       'Запомни задачи проекта Маяк: поиск. Потом обсудим',
       'Переименуй задачу экспорт в импорт по проекту Атлас в проекте Маяк',
+      'Переименуй задачу экспорт в импорт по Атласу в проекте Маяк',
     ]) {
       const question = await f.reply(command, voice);
-      expect(question.match(/\?/g)).toHaveLength(1);
-      expect(await lists()).toEqual(before);
+      expect(question.split('?'), command).toHaveLength(2);
+      expect(await lists(), command).toEqual(before);
     }
   });
 
   test(`single-project titles stay editable (${voice ? 'voice' : 'text'})`, async () => {
     const f = fixture();
     const show = 'Покажи все задачи проекта «Проект А»';
-    await f.reply('В задачи проекта «Проект А» добавь вход в проект, релиз v1.2 и экспорт!', voice);
-    once(await f.reply(show), 'вход в проект', 'релиз v1.2', 'экспорт');
+    await f.reply('В задачи проекта «Проект А» добавь вход в проект, отчёт по продажам, релиз v1.2 и экспорт!', voice);
+    once(await f.reply(show), 'вход в проект', 'отчёт по продажам', 'релиз v1.2', 'экспорт');
     await f.reply('Переименуй задачу вход в проект в выход из проекта в проекте Проект А', voice);
     await f.reply('Отметь задачу выход из проекта выполненной в проекте Проект А', voice);
     expect(await f.reply(show)).toContain('выход из проекта — выполнено');

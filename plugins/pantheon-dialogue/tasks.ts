@@ -19,6 +19,11 @@ const tooLong = 'Слишком длинный список. Изменения 
 const key = (text: string) => text.toLowerCase().replace(/ё/g, 'е');
 const same = (a: string, b: string) => key(a) === key(b);
 
+function projectNames(name: string, dative: boolean) {
+  const base = key(name);
+  return dative && /[бвгджзклмнпрстфхцчшщ]$/u.test(base) ? [base, base + 'у'] : [base];
+}
+
 function unquote(text: string) {
   const name = text.trim();
   return ['«»', '“”', '„“', '""', "''"].includes(name[0] + name.at(-1)) ? name.slice(1, -1).trim() : name;
@@ -107,13 +112,20 @@ function unclearName(text: string, field: 'project' | 'task') {
     /^проект(?:а|е|у|ом)?$/u.test(word) && i + 1 < words.length && (i > 0 || field === 'task'));
 }
 
+function unclearTask(text: string, target: string, projects: Project[]) {
+  if (unclearName(text, 'task')) return true;
+  // «по Атласу» can point to another list. Keep ordinary titles like «отчёт по продажам».
+  const title = ' ' + key(text) + ' ';
+  return title.includes(' по ') && projects.some(p => !same(p.name, target) &&
+    projectNames(p.name, true).some(name => title.includes(' по ' + name + ' ')));
+}
+
 function apply(state: State, cmd: Command, raw: string): { text?: string; changed?: boolean } | undefined {
   if (('project' in cmd && cmd.project !== undefined && (!valid(cmd.project) || / или /iu.test(cmd.project))) ||
       ('task' in cmd && !valid(cmd.task)) || ('items' in cmd && !cmd.items.every(valid))) return { text: clarify };
 
   if (cmd.op === 'show') {
-    const matches = state.projects.filter(p => same(p.name, cmd.project) ||
-      cmd.dative && /[бвгджзклмнпрстфхцчшщ]$/iu.test(p.name) && same(p.name + 'у', cmd.project));
+    const matches = state.projects.filter(p => projectNames(p.name, cmd.dative).includes(key(cmd.project)));
     if (!matches.length) return cmd.dative ? undefined : { text: 'Такого проекта в списке задач нет.' };
     return { text: matches.length === 1 ? list(matches[0], cmd.all) : 'Какой проект ты имеешь в виду?' };
   }
@@ -124,8 +136,14 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
   // Let ordinary conversation through once. A future project could match
   // these words, so remember the ID even when there is no reply.
   if (cmd.op === 'followup' && !matches.length) return;
-  if (raw.includes('?') || ('project' in cmd && cmd.project && unclearName(cmd.project, 'project')) ||
-      ('items' in cmd && cmd.items.some(item => unclearName(item, 'task')))) return { text: clarifyChange };
+  if (raw.includes('?') || ('project' in cmd && cmd.project && unclearName(cmd.project, 'project'))) return { text: clarifyChange };
+  // Record the attempted command without changing either list. A replay
+  // after a qualified deletion could otherwise target the other project.
+  if ('task' in cmd && matches.length !== 1) return { text: matches.length ? 'В каком проекте изменить задачу?' : clarify };
+  if ('items' in cmd) {
+    const target = cmd.op === 'add' ? cmd.project : matches[0].name;
+    if (cmd.items.some(item => unclearTask(item, target, state.projects))) return { text: clarifyChange };
+  }
 
   let project: Project;
   let result = '';
@@ -137,14 +155,11 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
     if (!target) return { text: clarify };
     const edit = resolveRename(target, cmd.change);
     if (!edit) return { text: 'Укажешь старое и новое названия задачи в кавычках?' };
-    if (unclearName(edit.replacement, 'task')) return { text: clarifyChange };
+    if (unclearTask(edit.replacement, target.name, state.projects)) return { text: clarifyChange };
     project = target;
     edit.task.text = edit.replacement;
     result = 'Новая формулировка задачи — «' + edit.task.text + '».';
   } else {
-    // Record the attempted command without changing either list. A replay
-    // after a qualified deletion could otherwise target the other project.
-    if (matches.length !== 1) return { text: matches.length ? 'В каком проекте изменить задачу?' : clarify };
     project = matches[0];
     const task = project.tasks.find(t => same(t.text, cmd.task))!;
     if (cmd.op === 'remove') {

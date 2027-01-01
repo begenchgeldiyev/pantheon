@@ -7,6 +7,11 @@ from zoneinfo import ZoneInfo
 
 ZONE = ZoneInfo('Asia/Tomsk')
 LIMIT = 4096  # Exclusive, in JavaScript UTF-16 code units.
+# fromisoformat can ignore trailing junk in fractions, normalize overflowing
+# offset minutes and drop subsecond offsets at the week boundaries.
+_TIMESTAMP = re.compile(
+    r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d+)?'
+    r'(?:Z|[+-]\d{2}(?::?[0-5]\d)?)', re.ASCII)
 # A single digit on every page, so reporting a gap never changes capacity.
 OVERSIZED = 1
 CONFLICT = 2
@@ -72,8 +77,7 @@ def _record(request, row):
         raise ValueError
     if not all(isinstance(v, str) and v.strip() for v in row.values()):
         raise ValueError
-    # fromisoformat normalizes overflowing offset minutes and seconds.
-    if not re.search(r'(?:Z|[+-]\d\d(?::?[0-5]\d){0,2}(?:[.,]\d+)?)\Z', row['at']):
+    if not _TIMESTAMP.fullmatch(row['at']):
         raise ValueError
     at = datetime.fromisoformat(row['at'])
     if at.utcoffset() is None or not request.start <= at < request.end:

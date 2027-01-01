@@ -84,8 +84,12 @@ these instructions by hand with his private calendar procedure. Never use
   per source for the previous Monday 00:00 to Monday 00:00 in Asia/Tomsk,
   `[start,end)`, based on the due occurrence. Exhaust provider pagination
   before asserting full coverage.
-- Supply stable per-source occurrence IDs, offset-aware ISO timestamps and
-  text as `{id, at, text}`. Call `pages(request, records, complete=…)` **before
+- Supply a stable per-source occurrence ID, timestamp and text as `{id, at, text}`.
+  For `at`, use `YYYY-MM-DDTHH:MM:SS` with optional fractional seconds
+  (a dot or comma followed by one or more digits). Append `Z` or a signed
+  offset in the form `±HH`, `±HH:MM` or `±HHMM`. Offsets with seconds are
+  invalid. Use ASCII digits throughout.
+- Call `pages(request, records, complete=…)` **before
   transport**. Send each JSON string separately to the host, strictly below
   4,096 UTF-16 units. Preserve `reply`, `replyTruncated` and `status`. Use
   `complete=False` for partial coverage. Surface reader failures. Never turn silence or

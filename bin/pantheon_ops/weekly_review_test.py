@@ -372,6 +372,34 @@ class ReviewTest(unittest.TestCase):
         self.assertIn('Факты: 2 — Прогулка, Бассейн. Пробелы: некорректная запись.', result)
         self.assertIn('Планы календаря: 2 — Прогулка, Бассейн. Пробелы: неполный охват недели.', result)
 
+    def test_malformed_timestamps_leave_gaps_and_keep_independent_evidence(self):
+        reply, = producer([FACT])(WEEK)
+        for at in ('2026-12-22T12:00:00.123456xZ', '2026-12-22T12:00:00.1234567x+07:00',
+                   '2026-12-22T12:00:00,123456.7-03:30', '2026-12-22T12:00:00.123456\nZ',
+                   '2026-12-22T12:00:00.123456７Z', '2026-12-22T12:00:00.Z',
+                   '2026-12-22x12:00:00Z', '2026-12-22T12:00:00Z\n',
+                   '2026-12-22T12:00:00+06:30:15', '2026-12-22T12:00:00-033015',
+                   '2026-12-20T17:00:00+00:00:00.5', '2026-12-27T16:59:59.600-00:00:00.5'):
+            rows = [FACT, dict(FACT, id='bad', at=at, text='Ошибка')]
+            injected = change(reply, records=rows, count=2)
+            for path, reader, gap in [
+                ('producer', producer(rows), 'неполный охват недели'),
+                ('consumer', lambda request: [injected], 'некорректная запись, подтверждено записей 1 из 2'),
+            ]:
+                with self.subTest(at=at, path=path):
+                    self.claimed.clear()
+                    _, facts, plans = self.render(activity=reader).splitlines()
+                    self.assertEqual(facts, f'Факты: 1 — Прогулка. Пробелы: {gap}.')
+                    self.assertEqual(plans, 'Планы календаря: 1 — Бассейн.')
+
+    def test_fractional_seconds_and_numeric_offsets_survive_both_sides(self):
+        times = ['12:00:00.123456789Z', '12:00:00,5-03:30', '12:00:00+07', '12:00:00.123+0630']
+        rows = [dict(FACT, id=str(i), at='2026-12-22T' + time) for i, time in enumerate(times)]
+        self.assert_full_snapshot(rows)
+        result = self.render(activity=producer(rows))
+        self.assertIn(f'Факты: {len(rows)} — например, Прогулка.', result)
+        self.assertNotIn('Пробелы', result)
+
     def test_mixed_row_sizes_survive_either_side_of_ten_pages(self):
         base = [dict(FACT, id=str(i), text='В' * 3200) for i in range(7)]
         a = dict(FACT, id='a', text='a' * 1000)

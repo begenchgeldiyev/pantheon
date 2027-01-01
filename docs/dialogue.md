@@ -370,7 +370,10 @@ unavailable in shared chats. Try three separate messages outside note capture.
 
 1. «Какие у меня лимиты?» requests the overview. With profile controls it
    shows tracked subscriptions, active markers, available reset counts and
-   notices about newly discovered connections.
+   notices about newly discovered connections. Long reports show the time
+   zone once in the heading. If the reply still exceeds 3,800 characters,
+   Zeus stops after a complete line and adds a shortening notice. Ask about
+   one subscription for more detail.
 2. «А недельный у подписки А во сколько сбросится?» selects just the weekly
    period for А. Use the display name, even when the inventory maps it to a
    different helper label via `quotaName`.
@@ -379,8 +382,10 @@ unavailable in shared chats. Try three separate messages outside note capture.
 
 In either follow-up, two capitalized Latin words and an optional version
 can go unquoted, as in `GPT Team` or `GPT Team 2.0`. Quote other multiword
-names, as in `Перепроверь только «Мой план»`. Without profile controls,
-quote slash-separated names too, as in `Недельный лимит у «GPT/Team 2.0»`.
+names, as in `Перепроверь только «Мой план»`. Quote names with an internal
+`+`, such as `«A+B»`. A trailing `+` needs no quotes (`GPT+`). Without
+profile controls, quote slash-separated names too, as in
+`Недельный лимит у «GPT/Team 2.0»`.
 
 Each accepted request runs the operator's fixed `~/bin/ai-limits` once with
 `LIMITS_TZ=Asia/Tomsk`, no arguments, a 15-second timeout and a 16,384-byte

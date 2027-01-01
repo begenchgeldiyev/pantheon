@@ -1,7 +1,8 @@
 export type LimitsQuery = { kind: 'all' } | { kind: 'period'; name: string; period: string } |
   { kind: 'recheck'; name: string };
 type Subscription = { name: string; quotaName?: string; tracked: boolean; active: boolean };
-type Block = { name: string; periods: Map<string, string | null> };
+type Reading = { full: string; compact: string };
+type Block = { name: string; periods: Map<string, Reading | null> };
 type Report = { time?: string; blocks: Block[]; counts: Map<string, number | null> };
 
 const key = (text: string) => text.trim().replace(/ +/g, ' ').toLowerCase();
@@ -23,8 +24,8 @@ function selector(input: string) {
   if (quoted) return safeName(quoted[1] ?? quoted[2]);
   if (/^(?:лимит[а-я]*|покуп[а-я]*|расход[а-я]*|меня|нас)$/iu.test(input)) return;
   // Leave prose to normal routing. Allow short product names like GPT Team 2.0 unquoted.
-  if (/^[\p{L}\d](?:[\p{L}\d_+-]|(?<=\d)\.(?=\d))*$/u.test(input) ||
-      /^[A-Z\d][A-Za-z\d_+-]*(?: [A-Z][A-Za-z\d_+-]*)?(?: \d+(?:\.\d+)?)?$/.test(input)) return safeName(input);
+  if (/^[\p{L}\d](?:[\p{L}\d_-]|(?<=\d)\.(?=\d))*\+*$/u.test(input) ||
+      /^[A-Z\d][A-Za-z\d_-]*(?: [A-Z][A-Za-z\d_-]*)?(?: \d+(?:\.\d+)?)?\+*$/.test(input)) return safeName(input);
 }
 
 export function parseLimits(text: string): LimitsQuery | undefined {
@@ -90,7 +91,12 @@ function addPeriod(block: Block, label: unknown, remaining: unknown, reset?: str
     source === 'fresh' ? 'новое чтение' : source === 'cached' ? 'данные из кеша' : 'свежесть неизвестна'];
   if (observed) parts.push('наблюдение ' + observed);
   const result = source === 'failed' || (!valid && !reset) ? 'не удалось подтвердить' : parts.join(' · ');
-  put(block.periods, periodKey(label), label.trim() + ' — ' + result);
+  // Only fold generated wording into the compact heading. Labels are opaque.
+  const prefix = label.trim() + ' — ';
+  put(block.periods, periodKey(label), {
+    full: prefix + result,
+    compact: prefix + result.replace(/^осталось /, '').replaceAll(' ' + zone, ''),
+  });
 }
 
 function jsonReport(raw: string): Report | undefined {
@@ -142,7 +148,7 @@ function legacyReport(raw: string): Report | undefined {
 }
 
 function format(query: LimitsQuery, report: Report | undefined, inventory: Subscription[] | undefined, missingNames: string[]) {
-  if (!report && (!inventory || query.kind !== 'all')) return unavailable;
+  if (!report && (!inventory || query.kind !== 'all')) return [unavailable];
   const reported = report?.blocks ?? [];
   const blocks = new Map<string, Block | null>();
   for (const block of reported) put(blocks, key(block.name), block);
@@ -157,7 +163,7 @@ function format(query: LimitsQuery, report: Report | undefined, inventory: Subsc
     const label = safeName(row.quotaName ?? row.name);
     if (label) put(labels, key(label), row);
   }
-  const lines: string[] = [], counts: string[] = [];
+  const lines: (string | Reading)[] = [], counts: string[] = [];
   for (const row of rows) {
     if (!row.tracked || (query.kind !== 'all' && key(query.name) !== key(row.name))) continue;
     const name = safeName(row.name);
@@ -182,14 +188,14 @@ function format(query: LimitsQuery, report: Report | undefined, inventory: Subsc
     const count = report.counts.get(id);
     if (query.kind === 'all' && count != null) counts.push(name + ' — ' + count);
   }
-  if (!lines.length) return 'Данные по подписке недоступны. Уточни название.';
+  if (!lines.length) return ['Данные по подписке недоступны. Уточни название.'];
   if (query.kind === 'all') lines.unshift(report?.time ? 'Лимиты · время отчёта ' + report.time : 'Лимиты');
   if (counts.length) lines.push('Сбросы', ...counts);
-  const text = lines.join('\n');
-  return text.length <= 3800 ? text : unavailable;
+  return lines;
 }
 
-export async function answerLimits(query: LimitsQuery, read: () => Promise<string>, inventory?: Subscription[], missingNames: string[] = []): Promise<string> {
+export async function answerLimits(query: LimitsQuery, read: () => Promise<string>, inventory?: Subscription[], missingNames: string[] = [],
+  frame: { heading?: string; notices?: string[] } = {}): Promise<string> {
   let report: Report | undefined;
   try {
     const raw = await read();
@@ -200,5 +206,20 @@ export async function answerLimits(query: LimitsQuery, read: () => Promise<strin
   } catch {
     // Keep the local inventory even when the helper fails or emits invalid JSON.
   }
-  return format(query, report, inventory, missingNames);
+  const limit = 3800;
+  const lines = format(query, report, inventory, missingNames);
+  const render = (mode: keyof Reading) => {
+    const output = lines.map(line => typeof line === 'string' ? line : line[mode]);
+    if (mode === 'compact' && lines.some(line => typeof line !== 'string' && line.full !== line.compact))
+      output.splice(1, 0, 'Остаток в процентах · время в ' + zone);
+    if (frame.heading) output.unshift(frame.heading);
+    if (frame.notices) output.push(...frame.notices);
+    return output.join('\n');
+  };
+  const full = render('full');
+  if (full.length <= limit) return full;
+  const compact = render('compact');
+  if (compact.length <= limit) return compact;
+  const notice = '\nОтчёт сокращён. Уточни подписку или период.';
+  return compact.slice(0, compact.lastIndexOf('\n', limit - notice.length)) + notice;
 }

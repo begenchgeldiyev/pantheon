@@ -50,13 +50,13 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-function fixture(controls: boolean, rows = inventory) {
+function fixture(controls: boolean, rows = inventory, tracked = inventory) {
   if (controls) {
     const profile = join(home, 'profiles.json');
     const active = { connectionId: rows[0].id, generation: rows[0].generation, provider: 'private-provider',
       model: 'private-model', effort: 'high', route: 'pantheon-private-route' };
     writeFileSync(profile, JSON.stringify({ version: 1, revision: 1, profiles: { zeus: active, main: active, seneca: active },
-      tracking: { 'private-alpha': 'tracked', 'private-beta': 'tracked', 'private-hidden': 'hidden' } }), { mode: 0o600 });
+      tracking: { ...Object.fromEntries(tracked.map(({ id }) => [id, 'tracked'])), 'private-hidden': 'hidden' } }), { mode: 0o600 });
     writeFileSync(join(home, 'connections.json'), JSON.stringify(rows), { mode: 0o600 });
     process.env.PANTHEON_PROFILE_FILE = profile;
   }
@@ -169,6 +169,58 @@ for (const controls of [false, true]) {
     f.expectReads(3);
   });
 
+  for (const [format, size] of [['legacy', 11], ['JSON', 9]] as const) {
+    test(`${path}: a large ${format} overview keeps every plan, reading and reset count`, async () => {
+      const rows = Array.from({ length: size }, (_, i) => account(`private-${i}`, `Plan ${i + 1}`));
+      const f = fixture(controls, rows, rows);
+      const plans = rows.map(({ name }, i) => ({ name, resets: i,
+        periods: ['Неделя', 'День', '5 часов', 'Месяц'].map((period, j) => ({
+          period, remaining: 20 + (4 * i + j) % 15, source: 'fresh', reset: '2027-01-02T10:33Z', observedAt: '2026-12-31T02:23Z',
+        })) }));
+      const raw = format === 'JSON' ? report(...plans) : ['**Осталось лимитов · 15:12**',
+        ...plans.flatMap(({ name, periods }) => [`**${name}**`,
+          ...periods.map(p => `${p.period} — осталось ${p.remaining}% · сброс в 01:23`)]),
+        '**Сбросы**', ...plans.map(p => `${p.name} — ${p.resets}`)].join('\n');
+      if (format === 'legacy') expect(Buffer.byteLength(raw)).toBe(2948);
+      f.supply(raw);
+      const reply = await f.ask(overview);
+      f.expectReads(1);
+      expect(reply.length).toBeLessThanOrEqual(3800);
+      for (const { period } of plans[0].periods) expect(reply).toContain(period);
+      const sections = reply.split(/(?=Plan \d+\b)/);
+      for (const { name, periods, resets } of plans) {
+        const section = sections.find(s => new RegExp(`^${name}\\b`).test(s) && s.includes('%'));
+        expect(section?.match(/\d+%/g), name).toEqual(periods.map(p => `${p.remaining}%`));
+        expect(reply).toMatch(new RegExp(`${name}\\s*[—:–-]\\s*${resets}\\b`));
+      }
+      if (controls) expect(reply).toMatch(/Plan 1\b.*активна/i);
+      expect(reply).toContain('Asia/Tomsk');
+      if (format === 'JSON') {
+        expect(reply).toContain('02.01.2027 17:33');
+        expect(reply).toContain('31.12.2026 09:23');
+        expect(reply).toMatch(/новое чтение|свежи[ей]|свеж[ао]/i);
+      } else {
+        expect(reply).toContain('01:23');
+        expect(reply).toMatch(/дата не|без даты|нет даты|даты нет/i);
+        expect(reply).toMatch(/свежесть.{0,6}неизвестна/i);
+      }
+    });
+  }
+
+  test(`${path}: an oversized overview shows readings and discloses shortening`, async () => {
+    const f = fixture(controls);
+    const raw = report({ name: 'А', periods: Array.from({ length: 80 }, (_, i) => ({
+      period: `Period ${i} ${'x'.repeat(50)}`, remaining: 42,
+    })) });
+    expect(Buffer.byteLength(raw)).toBeLessThan(16384);
+    f.supply(raw);
+    const reply = await f.ask(overview);
+    f.expectReads(1);
+    expect(reply.length).toBeLessThanOrEqual(3800);
+    expect(reply).toContain('42%');
+    expect(reply).toMatch(/сокращ|обрез|не все|не помест|часть|частич|пропущ|не полностью/i);
+  });
+
   test(`${path}: legacy slash-separated labels and periods survive the overview`, async () => {
     const f = fixture(controls, [account('private-alpha', 'Мой план', 'GPT/Team'), inventory[1]]);
     f.supply('**Осталось лимитов · 15:12**\n**GPT/Team**\nGPT/Codex — осталось 38%');
@@ -265,14 +317,23 @@ for (const controls of [false, true]) {
     }
   });
 
-  for (const text of ['Перепроверь только А...Позвони!', 'Недельный лимит у А...Позвони!']) {
-    test(`${path}: bypass the helper for a second instruction after an ellipsis in ${text}`, async () => {
+  for (const text of ['Перепроверь только А...Позвони!', 'Недельный лимит у А...Позвони!',
+    'Перепроверь только А+Позвони!', 'Недельный лимит у А+Позвони!']) {
+    test(`${path}: bypass the helper for a second instruction in ${text}`, async () => {
       const f = fixture(controls);
       const reply = await f.dispatch(f.inbound(text), ctx);
       f.expectReads(0);
       expect(reply).toBeUndefined();
     });
   }
+
+  test(`${path}: a quoted plus sign can be part of a subscription name`, async () => {
+    const f = fixture(controls, [account('private-alpha', 'А+Позвони'), inventory[1]]);
+    f.supply(report({ name: 'А+Позвони', periods: [week] }, other));
+    for (const query of ['Перепроверь только «А+Позвони»', 'Недельный лимит у "А+Позвони"'])
+      expect(await f.ask(query)).toContain('72%');
+    f.expectReads(2);
+  });
 
   test(`${path}: mixed instructions, purchase limits and other conversations bypass the helper`, async () => {
     const f = fixture(controls);

@@ -90,6 +90,12 @@ function missingTracked(s:State,rows:Connection[]) {
   return Object.keys(s.tracking).filter(id=>s.tracking[id]==='tracked' && !present.has(id));
 }
 
+function connectionNotices(s:State,rows:Connection[]) {
+  const lines=missingTracked(s,rows).map(id=>`${s.labels?.[id]??id} · подключение недоступно`);
+  for(const r of rows) if(!s.tracking[r.id]) lines.push(`Новое подключение: «Отслеживай ${r.name}» или «Игнорируй ${r.name}».`);
+  return lines;
+}
+
 function report(s:State,rows:Connection[],query:LimitsQuery,read:()=>Promise<string>,scope?:Set<string>) {
   // Keep hidden rows for ambiguity checks, without passing connection details.
   const inventory=rows.map(({id,name,quotaName})=>({
@@ -97,7 +103,9 @@ function report(s:State,rows:Connection[],query:LimitsQuery,read:()=>Promise<str
     tracked:s.tracking[id]==='tracked' && (!scope || scope.has(id)),
   }));
   const missingNames=missingTracked(s,rows).map(id=>s.labels?.[id]).filter(name=>typeof name==='string');
-  return answerLimits(query,read,inventory,missingNames);
+  const frame=scope ? {heading:'Гестия · лимиты подключений целиком'}
+    : query.kind==='all' ? {notices:connectionNotices(s,rows)} : {};
+  return answerLimits(query,read,inventory,missingNames,frame);
 }
 
 const normalize = (text:string) => text.trim().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
@@ -253,8 +261,7 @@ export class Controls {
       if(op==='sharedLimits') {
         if(!s.shared)return unavailable;
         const ids=new Set(sharedProfiles(s).map(p=>p.connectionId));
-        const answer=await report(s,rows,{kind:'all'},limits,ids);
-        return 'Гестия · лимиты подключений целиком\n'+answer;
+        return report(s,rows,{kind:'all'},limits,ids);
       }
       if(op==='permission') {
         if(!s.shared || !owner())return unavailable;
@@ -269,19 +276,14 @@ export class Controls {
         if(JSON.stringify(readPrivate(this.file))!==JSON.stringify(s))return unavailable;
         return `Гестия: ${change.paused?'пауза':'пауза владельца снята'}, календарь ${change.calendarEnabled?'включён':'отключён'}.`;
       }
-      if(intent.query || op==='subscriptions') {
+      if(intent.query)return report(s,rows,intent.query,limits);
+      if(op==='subscriptions') {
         const lines:string[]=[];
-        if(intent.query) {
-          const answer=await report(s,rows,intent.query,limits);
-          if(intent.query.kind!=='all')return answer;
-          lines.push(answer);
-        } else for(const r of rows) {
+        for(const r of rows) {
           const used=usage(s,r.id).join(', ');
           lines.push(`${r.name} (${r.id}) · ${s.tracking[r.id]==='tracked'?'в лимитах':'скрыта'} · ${used||'не используется'}`);
         }
-        for(const id of missingTracked(s,rows))
-          lines.push(`${s.labels?.[id]??id} · подключение недоступно`);
-        for(const r of rows) if(!s.tracking[r.id]) lines.push(`Новое подключение: «Отслеживай ${r.name}» или «Игнорируй ${r.name}».`);
+        lines.push(...connectionNotices(s,rows));
         return lines.join('\n').slice(0,3800)||'Нет подключений.';
       }
       if(op==='switch'||op==='shared'||op==='reserves') return this.switch(s,rows,arg,intent.cmd!,owner,effective,op);

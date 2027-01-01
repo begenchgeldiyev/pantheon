@@ -17,6 +17,8 @@ ZONE = ZoneInfo('Asia/Tomsk')
 TTL = 15 * 60
 UNKNOWN = {'status': 'unknown'}
 KEY = 'owner=? AND calendar=? AND request=? AND item=?'
+WITH_QUESTIONS = 'operations LEFT JOIN questions USING (owner, calendar, request, item)'
+RECEIPT_ACCOUNT = "coalesce(account, json_extract(plan, '$.telegramAccount'))"
 TIMESTAMP = re.compile(
     r'\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?'
     r'(?:Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)', re.ASCII)
@@ -160,28 +162,57 @@ def retain_update_identity(plan, event):
         plan.setdefault('private', {})['pantheonRequest'] = marker
 
 
-def pending_change(db, scope, plan, event=None):
-    """Reconcile pending category or marker evidence before allowing another move."""
+def foreign_account(account, stored):
+    # Local reconciliation and older receipts may have no Telegram metadata.
+    return account is not None and stored is not None and account != stored
+
+
+def pending_change(db, scope, plan, event, account, *, granting):
+    """An uncertain provider write must be reconciled before another grant."""
     target = plan['fields'].get('eventId')
     if not target:
         return None
-    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=?
-                         AND status='unknown'""", scope)
-    for encoded, in rows:
+    rows = db.execute(f"""SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
+                          WHERE owner=? AND calendar=? AND status='unknown'""", scope)
+    for encoded, previous in rows:
         other = json.loads(encoded)
-        event_id = other['fields'].get('eventId', other.get('readbackId'))
-        if other.get('series') != plan.get('series'):
+        if other['operation'] == 'create':
+            # A lost create result may leave only its private marker to match.
+            event_id = other['fields'].get('eventId', other.get('readbackId'))
+            if other.get('series') != plan.get('series'):
+                continue
+            if event_id != target and not (event_id is None and event and matches_marker(other, event)):
+                continue
+        elif not same_target(plan, other):
             continue
-        # A lost create result may leave only its private marker to match.
-        if event_id is None and event and other['operation'] == 'create' and matches_marker(other, event):
-            return {'status': 'unknown', 'lookup': {'eventId': target}}
-        if event_id != target:
-            continue
-        bound_move = other['operation'] == 'update' and (
-            plan_marker(other) is not None or other.get('originalStartTime') or verified_identity(db, scope, other))
-        if bound_move or 'classification' in other or 'readbackId' in other or 'evidence' in other:
-            return {'status': 'unknown', 'lookup': {'eventId': target}}
+        elif not granting or (account is None and previous is None):
+            # Preserve the older rules for previews and legacy-only batches.
+            if other.get('series') != plan.get('series'):
+                continue
+            bound_move = other['operation'] == 'update' and (
+                plan_marker(other) is not None or other.get('originalStartTime') or verified_identity(db, scope, other))
+            if not bound_move and not any(k in other for k in ('classification', 'readbackId', 'evidence')):
+                continue
+        if foreign_account(account, previous):
+            return UNKNOWN
+        return {'status': 'unknown', 'lookup': {'eventId': target}}
     return None
+
+
+def without_categories(title, *prefixes):
+    # A bracketed part of the title may be meaningful. Strip only known categories.
+    prefixes = ('[work]', '[personal]', *prefixes)
+    while title.startswith(prefixes):
+        title = title.partition(']')[2].lstrip()
+    return title
+
+
+def create_titles(plan):
+    """Older receipts may only have a rendered summary and its classification."""
+    rendered = plan['fields']['summary'].strip()
+    prefixes = (plan['classification']['prefix'],) if 'classification' in plan else ()
+    clean = without_categories(rendered, *prefixes)
+    return {rendered, plan.get('sourceTitle', rendered), clean or rendered}
 
 
 def same_target(plan, other):
@@ -190,7 +221,8 @@ def same_target(plan, other):
         # Each prepare generates a new private marker. Compare the proposed
         # title and canonical interval, never the marker or conflict list.
         return (plan['operation'] == other['operation']
-                and all(fields[k] == previous[k] for k in ('summary', 'start', 'end')))
+                and all(fields[k] == previous[k] for k in ('start', 'end'))
+                and not create_titles(plan).isdisjoint(create_titles(other)))
     # A missing occurrence detail cannot establish that the target is distinct.
     return fields['eventId'] == previous['eventId'] and all(
         not plan.get(k) or not other.get(k) or plan[k] == other[k] for k in ('series', 'originalStartTime'))
@@ -198,19 +230,16 @@ def same_target(plan, other):
 
 def repeated_target(db, key, account, plan):
     """Changing the item cannot reopen a Telegram request, even after expiry."""
-    rows = db.execute('''SELECT plan, account FROM operations
-                         LEFT JOIN questions USING (owner, calendar, request, item)
-                         WHERE owner=? AND calendar=? AND request=?''', key[:3])
-    for encoded, linked_account in rows:
-        other = json.loads(encoded)
-        previous = linked_account or other.get('telegramAccount')
+    rows = db.execute(f'''SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
+                          WHERE owner=? AND calendar=? AND request=?''', key[:3])
+    for encoded, previous in rows:
         # Older immediate receipts have no account. Check them on Telegram
         # replay, but keep the historical item rules for legacy-only batches.
         if account is None and previous is None:
             continue
-        if account and previous and account != previous:
+        if foreign_account(account, previous):
             continue
-        if same_target(plan, other):
+        if same_target(plan, json.loads(encoded)):
             return True
     return False
 
@@ -248,19 +277,17 @@ def classify(db, scope, item, plan, saved=None):
             return plan
         choice = classification(saved)
 
-    # Strip only category prefixes. The rest of a renamed title may itself start with brackets.
-    prefixes = ('[work]', '[personal]', choice['prefix'])
-    if saved:
-        prefixes += (saved['prefix'],)
     title = source.get('summary', '').strip()
     if creating and 'project' in item and title.startswith('['):
         name, _, rest = title[1:].partition(']')
         if rest and name.strip() and project_key(name) == project_key(item['project']):
             title = rest.lstrip()
-    while title.startswith(prefixes):
-        title = title.partition(']')[2].lstrip()
+    prefixes = (saved['prefix'],) if saved else ()
+    title = without_categories(title, choice['prefix'], *prefixes)
     if not title:
         return {'ask': 'target'}
+    if creating:
+        plan['sourceTitle'] = fields['summary'].strip()
     fields.update(summary=choice['prefix'] + ' ' + title, colorId=choice['colorId'])
     plan['classification'] = choice
     if item.get('requireLabel') is True:
@@ -463,7 +490,7 @@ def resolve(db, key, item, now, status, plan):
     return receipt(status, plan)
 
 
-def dependency_error(db, key, item):
+def dependency_error(db, key, item, account):
     """Check the vacated slot under the same write lock as the new receipt."""
     if item['operation'] != 'create':
         return 'invalid_dependency'
@@ -471,9 +498,9 @@ def dependency_error(db, key, item):
         dependency = (*key[:-1], identifier(item['dependsOn']))
     except ValueError:
         return 'invalid_dependency'
-    verified = db.execute(f"SELECT plan FROM operations WHERE {KEY} AND status='verified'",
+    verified = db.execute(f"SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS} WHERE {KEY} AND status='verified'",
                           dependency).fetchone()
-    if not verified:
+    if not verified or foreign_account(account, verified[1]):
         return 'unverified_dependency'
     plan = json.loads(verified[0])
     if plan['operation'] != 'update' or plan['original'] != interval(item):
@@ -547,13 +574,12 @@ def question(plan, snapshot):
 
 
 def context(db, scope, now, account):
-    rows = db.execute('''SELECT request, item, status, plan, evidence FROM operations
-                        LEFT JOIN questions USING (owner, calendar, request, item)
+    rows = db.execute(f'''SELECT request, item, status, plan, evidence FROM {WITH_QUESTIONS}
                         WHERE owner=? AND calendar=? AND touched>? AND touched<=?
                           AND status NOT IN ('cancelled', 'stale')
                           AND (account IS NULL OR (question_id IS NOT NULL
                                AND revision=coalesce(json_extract(plan, '$.revision'), 0)))
-                          AND coalesce(account, json_extract(plan, '$.telegramAccount'), ?) IS ?
+                          AND coalesce({RECEIPT_ACCOUNT}, ?) IS ?
                         ORDER BY touched DESC, operations.rowid DESC''',
                       (*scope, now - TTL, now, account, account)).fetchall()
     if not rows:
@@ -631,8 +657,10 @@ def handle_operation(db, key, item, now):
     scope = key[:2]
     action = item['action']
     telegram = item.get('telegram')
+    account = telegram['account'] if telegram else None
     reply = telegram and 'replyTo' in telegram
-    row = db.execute(f'SELECT status, plan, touched FROM operations WHERE {KEY}', key).fetchone()
+    row = db.execute(f'''SELECT status, plan, touched, {RECEIPT_ACCOUNT}, revision, evidence, question_id
+                         FROM {WITH_QUESTIONS} WHERE {KEY}''', key).fetchone()
     if row is None:
         if db.execute(f'SELECT 1 FROM project_rules WHERE {KEY}', key).fetchone():
             return {'status': 'remembered'}
@@ -646,19 +674,18 @@ def handle_operation(db, key, item, now):
         if action != 'prepare':
             return UNKNOWN
         if 'dependsOn' in item:
-            reason = dependency_error(db, key, item)
+            reason = dependency_error(db, key, item, account)
             if reason:
                 return {'status': 'skipped', 'reason': reason}
         plan = prepare(db, scope, item)
         if 'ask' in plan:
             return plan
-        blocked = pending_change(db, scope, plan, item.get('event'))
-        if blocked:
-            return blocked
         state = 'confirm' if item.get('ask') else 'unknown'
-        account = telegram['account'] if telegram else None
         if repeated_target(db, key, account, plan):
             return {'ask': 'confirmation'}
+        blocked = pending_change(db, scope, plan, item.get('event'), account, granting=state == 'unknown')
+        if blocked:
+            return blocked
         if state == 'unknown' and telegram:
             if pending_question(db, key, account, plan, now):
                 return {'ask': 'confirmation'}
@@ -679,22 +706,22 @@ def handle_operation(db, key, item, now):
             return {'status': state, 'proposal': plan['fields']}
         return ready(plan)
 
-    status, encoded, touched = row
+    status, encoded, touched, stored_account, shown_revision, snapshot_json, question_id = row
+    if foreign_account(account, stored_account):
+        return {'ask': 'target'}
     plan = json.loads(encoded)
     fields = plan['fields']
     fresh = 0 <= now - touched < TTL
     revision = item.get('revision', 0)
     revision_matches = type(revision) is int and revision == plan.get('revision', 0)
-    link = db.execute(f'SELECT account, revision, evidence, question_id FROM questions WHERE {KEY}', key).fetchone()
-    if link and telegram and link[0] != telegram['account']:
-        return {'ask': 'target'}
+    linked = shown_revision is not None
     if action == 'bind' or reply:
-        if not link or not telegram or link[1] != plan.get('revision', 0):
+        if not linked or not telegram or shown_revision != plan.get('revision', 0):
             return {'ask': 'confirmation'}
-        snapshot = json.loads(link[2])
+        snapshot = json.loads(snapshot_json)
         shown = question(plan, snapshot)
         if action == 'bind':
-            if (status != 'confirm' or not fresh or link[3] is not None or 'revision' not in item
+            if (status != 'confirm' or not fresh or question_id is not None or 'revision' not in item
                     or not revision_matches or item.get('question') != shown):
                 return {'ask': 'confirmation'}
             bound = db.execute(f'UPDATE OR IGNORE questions SET question_id=? WHERE {KEY}',
@@ -705,16 +732,16 @@ def handle_operation(db, key, item, now):
         if action == 'context':
             if status == 'confirm' and not fresh:
                 return {'status': 'expired'}
-            return {'status': status, 'target': fields, 'operation': plan['operation'], 'revision': link[1]}
+            return {'status': status, 'target': fields, 'operation': plan['operation'], 'revision': shown_revision}
     if action in ('confirm', 'cancel') and status == 'confirm' and fresh:
-        if not revision_matches or (action == 'confirm' and (link or telegram) and not reply):
+        if not revision_matches or (action == 'confirm' and (linked or telegram) and not reply):
             return {'ask': 'confirmation'}
         if action == 'confirm':
             if reply and snapshot != evidence(plan['operation'], item):
                 # A later replay with the old evidence must not revive this question.
                 db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
                 return {'ask': 'confirmation'}
-            blocked = pending_change(db, scope, plan, item.get('event'))
+            blocked = pending_change(db, scope, plan, item.get('event'), account, granting=True)
             if blocked:
                 return blocked
             if (('originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice'])

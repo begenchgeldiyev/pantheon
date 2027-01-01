@@ -213,7 +213,9 @@ The runtime supplies the owner, account, chat and message IDs. Never pass
 calendar ID and one stable `item` per new change. Keep those IDs on replay.
 A different item in the same text request cannot reopen a change to the
 same event or occurrence, or a create with the same title and interval.
-Use the original item for lookup even after a timeout or expiry.
+Changing or omitting the category does not make that create a new item.
+Use the original Telegram account and item for lookup even after a timeout
+or expiry.
 A new instruction replying to an earlier owner message has its own request
 ID. A confirmation uses the original proposal's request and item.
 
@@ -265,6 +267,8 @@ Treat each of the following as a separate step.
    Only authoritative rejection permits `rejected:true`.
    Keep the result unknown after a timeout, lost response or ambiguous
    readback. Use `status` and its `lookup` for read-only reconciliation.
+   While an update or deletion is uncertain, reconcile it before acting on
+   another request or Reply to change or delete that same event or occurrence.
    Never replay an uncertain write, even after restart or a new message
    asking for a check.
 4. For classified events, Python checks identity, time, summary and color.
@@ -358,7 +362,8 @@ actual ID and private marker in place of `ev1` and `example-marker`.
 Resolve and check the move before creating anything. Recheck the vacated slot
 for conflicts. Always set `dependsOn` to the move item for this create. The
 helper requires a verified move freeing that interval under the same owner,
-calendar and request. For a classified move this includes the mapping check.
+Telegram account, calendar and request. For a classified move this includes
+the mapping check.
 On `skipped`, stop. Never drop the dependency to retry.
 
 ```json

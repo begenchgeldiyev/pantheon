@@ -300,6 +300,31 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
 }
 
 for(const format of ['messages','responses'] as const){
+  test(`${format} keeps all four subjects when a description shares a line with the fourth dish`,async()=>{
+    const f=await fixture([],format);
+    const choices=[0,1,2,5];
+    await f.turn('Что на ужин?',numbered([0,1,2])+' — 20 минут. 4. омлет — 10 минут.');
+    const result=await f.turn(bare,links,{op:'photo',args:{subjects:choices.map(i=>dishes[i][0])}});
+    f.expectChoices(choices);
+    expect(result.status).toBe('clarify');
+    expect(result.data.question).toBe(f.sent[0].body.text);
+  });
+
+  for(const dish of ['Паста — с креветками','Паста: с креветками']){
+    test(`${format} preserves the specific dish in «${dish}» through a numbered choice`,async()=>{
+      const f=await fixture([],format);
+      await f.turn('Что на ужин?',numbered(six).replace('паста с креветками',dish));
+      const result=await f.turn(bare,links,{op:'photo',args:{subjects:six.map(i=>dishes[i][0])}});
+      expect(result.status).toBe('clarify');
+      f.expectChoices(six);
+      expect(result.data.question).toBe(f.sent[0].body.text);
+      const selected=await f.turn('2 и 5',links,{op:'photo',args:{subjects:['shrimp_pasta','chicken_teriyaki']}});
+      expect(selected.status).toBe('ok');
+      await f.photos([0,1]);
+      expect(f.queries).toHaveLength(2);
+    });
+  }
+
   for(const [choices,last] of [
     [[2,1,0,5],'4.\u00a0омлет'],
     [[2,1,0,5],'**4. омлет**'],

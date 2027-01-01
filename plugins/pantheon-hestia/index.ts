@@ -154,7 +154,7 @@ function dishList(text:string,terms:Record<string,string>){
     if(!item)return;
     const [,marker,line]=item;
     if(/^\d/.test(marker)&&parseInt(marker)!==keys.length+1)return;
-    const label=line.split(/\s+[—–-]\s+|:/,1)[0].trimEnd().replace(/[.!;]$/u,'');
+    const label=line.replace(/[.!;]$/u,'');
     const name=unwrap(label).replace(/[.!;]$/u,'').trim().toLowerCase();
     const matches=Object.keys(terms).filter(key=>terms[key].toLowerCase()===name);
     if(matches.length!==1||keys.includes(matches[0]))return;

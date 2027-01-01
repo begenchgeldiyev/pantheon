@@ -117,17 +117,24 @@ for (const voice of [false, true]) {
     const f = fixture();
     await f.reply(save, voice);
     await f.reply('Запомни задачи проекта Атлас: карта', voice);
+    const compound = 'Покажи все задачи проекта «Маяк и Атлас»';
     const lists = async () => [await f.reply(all), await f.reply('Покажи все задачи проекта Атлас')];
     const before = await lists();
+    const missing = await f.reply(compound);
+    expect(missing).toContain('нет');
     for (const command of [
       update + ', но пока не записывай',
       update + '. Не записывать!',
       update + ' — пока не сохранять',
       update + ' пока не вносить',
+      update + ', только без записи в список',
+      update + ', отмени запись',
+      update + ' и поиск',
       update + ' в проекте Атлас',
       update + ' по Атласу',
       update + ' по\u00a0Атласу',
       update + ' по Маяку и Атласу',
+      'В задачи проекта Маяк и Атлас добавь поиск',
       'В задачи проекта Маяк добавь поиск, а в проект Атлас — импорт',
       'В задачи проекта Маяк добавь поиск и импорт для проекта Атлас',
       'В задачи проекта Атлас добавь поиск и импорт по Маяку',
@@ -138,7 +145,11 @@ for (const voice of [false, true]) {
       const question = await f.reply(command, voice);
       expect(question.split('?'), command).toHaveLength(2);
       expect(await lists(), command).toEqual(before);
+      expect(await f.reply(compound), command).toBe(missing);
     }
+    await f.reply('В задачи проекта «Маяк и Атлас» добавь поиск', voice);
+    once(await f.reply(compound), 'маяк и атлас', 'поиск');
+    expect(await lists()).toEqual(before);
   });
 
   test(`single-project titles stay editable (${voice ? 'voice' : 'text'})`, async () => {

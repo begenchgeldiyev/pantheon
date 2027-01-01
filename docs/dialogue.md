@@ -551,20 +551,19 @@ for a lookup or a rejected change. If it cannot reserve the message, it
 declines the command. After restart, a different transcription of that
 message cannot trigger a timer, change a setting or edit a list.
 
-Try these as separate messages. Project names may be quoted or spoken.
+Use these Russian command patterns in separate messages. Each command
+targets one project. Quote a single name containing the word «и», as in
+`В задачи проекта «Маяк и Атлас» добавь поиск`. Without quotes, «Маяк и Атлас»
+is ambiguous.
 
 1. «В задачи проекта “Маяк” добавь фильтр и экспорт» saves both items.
-   «Запомни задачи проекта Маяк: фильтр и экспорт» also works.
+   «Запомни задачи проекта Маяк: фильтр и экспорт» also works. Separate
+   items with commas or «и».
 2. «Экспорт уже готов, ещё нужен импорт» completes export and adds import
-   together. An unnamed update needs a unique matching task across projects.
+   together. This follow-up accepts one completed task and one new task.
+   The completed title must match exactly one task across projects.
    With no match, the message follows normal routing. The shortcut records
    only its ID so a replay cannot change a project added later.
-   If a proposed change is phrased as a question, includes a refusal or
-   spans projects, Zeus asks one clarifying question and leaves all lists
-   unchanged. The same applies whenever the proposed task wording contains
-   another saved project's full name or a supported inflection of it, even
-   if you meant it as part of the title. Send a separate instruction for
-   each project. List queries can end in a question mark.
 3. After a different topic or restart, «Покажи, что осталось по Маяку» or
    «Покажи задачи проекта Маяк» lists фильтр and импорт. «Покажи все задачи
    проекта Маяк» also shows экспорт marked complete.
@@ -573,6 +572,13 @@ Try these as separate messages. Project names may be quoted or spoken.
    on that project alone. If asked to clarify, repeat the command with the
    project name. If «в» could belong to either task title, quote the titles,
    as in «Переименуй задачу “вход в систему” в “авторизацию” в проекте Маяк».
+
+Zeus asks one question and leaves all lists unchanged when a change has a
+question mark, names multiple projects or includes a recognized refusal
+such as «только без записи в список» or «отмени запись». These checks use
+fixed wording and can flag part of a title, including another saved
+project's name or a supported inflection such as «по Атласу». Keep extra
+instructions separate. List queries can end in a question mark.
 
 During note capture, commands are draft material. For a recognized task
 command the shortcut saves only the message ID, including when the draft

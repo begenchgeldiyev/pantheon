@@ -7,6 +7,7 @@ type Task = { text: string; done: boolean };
 type Project = { name: string; tasks: Task[] };
 type State = { version: 1; account: string; owner: string; projects: Project[]; seen: string[] };
 type Command =
+  | { op: 'clarify' }
   | { op: 'show'; project: string; all: boolean; dative: boolean }
   | { op: 'add'; project: string; proposal: string }
   | { op: 'done' | 'remove'; project?: string; task: string }
@@ -27,7 +28,19 @@ function projectNames(name: string, dative: boolean) {
 
 function unquote(text: string) {
   const name = text.trim();
-  return ['«»', '“”', '„“', '""', "''"].includes(name[0] + name.at(-1)) ? name.slice(1, -1).trim() : name;
+  const end = name.slice(-1);
+  return ['«»', '“”', '„“', '""', "''"].includes(name[0] + end) &&
+    name.indexOf(end, 1) === name.length - 1 ? name.slice(1, -1).trim() : name;
+}
+
+// Only one pair of quotes around the entire target makes «А и Б» a
+// single name. Keep ambiguous writes on the normal ID reservation path.
+function resolveProjectTarget(command: Extract<Command, { project?: string }>): Command {
+  const { project } = command;
+  if (project === undefined) return command;
+  const name = unquote(project);
+  if (name === project.trim() && /[,/&+]| (?:и|а также) /iu.test(name)) return { op: 'clarify' };
+  return { ...command, project: name };
 }
 
 function items(text: string) {
@@ -39,20 +52,22 @@ function parse(raw: string): Command | undefined {
   // The text to summarize can itself look like a follow-up.
   if (/^составь список из этого текста(?:$|[,:.\s])/iu.test(text)) return;
   const add = text.match(/^в задачи проекта (.+?),? добавь[,:]? (.+)$/iu) ??
-    text.match(/^запомни задачи проекта (.+?)[:,] *(.+)$/iu);
-  if (add) return { op: 'add', project: unquote(add[1]), proposal: add[2] };
+    text.match(/^запомни задачи проекта (.+?): *(.+)$/iu) ??
+    text.match(/^запомни задачи проекта (.+?), *(.+)$/iu);
+  if (add) return resolveProjectTarget({ op: 'add', project: add[1], proposal: add[2] });
   const show = text.match(/^покажи (?:(все|открытые) )?задачи проекта (.+)$/iu);
   if (show) return { op: 'show', project: unquote(show[2]), all: show[1]?.toLowerCase() === 'все', dative: false };
   const left = text.match(/^покажи,? что осталось по (?:проекту )?(.+)$/iu);
   if (left) return { op: 'show', project: unquote(left[1]), all: false, dative: true };
   const rename = text.match(/^переименуй задачу (.+) в проекте (.+)$/iu);
-  if (rename) return { op: 'rename', project: unquote(rename[2]), change: rename[1] };
+  if (rename) return resolveProjectTarget({ op: 'rename', project: rename[2], change: rename[1] });
   const complete = text.match(/^отметь задачу (.+?) выполненной(?: в проекте (.+))?$/iu);
-  if (complete) return { op: 'done', task: unquote(complete[1]), project: complete[2] && unquote(complete[2]) };
+  if (complete) return resolveProjectTarget({ op: 'done', task: unquote(complete[1]), project: complete[2] });
+  if (/^отметь задачу .+? выполненной(?:\s|[,.;:!?…—])/iu.test(text)) return { op: 'clarify' };
   // Match the final qualifier so a title can itself end in «из проекта».
   const remove = text.match(/^удали задачу (.+) из проекта (.+)$/iu) ??
     text.match(/^удали задачу (.+)$/iu);
-  if (remove) return { op: 'remove', task: unquote(remove[1]), project: remove[2] && unquote(remove[2]) };
+  if (remove) return resolveProjectTarget({ op: 'remove', task: unquote(remove[1]), project: remove[2] });
   const follow = text.match(/^(.+?) уже готов[аоы]?(?:[,.]|\?[.!?]*)? (?:и )?ещ[её] нуж(?:ен|на|но|ны) (.+)$/iu);
   if (follow) return { op: 'followup', task: unquote(follow[1]), proposal: follow[2] };
 }
@@ -108,7 +123,8 @@ function unclearName(text: string, field: 'project' | 'task') {
   if (/[;!…]|[.:](?=\s|$)|\s[-–—]\s|(?:^|,\s*)а\s/iu.test(text)) return true;
   const words = key(text).match(/[\p{L}\d]+/gu) ?? [];
   return words.some((word, i) =>
-    /^(?:не|нет|нельзя|но|или|либо)$/u.test(word) ||
+    /^(?:не|нет|нельзя|но|или|либо|отмена|отмени(?:те|ть)?)$/u.test(word) ||
+    word === 'без' && /^(?:записи|сохранения|добавления|внесения|изменений)$/u.test(words[i + 1] ?? '') ||
     /^(?:добавь|запиши|запомни|отметь|удали|переименуй|напомни|запланируй|поставь|покажи)$/u.test(word) ||
     /^проект(?:а|е|у|ом)?$/u.test(word) && i + 1 < words.length && (i > 0 || field === 'task'));
 }
@@ -122,6 +138,7 @@ function mentionsOtherProject(text: string, target: string, projects: Project[])
 }
 
 function apply(state: State, cmd: Command, raw: string): { text?: string; changed?: boolean } | undefined {
+  if (cmd.op === 'clarify') return { text: clarifyChange };
   const additions = 'proposal' in cmd ? items(cmd.proposal) : [];
   if (('project' in cmd && cmd.project !== undefined && (!valid(cmd.project) || / или /iu.test(cmd.project))) ||
       ('task' in cmd && !valid(cmd.task)) || !additions.every(valid)) return { text: clarify };
@@ -144,7 +161,8 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
   if ('task' in cmd && matches.length !== 1) return { text: matches.length ? 'В каком проекте изменить задачу?' : clarify };
   if ('proposal' in cmd) {
     const target = cmd.op === 'add' ? cmd.project : matches[0].name;
-    if (additions.some(item => unclearName(item, 'task')) ||
+    if ((cmd.op === 'followup' && additions.length !== 1) ||
+        additions.some(item => unclearName(item, 'task')) ||
         mentionsOtherProject(cmd.proposal, target, state.projects)) return { text: clarifyChange };
   }
 

@@ -1,13 +1,16 @@
 import {randomBytes} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import type {TrustedTurn} from './contracts.ts';
 import type {Message} from './plans.ts';
 import {matchedNames,type PublicNames} from './research.ts';
 import {cancelled,flightFields,flightQuestion,flightResult,flightSummary,normalize,replySentences,reviseFlight,type Fields,type Flight} from './flights.ts';
 
-type Draft={topic:string;fields:Fields;after:number;issued:number;expires:number;code?:string;claimed?:boolean;
-  pending?:{count:number;edit?:Draft}};
-type Decision={flight:Flight;draft?:Draft;trip?:boolean;consumed?:boolean;choice?:{previous?:Draft};photo?:boolean};
+type Draft={topic:string;fields:Fields;after:number;issued:number;expires:number;code?:string;claimed?:boolean;pending?:Pending};
+type Variant={fields:Fields};
+type Pending={remaining:number;variants:Variant[];edit?:{draft:Draft;variant:Variant};revision?:Decision};
+type Decision={flight:Flight;draft?:Draft;trip?:boolean;consumed?:boolean;choice?:{pending?:Pending;variant?:Variant};photo?:boolean};
 const silent={clarify:''};
+const rejected={clarify:'Что изменить в параметрах перелёта?'};
 const lifetime=600000;
 const topicKey=({origin:o}:TrustedTurn)=>JSON.stringify([o.account,o.forum,o.topic,o.epoch]);
 const key=(turn:TrustedTurn)=>topicKey(turn)+':'+turn.origin.actor;
@@ -164,6 +167,28 @@ function withoutTripLabel(text:string){
   return text.slice(0,end)+text.slice(end).replace(/^\s+(?:«[^«»]*»|‹[^‹›]*›|“[^“”]*”|„[^„“]*“|"[^"]*"|‘[^‘’]*’|'[^']*')(?=\s*(?:[.!?;,]|и |$))/u,'');
 }
 
+function proposal(draft:Draft,previous?:string):Flight {
+  const {fields}=draft,question=flightQuestion(fields);
+  if(question)return {clarify:flightSummary(fields)+'. '+question};
+  const flight=flightResult(fields);
+  if(!flight.query)return {clarify:flight.clarify};
+  do {draft.code=randomBytes(4).toString('hex')} while(draft.code===previous);
+  return {clarify:`${flightSummary(fields)}. Для поиска ответьте «Подтверждаю поиск ${draft.code}».`};
+}
+
+// Numbers can answer the passenger or photo question. Share identical
+// outcomes so repeated numbers don't accumulate a history of turns.
+function deferChoice(saved:Draft,fields:Fields){
+  const pending:Pending=saved.pending??={remaining:0,variants:[]};
+  pending.remaining++;
+  let variant=pending.variants.find(v=>isDeepStrictEqual(v.fields,fields));
+  if(!variant){
+    variant={fields};
+    pending.variants.push(variant);
+  }
+  return {pending,variant};
+}
+
 export class FlightDrafts {
   private drafts=new Map<string,Draft>();
   private decisions=new WeakMap<TrustedTurn,Decision>();
@@ -204,9 +229,23 @@ export class FlightDrafts {
         // A bare number may answer a photo question. Fence dispatch now,
         // but keep the proposed edit separate until the first payload.
         if(decision.choice&&saved){
-          (saved.pending??={count:0}).count++;
-          decision.choice.previous=saved;
-        }else this.drafts.set(id,draft);
+          decision.choice=deferChoice(saved,draft.fields);
+        }else{
+          const pending=saved?.pending;
+          if(pending&&!initial){
+            // Apply this edit at admission to every possible count. This
+            // also handles an explicit repeat of the original count.
+            if(flight!==rejected)for(const variant of pending.variants){
+              const revised=reviseFlight(variant.fields,raw,names);
+              variant.fields=revised??{...variant.fields,unclear:true};
+            }
+            if(pending.variants.some(v=>!isDeepStrictEqual(v.fields,draft.fields))){
+              draft.pending=pending;
+              pending.revision=decision;
+            }
+          }
+          this.drafts.set(id,draft);
+        }
       }
       this.decisions.set(turn,decision);
     };
@@ -258,43 +297,49 @@ export class FlightDrafts {
         // Change identity to revoke even an already admitted confirmation.
         // Keep the known fields and original deadline, without issuing a code.
         const draft={topic:saved.topic,fields:saved.fields,expires:saved.expires,after:sequence,issued:now};
-        record({clarify:'Что изменить в параметрах перелёта?'},draft);
+        record(rejected,draft);
       }else if(reply||alfa&&/(?:не |нельзя |отмени )/u.test(text))record();
       return;
     }
     if(!fresh||!later){record();return}
     const trip=clean&&!!initial&&explicitTrip.test(participant);
-    const question=initial?missing:flightQuestion(fields);
-    const flight=flightResult(fields);
-    if(initial&&!fields.revised&&!question&&flight.query){
-      this.drafts.delete(id);
-      record(flight,undefined,trip);
-      return;
+    if(initial&&!fields.revised&&!missing){
+      const flight=flightResult(fields);
+      if(flight.query){
+        this.drafts.delete(id);
+        record(flight,undefined,trip);
+        return;
+      }
     }
     const expires=initial?now+lifetime:saved!.expires;
     const draft:Draft={topic:topicKey(turn),fields,after:sequence,issued:now,expires};
-    if(question||!flight.query){
-      record({clarify:question?flightSummary(fields)+'. '+question:flight.clarify},draft,trip);
-      return;
-    }
-    do {draft.code=randomBytes(4).toString('hex')} while(draft.code===saved?.code);
-    record({clarify:`${flightSummary(fields)}. Для поиска ответьте «Подтверждаю поиск ${draft.code}».`},draft);
+    const summary=proposal(draft,saved?.code);
+    record(summary,draft,trip&&!draft.code);
   }
 
   resolveChoice(turn:TrustedTurn,photo:boolean){
     const decision=this.decisions.get(turn);
     if(!decision?.choice)return;
-    const {previous}=decision.choice;
+    const {pending,variant}=decision.choice;
     delete decision.choice;
     if(photo)this.decisions.set(turn,{flight:silent,photo:true});
-    if(!previous?.pending||!decision.draft||this.drafts.get(key(turn))!==previous||previous.expires<=Date.now())return;
-    const {pending}=previous;
+    const id=key(turn),current=this.drafts.get(id);
+    if(!pending||!variant||!decision.draft||current?.pending!==pending||current.expires<=Date.now())return;
     // Payloads can arrive out of order. Only the latest real edit wins,
     // and only if nothing else superseded the original version.
-    if(!photo&&(!pending.edit||decision.draft.after>pending.edit.after))pending.edit=decision.draft;
-    if(--pending.count===0){
-      delete previous.pending;
-      if(pending.edit)this.drafts.set(key(turn),pending.edit);
+    if(!photo&&(!pending.edit||decision.draft.after>pending.edit.draft.after))pending.edit={draft:decision.draft,variant};
+    if(--pending.remaining)return;
+    delete current.pending;
+    const {edit,revision}=pending;
+    if(!edit)return;
+    if(!revision||edit.draft.after>current.after)this.drafts.set(id,edit.draft);
+    else{
+      // Replace the provisional version, so even a previously admitted
+      // confirmation cannot refer to a different set of fields.
+      const draft={...current,fields:edit.variant.fields,code:undefined};
+      if(revision.flight!==rejected)revision.flight=proposal(draft,current.code);
+      revision.draft=draft;
+      this.drafts.set(id,draft);
     }
   }
 

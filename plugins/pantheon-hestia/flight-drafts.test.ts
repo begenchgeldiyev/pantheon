@@ -17,7 +17,7 @@ const itinerary='Казань → Сочи, Альфа-Тревел, 2027-05-19,
 const forAdults=(text:string,count:string)=>text.replace('05-19','05-18').replace('взрослых: 2','взрослых: '+count);
 const classQuestion='Класс перелёта (ответьте «Эконом»)?';
 
-async function fixture(actor=11){
+async function fixture(actor=11,numberedChoice?:(text:string)=>boolean){
   const access={...settings,epoch:1,verified:true,membershipPaused:false,ownerPaused:false,calendarEnabled:false};
   const calls:string[]=[],queries:string[]=[];
   const bridge=new Bridge(async({action,command,source})=>{
@@ -35,7 +35,7 @@ async function fixture(actor=11){
   async function admit(text:string,extra:Record<string,unknown>={}){
     const message={date:Math.floor(Date.now()/1000),message_id:++id,text,from:{id:actor,is_bot:false},
       chat:{id:-100111,type:'supergroup',is_forum:true},is_topic_message:true,message_thread_id:34,...extra};
-    return bridge.admit('test',{update_id:id+10,message});
+    return bridge.admit('test',{update_id:id+10,message},numberedChoice);
   }
   async function open(text:string,extra?:Record<string,unknown>){
     const turn=await admit(text,extra);
@@ -515,6 +515,34 @@ test('short passenger replies use the same counts as labelled replies and requir
   }
   expect(calls).toEqual([]);
 });
+
+for(const [scenario,actor,missing,photo,adults] of [
+  ['updates the passenger count',11,false,false,3],
+  ['fills a missing passenger count',22,true,false,3],
+  ['keeps a photo choice out of the passenger count',11,false,true,2],
+] as const){
+  test(`a numeric reply overlapping a date edit ${scenario}`,async()=>{
+    const {bridge,open,reply,response,blocked,search,queries}=await fixture(actor,text=>text==='3');
+    await reply(missing?start.replace(', двое взрослых',''):start);
+    const city=await reply('В Сочи');
+    const old=missing?undefined:approval(city);
+    const pending=old&&await open(old);
+    const number=await open('3');
+    const date=await open('Нет, на 19 мая');
+    if(pending)await blocked(pending);
+    bridge.resolvePhotoChoice(number,photo);
+    bridge.resolvePhotoChoice(date,false);
+    expect(bridge.allowed(number,'photo')).toBe(photo);
+    await blocked(number);
+    await blocked(date);
+    if(old)await blocked(await open(old));
+    const summary=response(date);
+    expect(summary).toContain(itinerary.replace('взрослых: 2','взрослых: '+adults));
+    const current=approval(summary);
+    expect((await search(await open(current))).status).toBe('ok');
+    expect(queries).toEqual([expected.replace('взрослых: 2','взрослых: '+adults)]);
+  });
+}
 
 test('unresolved short passenger replies keep the departure and ask only for adults',async()=>{
   const {bridge,open,reply,response,blocked,calls}=await fixture();

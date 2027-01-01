@@ -363,6 +363,39 @@ class ReviewTest(unittest.TestCase):
                 self.assertTrue(all(p['parts'] == total and not p['record_flags'] for p in decoded))
                 self.assertEqual([r for p in decoded for r in p['records']], rows)
 
+    def test_late_rows_can_use_shorter_part_numbers(self):
+        base = [dict(FACT, id=str(i), text='В' * 2200) for i in range(9)]
+        for size in (3857, 3858, 3859):
+            for count in (1, 9, 10):
+                extra = [dict(FACT, id=chr(97 + i), text='я' * size) for i in range(count)]
+                for rows in (base + extra, extra + base):
+                    with self.subTest(size=size, count=count, first=rows[0]['id']):
+                        replies = list(pages(WEEK, rows, complete=True))
+                        self.assertTrue(all(units(raw) < LIMIT for raw in replies))
+                        decoded = [json.loads(raw) for raw in replies]
+                        if size == 3857:
+                            expected = rows
+                        elif size == 3858:
+                            expected = extra[:9] + base
+                        else:
+                            expected = base
+                        flags = OVERSIZED if len(expected) < len(rows) else 0
+                        self.assertTrue(all(p['record_flags'] == flags and p['count'] == len(rows)
+                                            and p['parts'] == len(replies) for p in decoded))
+                        self.assertEqual([r for p in decoded for r in p['records']], expected)
+
+    def test_narrowest_part_numbers_go_to_widest_rows_first(self):
+        base = [dict(FACT, id=str(i), text='В' * 2200) for i in range(99)]
+        # With three-digit totals, these need two- and one-digit indices respectively.
+        extra = [dict(FACT, id=chr(97 + i), text='я' * 3855) for i in range(9)]
+        widest = dict(FACT, id='z', text='я' * 3856)
+        replies = list(pages(WEEK, [*base, *extra, widest], complete=True))
+        self.assertEqual(len(replies), 109)
+        self.assertEqual(max(map(units, replies)), LIMIT - 1)
+        decoded = [json.loads(raw) for raw in replies]
+        self.assertTrue(all(p['record_flags'] == 0 for p in decoded))
+        self.assertEqual([r for p in decoded for r in p['records']], [widest, *extra, *base])
+
     def test_wider_total_cannot_discard_all_borderline_records(self):
         # Ten parts need an extra digit, but omitting just one row restores nine.
         row = dict(FACT, id='0')

@@ -79,13 +79,16 @@ def _record(request, row):
     return _units(_json(row))
 
 
-def _pack(rows, overhead):
+def _capacity(overhead, index):
+    return LIMIT - overhead - (len(str(index)) - 1)
+
+
+def _pack_in_order(rows, overhead):
     groups, first_oversized = [], None
     remaining = 0
     for row, size in rows:
         if size + 1 >= remaining:  # Comma between records.
-            index = len(groups) + 1
-            capacity = LIMIT - overhead - (len(str(index)) - 1)
+            capacity = _capacity(overhead, len(groups) + 1)
             if size >= capacity:
                 first_oversized = first_oversized or row['id']
                 continue
@@ -96,6 +99,22 @@ def _pack(rows, overhead):
         groups[-1].append(row)
         remaining -= size
     return groups or [[]], first_oversized
+
+
+def _pack(rows, overhead):
+    groups, oversized = _pack_in_order(rows, overhead)
+    if oversized is None:
+        return groups, None
+
+    # A row rejected at part 10 (100, ...) may fit an earlier part. Retry once,
+    # reserving shorter indices for the widest rows and keeping the rest stable.
+    capacity = _capacity(overhead, len(groups) + 1)
+
+    def priority(entry):
+        size = entry[1]
+        return size if size >= capacity else 0
+
+    return _pack_in_order(sorted(rows, key=priority, reverse=True), overhead)
 
 
 def pages(request, records, *, complete):

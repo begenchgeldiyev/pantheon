@@ -287,6 +287,12 @@ for(const [incomplete,choice,question,answer,summary,query] of [
   [start.replace(' из Казани',''),'Из Томска в Сочи или в Коломбо',
     'Вылет — Томск, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?',
     'В Коломбо',tomskSummary,tomskQuery],
+  [start,'Из Томска в Сочи или Коломбо на 19 мая',
+    'Вылет — Томск, Альфа-Тревел, 2027-05-19, взрослых: 2, эконом, без багажа. Куда летим?',
+    'В Коломбо',itinerary.replace('Казань → Сочи','Томск → Коломбо'),expected.replace('Казань Сочи','Томск Коломбо')],
+  [start,'В Сочи или в Коломбо на 19 мая',
+    'Вылет — Казань, Альфа-Тревел, 2027-05-19, взрослых: 2, эконом, без багажа. Куда летим?',
+    'В Коломбо',itinerary.replace('Сочи','Коломбо'),expected.replace('Сочи','Коломбо')],
   [start,'Из Томска в Коломбо или Сингапур',
     'Вылет — Томск, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?',
     'В Коломбо',tomskSummary,tomskQuery],
@@ -450,6 +456,9 @@ const missingDate='Казань → Сочи, Альфа-Тревел, взро�
 for(const [actor,type,request,span,question,answer,summary,query] of [
   [11,'blockquote',complete,'эконом',missingClass,'Эконом',forAdults(itinerary,'2'),forAdults(expected,'2')],
   [22,'text_link',complete,'двое взрослых',missingCount,'Трое взрослых',forAdults(itinerary,'3'),forAdults(expected,'3')],
+  [22,'text_link',complete,'взрослых',missingCount,'Трое взрослых',forAdults(itinerary,'3'),forAdults(expected,'3')],
+  [11,'blockquote',fareSentence,'багажа','Казань → Сочи, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом. С багажом или без багажа?',
+    'С багажом',itineraryWithBags,withBags],
   [22,'text_link',fareSentence,'эконом',missingClass,'Эконом',forAdults(itinerary,'2'),forAdults(expected,'2')],
   [11,'blockquote',fareSentence,'Двое взрослых',missingCount,'Трое взрослых',forAdults(itinerary,'3'),forAdults(expected,'3')],
   [11,'blockquote',datedList,'18 мая 2027',missingDate,'На 19 мая 2027',itinerary,expected],
@@ -543,18 +552,22 @@ for(const count of ['Два или три взрослых','Двое или т�
 }
 
 test('only a single validated passenger count can complete a one-shot request',async()=>{
-  const {open,response,blocked,reply,search,queries}=await fixture();
+  const {open,response,blocked,search,queries}=await fixture();
   const requests=['0 взрослых','10 взрослых','01 взрослый','-1 взрослый','четверо взрослых',
-    '2–3 взрослых','два или три взрослых','10 или 11 взрослых','двое взрослых, 10 взрослых']
+    '2–3 взрослых','два или три взрослых','10 или 11 взрослых','двое взрослых, 10 взрослых',
+    '2 взрослых либо 3','2 взрослых, либо трое','2 взрослых, либо 3']
     .map(count=>complete.replace('двое взрослых',count));
   for(const count of ['2 - 3 взрослых','1,5 взрослых','1.5 взрослых'])
     requests.push(complete.replaceAll(',','').replace('двое взрослых',count));
   for(const request of requests){
     const turn=await open(request);
     await blocked(turn);
-    expect(response(turn)).toBe(missingCount);
-    approval(await reply('Трое взрослых'));
+    expect(response(turn),request).toBe(missingCount);
+    const resolved=await open('Трое взрослых');
+    await blocked(resolved);
+    expect((await search(await open(approval(response(resolved))))).status).toBe('ok');
   }
+  expect(queries).toEqual(requests.map(()=>forAdults(expected,'3')));
   for(const count of [1,9]){
     const request=await open(complete.replace('двое взрослых',count===1?'1 взрослый':'9 взрослых')+'. Запиши на 3 взрослых.');
     expect((await search(request)).status).toBe('ok');

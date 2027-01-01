@@ -21,6 +21,8 @@ const otherClass=/(?<!\p{L})(?:бизнес(?:[- ]?класс)?|премиум|�
 const children=/ребен|дет[еиья]|младен/u;
 const roundTrip=/обратно|туда[- ]обратно/u;
 const yearOnly=/^(20\d\d)(?: год[ау]?)?$/u;
+const dayChoice=/^(?:на )?[#~](?: или [#~])+(?: года)?$/u;
+const yearChoice=/^(?:на )?#(?: или 20\d\d)+(?: года)?$/u;
 
 // An unlabelled reply can be an attempted count without being a usable
 // value. Keep this vocabulary bounded so unrelated words remain independent.
@@ -75,7 +77,7 @@ function fareField(text:string,edge:'start'|'end'){
 
 // An explicit second option can reach back across unrelated details.
 // For shorthand or unknown options ("эконом или комфорт"), use the first.
-function choiceField(left:string,right=''){
+function choiceField(left:string,right='',countChoice=false){
   const next=revision(right).body;
   const explicit=fareField(next,'start');
   if(explicit)return explicit;
@@ -86,6 +88,7 @@ function choiceField(left:string,right=''){
   const text=left.replace(/[, (]+$/u,'');
   const fare=fareField(text,'end');
   if(fare)return fare;
+  if(countChoice&&shortCount(text.trim()))return 'count';
   if(/[#~](?: года)?$/u.test(dateShape(text)))return 'day';
   if(/(?:^| )20\d\d(?: года?)?$/u.test(text))return 'year';
   const side=[...text.matchAll(/(?:^| )(из|в|до) /gu)].at(-1);
@@ -116,8 +119,10 @@ function details(fields:Fields,text:string,initial=false){
   if(children.test(text))fields.children=true;
   if(roundTrip.test(text))fields.returnTrip=true;
   const options=text.split(alternative);
+  let countChoice=false;
   for(let i=1;i<options.length;i++){
-    const field=choiceField(options[i-1],options[i]);
+    const field=choiceField(options[i-1],options[i],countChoice);
+    countChoice=field==='count';
     if(field)fields[field]=undefined;
     else fields.unclear=true;
   }
@@ -160,10 +165,14 @@ function sharedPassengerLabel(left:string,right:string){
 function fareDetails(text:string,masked=false){
   const options=text.trim().split(alternative);
   if(options.length===2&&sharedPassengerLabel(options[0].trimEnd(),options[1]))text=options[1];
-  // Ignore whole masked items only when validating the fare list. Keep
-  // the boundaries intact in the text used to extract the actual fields.
-  const rest=withoutFare(text);
-  return !(masked?rest.replace(/(?<![^\s,])\|+(?![^\s,])/gu,' '):rest)
+  // A mask can replace a whole fare item or one of its words. Ignore
+  // bounded fragments only for validation, never join them for extraction.
+  let rest=withoutFare(text);
+  if(masked)rest=rest
+    .replace(/(?<![^\s,])(?:(?:на|для) )?([^\s,]+) \|+(?![^\s,])/gu,
+      (phrase,word)=>shortCount(word)||/^(?:с|без|на|для)$/u.test(word)?' ':phrase)
+    .replace(/(?<![^\s,])\|+(?: (?:багажа|багажом|класс|двоих|троих))?(?![^\s,])/gu,' ');
+  return !rest
     .replace(/(?<!\p{L})(?:или|либо) (?:без|20\d\d(?: года)?)(?![\p{L}\d])/gu,' ')
     .replace(/(?<!\p{L})(?:или|либо)(?: же)? ([^\s,;]+)/gu,(phrase,word)=>shortCount(word)?' ':phrase)
     .replace(/(?<!\p{L})(?:и|или|либо)(?!\p{L})|[,\s]/gu,'');
@@ -251,7 +260,11 @@ export function flightFields(input:string,names:PublicNames,masked=false):Fields
     const dateOnly=masked&&maskedDeparture(clause)||
       /^(?:на|вылет) [#~](?: или (?:[#~]|20\d\d))*(?: года)?$/u.test(shape)||
       /^или [#~](?: года)?$/u.test(shape)&&/[#~](?: года)?$/u.test(dateShape(sentence));
-    if(!dateOnly&&(choice===0||!fareDetails(clause,masked))&&!/^через альфа[\p{Pd} ]?тр[аеэ]вел$/u.test(clause)){
+    // Keep a passenger alternative attached to its label even after a
+    // comma, so a bare number uses the same unit as in "2 взрослых или 3".
+    const countOption=choice===0&&fareField(sentence,'end')==='count'&&
+      shortCount(revision(clause).body.split(' ',1)[0]);
+    if(!dateOnly&&(choice===0&&!countOption||!fareDetails(clause,masked))&&!/^через альфа[\p{Pd} ]?тр[аеэ]вел$/u.test(clause)){
       // An unsupported alternative may veto a field, never contribute names
       // or other details from an unrelated clause.
       const left=clause.slice(0,choice).replace(/[ (]+$/u,'');
@@ -309,9 +322,21 @@ export function replySentences(text:string){
   }).map(part=>part.trim()).filter(Boolean);
 }
 
-// Parse every sentence against the original questions. A sparse edit
-// distinguishes a questioned field (explicit undefined) from an omitted
-// one, including when another sentence repeats the previous value.
+// A sparse edit distinguishes a questioned field (explicit undefined)
+// from an omitted one. Conflicting clauses cannot silently pick a winner.
+function mergeEdit(fields:Fields,edit:Fields,seen:Set<keyof Fields>){
+  const keys=(['from','to','year','day','count','economy','baggage','returnTrip','children','unclearRoute'] as const)
+    .filter(key=>Object.hasOwn(edit,key));
+  for(const key of keys){
+    const same=key==='from'||key==='to'?edit[key]?.key===fields[key]?.key:edit[key]===fields[key];
+    if(seen.has(key)&&!same)fields[key]=undefined;
+    else Object.assign(fields,{[key]:edit[key]});
+    seen.add(key);
+  }
+  return keys.length;
+}
+
+// Parse every sentence against the original questions.
 export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields|undefined {
   const parts=replySentences(normalize(input));
   if(!parts.length)return;
@@ -324,15 +349,7 @@ export function reviseFlight(saved:Fields,input:string,names:PublicNames):Fields
     if(choice)return parts.length===1?questionOption(saved,body,names):undefined;
     const edit=sentenceEdit(saved,flightText(body),names,parts.length>1);
     if(!edit)return;
-    const keys=(['from','to','year','day','count','economy','baggage','returnTrip','children','unclearRoute'] as const)
-      .filter(key=>Object.hasOwn(edit,key));
-    if(!keys.length&&parts.length>1)return;
-    for(const key of keys){
-      const same=key==='from'||key==='to'?edit[key]?.key===fields[key]?.key:edit[key]===fields[key];
-      if(seen.has(key)&&!same)fields[key]=undefined;
-      else Object.assign(fields,{[key]:edit[key]});
-      seen.add(key);
-    }
+    if(!mergeEdit(fields,edit,seen)&&parts.length>1)return;
   }
   if((seen.has('from')||seen.has('to'))&&!seen.has('unclearRoute'))delete fields.unclearRoute;
   if(fields.from&&fields.from.key===fields.to?.key){
@@ -424,11 +441,11 @@ function parseEdit(saved:Fields,text:string,names:PublicNames,context:Fields):Fi
   if(!text.match(alternative))return parseOption(saved,text,names,context);
   // Keep a choice local to its clause. Never skip an unrecognized clause
   // to harvest a city or a date from another instruction.
-  let fields=saved;
+  const fields={...saved},seen=new Set<keyof Fields>();
   for(const clause of text.replace(/, ?(?=(?:или|либо) )/gu,' ').split(/ *[,;] */u)){
-    const edit=parseChoice(fields,clause,names,context);
+    const edit=parseChoice({seller:saved.seller},clause,names,{...context,...fields});
     if(!edit)return;
-    fields=edit;
+    mergeEdit(fields,edit,seen);
   }
   return fields;
 }
@@ -442,16 +459,21 @@ function routeOption(text:string,names:PublicNames):Pick<Fields,'from'|'to'>|und
   return {from:from??undefined,to:to??undefined};
 }
 
+function qualifyRoute(options:string[],names:PublicNames){
+  // In "из А или Б в В" the first preposition governs both alternatives.
+  // Restore it only for a list headed by a single explicit endpoint.
+  const first=options[0].match(/^(из|в|до) (.+)$/u);
+  const last=options.at(-1)!;
+  if(first&&endpointName(names,first[2])!==undefined&&!/^(?:из|в|до) /u.test(last)&&/ (?:из|в|до) /u.test(last))
+    options[options.length-1]=first[1]+' '+last;
+}
+
 // A common endpoint may be repeated in every pair, or stated once
 // before or after a list of alternatives for the other endpoint.
 function routeChoice(text:string,names:PublicNames){
   const options=text.split(alternative).map(value=>value.trim());
   if(options.length<2)return;
-  // In "из А или Б в В" the first preposition governs both alternatives.
-  // Restore it only for a list headed by a single explicit endpoint.
-  const first=options[0].match(/^(из|в|до) (.+)$/u);
-  if(first&&endpointName(names,first[2])!==undefined&&!/^(?:из|в|до) /u.test(options.at(-1)!))
-    options[options.length-1]=first[1]+' '+options.at(-1);
+  qualifyRoute(options,names);
   const routes=options.map(value=>routeOption(value,names));
   const result:Pick<Fields,'from'|'to'>={from:undefined,to:undefined};
   if(routes.every(route=>route!==undefined)){
@@ -476,10 +498,61 @@ function routeChoice(text:string,names:PublicNames){
   return result;
 }
 
+function withoutDeparture(value:string){
+  return value.replace(/#/gu,'?').replace(dates,'#')
+    .replace(/(?:^| )(?:(?:на|вылет) )?#(?: года?)?(?= |$)/gu,' ').replace(/ +/gu,' ').trim()
+    .replace(/^и | и$/gu,'');
+}
+
+// A date or fare beside a list of cities need not have its own comma.
+// Only separate it when every remaining option is a whole endpoint or
+// route. A bare word outside the catalogue could be another instruction.
+function routeWithDetails(text:string,names:PublicNames){
+  // Keep a second choice ("... или Коломбо на 19 или 20 мая") intact.
+  const tail=text.match(/ (?:и )?((?:на )?\d.*)$/u);
+  const shape=tail&&dateShape(tail[1]);
+  const datesOnly=shape&&(dayChoice.test(shape)||yearChoice.test(shape))?tail:undefined;
+  const options=text.slice(0,datesOnly?.index).split(alternative).map(value=>value.trim());
+  if(options.length<2)return;
+  const paths=options.map(value=>withoutDeparture(withoutFare(value)));
+  if(!datesOnly&&paths.every((path,i)=>path===options[i]))return;
+  const last=paths.at(-1)!;
+  qualifyRoute(paths,names);
+  if(paths.at(-1)!==last&&endpointName(names,last.split(/ (?:из|в|до) /u,1)[0],false)===undefined)return;
+  for(const path of paths){
+    const pair=routeOption(path,names);
+    if(pair&&Object.hasOwn(pair,'from'))continue;
+    const single=path.match(/^(?:(из|в|до) )?(.+)$/u);
+    if(!single||endpointName(names,single[2],!!single[1])===undefined)return;
+  }
+  return {path:paths.join(' или '),values:options.join(', ')+(datesOnly?.[0]??'')};
+}
+
 function parseChoice(saved:Fields,text:string,names:PublicNames,context:Fields):Fields|undefined {
+  if(!text.match(alternative))return parseOption(saved,text,names,context);
+  // The loose passenger matcher also catches unsupported counts to
+  // revoke them. It must not turn arbitrary words into a valid clause.
+  const validCounts=[...text.matchAll(passengers)].every(m=>shortCount(m[1]??m[2]));
+  // Keep the other explicit details beside a date or fare choice too.
+  const fares=withoutDeparture(text);
+  const departureOnly=withoutFare(text).replace(/ +/gu,' ').trim().replace(/^и | и$/gu,'');
+  const city=departureOnly.match(/^(.+?) (?:и )?((?:из|в|до) (.+))$/u);
+  const dateList=city&&endpointName(names,city[3])!==undefined?city[1]:departureOnly;
+  const fareChoice=fares!==text&&fares.split(alternative).every(value=>value.trim()&&
+    (shortCount(value.trim())||fareDetails(value)))&&fareDetails(fares);
+  if(validCounts&&(fareChoice||dateList!==text&&dayChoice.test(dateShape(dateList)))){
+    const fields={...saved};
+    details(fields,text);
+    return city&&dateList===city[1]?parseOption(fields,city[2],names,context):fields;
+  }
+  const routeDetails=validCounts&&routeWithDetails(text,names);
+  if(routeDetails){
+    saved={...saved};
+    details(saved,routeDetails.values);
+    text=routeDetails.path;
+  }
   const [option,...others]=text.split(alternative);
   const right=others[0];
-  if(right===undefined)return parseOption(saved,text,names,context);
   // "В Сочи на 19 или 20 мая" has the same boundary without a comma.
   const prefix=option.match(/^(.+?) (?:и )?(?=на \d)/u);
   if(prefix){
@@ -508,7 +581,7 @@ function parseChoice(saved:Fields,text:string,names:PublicNames,context:Fields):
   const cities=(field==='from'||field==='to')&&choiceField(left)===field&&
     others.every(value=>endpointName(names,value.trim().replace(field==='from'?/^из /u:/^(?:в|до) /u,'')));
   const fields=(years||cities?parseOption(saved,left,names,context):undefined)??{...saved};
-  if(field==='day'&&/^(?:на )?[#~](?: или [#~])+(?: года)?$/u.test(dateShape(text)))details(fields,text);
+  if(field==='day'&&dayChoice.test(dateShape(text)))details(fields,text);
   else fields[field]=undefined;
   return fields;
 }

@@ -8,7 +8,7 @@ type Project = { name: string; tasks: Task[] };
 type State = { version: 1; account: string; owner: string; projects: Project[]; seen: string[] };
 type Command =
   | { op: 'clarify' }
-  | { op: 'show'; project: string; all: boolean; dative: boolean }
+  | { op: 'show'; project: string; all: boolean; dative: boolean; target?: 'quoted' | 'ambiguous' }
   | { op: 'add'; project: string; proposal: string }
   | { op: 'done' | 'remove'; project?: string; task: string }
   | { op: 'rename'; project: string; change: string }
@@ -34,12 +34,17 @@ function unquote(text: string) {
 }
 
 // Only one pair of quotes around the entire target makes «А и Б» a
-// single name. Keep ambiguous writes on the normal ID reservation path.
+// single name. Keep lookups read-only even when they need clarification.
 function resolveProjectTarget(command: Extract<Command, { project?: string }>): Command {
   const { project } = command;
   if (project === undefined) return command;
   const name = unquote(project);
-  if (name === project.trim() && /[,/&+]| (?:и|а также) /iu.test(name)) return { op: 'clarify' };
+  const quoted = name !== project.trim();
+  const ambiguous = !quoted && /[,/&+]| (?:и|а также) /iu.test(name);
+  if (command.op === 'show' && (quoted || ambiguous)) {
+    return { ...command, project: name, target: quoted ? 'quoted' : 'ambiguous' };
+  }
+  if (ambiguous) return { op: 'clarify' };
   return { ...command, project: name };
 }
 
@@ -56,9 +61,9 @@ function parse(raw: string): Command | undefined {
     text.match(/^запомни задачи проекта (.+?), *(.+)$/iu);
   if (add) return resolveProjectTarget({ op: 'add', project: add[1], proposal: add[2] });
   const show = text.match(/^покажи (?:(все|открытые) )?задачи проекта (.+)$/iu);
-  if (show) return { op: 'show', project: unquote(show[2]), all: show[1]?.toLowerCase() === 'все', dative: false };
+  if (show) return resolveProjectTarget({ op: 'show', project: show[2], all: show[1]?.toLowerCase() === 'все', dative: false });
   const left = text.match(/^покажи,? что осталось по (?:проекту )?(.+)$/iu);
-  if (left) return { op: 'show', project: unquote(left[1]), all: false, dative: true };
+  if (left) return resolveProjectTarget({ op: 'show', project: left[1], all: false, dative: true });
   const rename = text.match(/^переименуй задачу (.+) в проекте (.+)$/iu);
   if (rename) return resolveProjectTarget({ op: 'rename', project: rename[2], change: rename[1] });
   const complete = text.match(/^отметь задачу (.+?) выполненной(?: в проекте (.+))?$/iu);
@@ -129,22 +134,27 @@ function unclearName(text: string, field: 'project' | 'task') {
     /^проект(?:а|е|у|ом)?$/u.test(word) && i + 1 < words.length && (i > 0 || field === 'task'));
 }
 
-// Match the entire proposal because a saved name can itself contain « и ».
-function mentionsOtherProject(text: string, target: string, projects: Project[]) {
-  const proposal = key(text);
+// Match the entire phrase because a saved name can itself contain « и ».
+function mentionsProject(text: string, projects: Project[], except?: string) {
+  const phrase = key(text);
   const word = String.raw`[\p{L}\p{M}\p{N}_]`;
-  return projects.some(p => !same(p.name, target) && projectNames(p.name, true).some(name =>
-    new RegExp(`(?<!${word})${RegExp.escape(name)}(?!${word})`, 'u').test(proposal)));
+  return projects.some(p => (except === undefined || !same(p.name, except)) && projectNames(p.name, true).some(name =>
+    new RegExp(`(?<!${word})${RegExp.escape(name)}(?!${word})`, 'u').test(phrase)));
 }
 
 function apply(state: State, cmd: Command, raw: string): { text?: string; changed?: boolean } | undefined {
   if (cmd.op === 'clarify') return { text: clarifyChange };
+  if (cmd.op === 'show' && cmd.target === 'ambiguous') {
+    if (cmd.dative && !mentionsProject(cmd.project, state.projects)) return;
+    return { text: 'Какой проект ты имеешь в виду?' };
+  }
   const additions = 'proposal' in cmd ? items(cmd.proposal) : [];
   if (('project' in cmd && cmd.project !== undefined && (!valid(cmd.project) || / или /iu.test(cmd.project))) ||
       ('task' in cmd && !valid(cmd.task)) || !additions.every(valid)) return { text: clarify };
 
   if (cmd.op === 'show') {
-    const matches = state.projects.filter(p => projectNames(p.name, cmd.dative).includes(key(cmd.project)));
+    const inflect = cmd.dative && cmd.target !== 'quoted';
+    const matches = state.projects.filter(p => projectNames(p.name, inflect).includes(key(cmd.project)));
     if (!matches.length) return cmd.dative ? undefined : { text: 'Такого проекта в списке задач нет.' };
     return { text: matches.length === 1 ? list(matches[0], cmd.all) : 'Какой проект ты имеешь в виду?' };
   }
@@ -161,9 +171,10 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
   if ('task' in cmd && matches.length !== 1) return { text: matches.length ? 'В каком проекте изменить задачу?' : clarify };
   if ('proposal' in cmd) {
     const target = cmd.op === 'add' ? cmd.project : matches[0].name;
-    if ((cmd.op === 'followup' && additions.length !== 1) ||
-        additions.some(item => unclearName(item, 'task')) ||
-        mentionsOtherProject(cmd.proposal, target, state.projects)) return { text: clarifyChange };
+    if (cmd.op === 'followup' && (additions.length !== 1 || same(cmd.task, additions[0]) ||
+        matches[0].tasks.some(t => t.done && same(t.text, additions[0])))) return { text: clarifyChange };
+    if (additions.some(item => unclearName(item, 'task')) ||
+        mentionsProject(cmd.proposal, state.projects, target)) return { text: clarifyChange };
   }
 
   let project: Project;
@@ -177,7 +188,7 @@ function apply(state: State, cmd: Command, raw: string): { text?: string; change
     const edit = resolveRename(target, cmd.change);
     if (!edit) return { text: 'Укажешь старое и новое названия задачи в кавычках?' };
     if (unclearName(edit.replacement, 'task') ||
-        mentionsOtherProject(edit.replacement, target.name, state.projects)) return { text: clarifyChange };
+        mentionsProject(edit.replacement, state.projects, target.name)) return { text: clarifyChange };
     project = target;
     edit.task.text = edit.replacement;
     result = 'Новая формулировка задачи — «' + edit.task.text + '».';

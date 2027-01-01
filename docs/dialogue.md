@@ -553,8 +553,10 @@ message cannot trigger a timer, change a setting or edit a list.
 
 Use these Russian command patterns in separate messages. Each command
 targets one project. Quote a single name containing the word «и», as in
-`В задачи проекта «Маяк и Атлас» добавь поиск`. Without quotes, «Маяк и Атлас»
-is ambiguous.
+`В задачи проекта «Маяк и Атлас» добавь поиск`. Use quotes for lookups too,
+as in `Покажи задачи проекта «Маяк и Атлас»`. Without quotes, both «Покажи
+задачи проекта Маяк и Атлас» and «Покажи, что осталось по Маяку и Атласу»
+prompt one question, even if the compound name exists.
 
 1. «В задачи проекта “Маяк” добавь фильтр и экспорт» saves both items.
    «Запомни задачи проекта Маяк: фильтр и экспорт» also works. Separate
@@ -562,6 +564,9 @@ is ambiguous.
 2. «Экспорт уже готов, ещё нужен импорт» completes export and adds import
    together. This follow-up accepts one completed task and one new task.
    The completed title must match exactly one task across projects.
+   If the requested item has the same title (including «отчёт» and «отчет»)
+   or is already complete in that project, Zeus asks one question and
+   leaves the list unchanged.
    With no match, the message follows normal routing. The shortcut records
    only its ID so a replay cannot change a project added later.
 3. After a different topic or restart, «Покажи, что осталось по Маяку» or

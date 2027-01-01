@@ -152,6 +152,39 @@ for (const voice of [false, true]) {
     expect(await lists()).toEqual(before);
   });
 
+  for (const replacement of ['отчёт', 'отчет', 'экспорт']) {
+    test(`a conflicting follow-up requesting «${replacement}» leaves the list unchanged (${voice ? 'voice' : 'text'})`, async () => {
+      const f = fixture();
+      await f.reply('Запомни задачи проекта Маяк: отчёт', voice);
+      if (replacement === 'экспорт') {
+        await f.reply('В задачи проекта Маяк добавь экспорт', voice);
+        await f.reply('Отметь задачу экспорт выполненной в проекте Маяк', voice);
+      }
+      const before = await f.reply(all);
+      expect(before).toContain('отчёт');
+      if (replacement === 'экспорт') expect(before).toContain('экспорт — выполнено');
+      const question = await f.reply('Отчёт уже готов, ещё нужен ' + replacement, voice);
+      expect(await f.reply(all)).toBe(before);
+      expect(question.split('?')).toHaveLength(2);
+    });
+  }
+
+  for (const [prefix, names] of [['Покажи задачи проекта', 'Маяк и Атлас'], ['Покажи, что осталось по', 'Маяку и Атласу']]) {
+    const query = prefix + ' ' + names;
+    test(`«${query}» asks once unless the compound name is quoted (${voice ? 'voice' : 'text'})`, async () => {
+      const f = fixture();
+      await f.reply(save, voice);
+      await f.reply('Запомни задачи проекта Атлас: карта', voice);
+      await f.reply('В задачи проекта «Маяк и Атлас» добавь поиск', voice);
+      const list = await f.reply(prefix + ' «Маяк и Атлас»', voice);
+      once(list, 'маяк и атлас', 'поиск');
+      expect(list).not.toMatch(/фильтр|экспорт|карта/);
+      const question = await f.reply(query, voice);
+      expect(question.split('?')).toHaveLength(2);
+      expect(question).not.toMatch(/фильтр|экспорт|карта|поиск/);
+    });
+  }
+
   test(`single-project titles stay editable (${voice ? 'voice' : 'text'})`, async () => {
     const f = fixture();
     const show = 'Покажи все задачи проекта «Проект А»';

@@ -393,13 +393,14 @@ output limit. The plugin filters the aggregate locally. No message text
 goes to a shell or to the helper. Ambiguous names, duplicate report blocks,
 missing periods and helper failures leave the affected readings unconfirmed.
 The overview can still show a unique reset count when the quota is unavailable.
-An invalid legacy reset leaves the percentage and other periods intact.
+Legacy rows keep a valid reset even when the percentage is unknown, and a
+valid percentage even when the reset is unknown. Later periods remain readable.
 
-Profile controls remember a tracked connection's last display name and any
+Profile controls remember each connection's latest display name and any
 distinct helper label in the private profile file. Both names still count
-when checking for ambiguity while the connection is missing. Older files
-with only a display name use it as the helper label until the connection
-appears again.
+when checking for ambiguity, even if a hidden or untracked connection
+disappears. Only missing tracked connections get a notice. Without a saved
+helper label, the display name serves as the label.
 Keep credentials and connection details out of report labels and diagnostics.
 
 The helper can return the existing Russian report or a version 1 JSON object

@@ -180,6 +180,21 @@ for (const controls of [false, true]) {
     f.expectReads(2);
   });
 
+  test(`${path}: a broken legacy percentage preserves the reset and following periods`, async () => {
+    const f = fixture(controls);
+    const malformed = ['--', '', 'garbage', '1e1', '101', '-1'];
+    for (const value of malformed) {
+      f.supply(['**Осталось лимитов · 16:00**', '**А**', `День — осталось ${value}% · сброс в 13:15`,
+        'Неделя — осталось 72% · сброс в 01:23', 'Месяц — осталось 0%'].join('\n'));
+      const reply = await f.ask(overview);
+      expect(reply, value).toMatch(/День — остаток неизвестен · сброс в 13:15 Asia\/Tomsk/);
+      expect(reply).toMatch(/Неделя — осталось 72% · сброс в 01:23 Asia\/Tomsk/);
+      expect(reply).toContain('Месяц — осталось 0%');
+      expect(reply).not.toMatch(/--|garbage|1e1|101%|-1%/);
+    }
+    f.expectReads(malformed.length);
+  });
+
   test(`${path}: legacy resets reject impossible dates and times but allow leap day without a year`, async () => {
     const f = fixture(controls);
     f.supply(['**Осталось лимитов · 16:00**', '**А**', 'День — осталось 50% · сброс чт 31 фев',
@@ -449,23 +464,28 @@ test('profile controls keep a removed tracked name in ambiguity checks', async (
   f.expectReads(4);
 });
 
-test('profile controls keep a missing tracked connection’s shared helper label ambiguous', async () => {
-  const first = account('private-alpha', 'А', 'Team');
-  const f = fixture(true, [first, account('private-beta', 'Бета', 'Team')]);
-  f.supply(report({ name: 'Team', periods: [{ ...week, remaining: 87, source: 'cached' }], resets: 9 }));
-  const initial = await f.ask(overview);
-  writeFileSync(join(home, 'connections.json'), JSON.stringify([first]), { mode: 0o600 });
-  const full = await f.ask(overview);
-  expect(full).toContain('Бета · подключение недоступно');
-  const scoped = [await f.ask(weekly), await f.ask(recheck)];
-  for (const reply of scoped) expect(reply).not.toContain('Бета');
-  f.supply('**Осталось лимитов · 16:00**\n**Сбросы**\nTeam — 9');
-  for (const reply of [initial, full, ...scoped, await f.ask(overview)]) {
-    expect(reply).toMatch(unavailable);
-    expect(reply).not.toMatch(/Team|87%|02:45|23:45|— 9/);
-  }
-  f.expectReads(5);
-});
+for (const state of ['tracked', 'hidden']) {
+  test(`profile controls keep a missing ${state} connection’s shared helper label ambiguous`, async () => {
+    const first = account('private-alpha', 'А', 'Team');
+    const f = fixture(true, [first, account('private-beta', 'Бета', 'Team')]);
+    f.supply(report({ name: 'Team', periods: [{ ...week, remaining: 87, source: 'cached' }], resets: 9 }));
+    const initial = await f.ask(overview);
+    if (state === 'hidden') expect(await f.ask('Скрой Бета из лимитов')).toContain('скрыта из лимитов');
+    writeFileSync(join(home, 'connections.json'), JSON.stringify([first]), { mode: 0o600 });
+    const full = await f.ask(overview);
+    const scoped = [await f.ask(weekly), await f.ask(recheck)];
+    f.supply('**Осталось лимитов · 16:00**\n**Сбросы**\nTeam — 9');
+    const counts = await f.ask(overview);
+    if (state === 'tracked') expect(full).toContain('Бета · подключение недоступно');
+    for (const reply of state === 'hidden' ? [full, ...scoped, counts] : scoped)
+      expect(reply).not.toContain('Бета');
+    for (const reply of [initial, full, ...scoped, counts]) {
+      expect(reply).toMatch(/^А(?: · активна)?\s+неоднозначное название/im);
+      expect(reply).not.toMatch(/Team|87%|02:45|23:45|— 9/);
+    }
+    f.expectReads(5);
+  });
+}
 
 for (const failure of ['nonzero exit', 'malformed report']) {
   test(`profile controls retain tracked names and activity on ${failure}`, async () => {

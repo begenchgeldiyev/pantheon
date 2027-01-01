@@ -86,31 +86,25 @@ function validate(rows:Connection[]) {
   return rows;
 }
 
-function missingTracked(s:State,rows:Connection[]) {
+function missingIds(known:Record<string,string>,rows:Connection[]) {
   const present=new Set(rows.map(r=>r.id));
-  return Object.keys(s.tracking).filter(id=>s.tracking[id]==='tracked' && !present.has(id));
-}
-
-function rememberQuotaLabel(s:State,row:Connection) {
-  // The display name already covers default labels and older profile files.
-  const label=quotaLabel(row);
-  if(s.tracking[row.id]==='tracked' && label && label!==row.name) (s.quotaLabels??={})[row.id]=label;
-  else delete s.quotaLabels?.[row.id];
+  return Object.keys(known).filter(id=>!present.has(id));
 }
 
 function connectionNotices(s:State,rows:Connection[]) {
-  const lines=missingTracked(s,rows).map(id=>`${s.labels?.[id]??'Подписка'} · подключение недоступно`);
+  const lines=missingIds(s.tracking,rows).filter(id=>s.tracking[id]==='tracked')
+    .map(id=>`${s.labels?.[id]??'Подписка'} · подключение недоступно`);
   for(const r of rows) if(!s.tracking[r.id]) lines.push(`Новое подключение: «Отслеживай ${r.name}» или «Игнорируй ${r.name}».`);
   return lines;
 }
 
 function report(s:State,rows:Connection[],query:LimitsQuery,read:()=>Promise<string>,scope?:Set<string>) {
-  // Keep hidden rows for ambiguity checks, without passing connection details.
+  // Even a missing, untracked connection can share a cached reading's label.
   const inventory=rows.map(({id,name,quotaName})=>({
     name,quotaName,active:query.kind==='all' && usage(s,id).length>0,
     tracked:s.tracking[id]==='tracked' && (!scope || scope.has(id)),
   }));
-  for(const id of missingTracked(s,rows)) {
+  for(const id of missingIds(s.labels??{},rows)) {
     const name=s.labels?.[id];
     if(typeof name==='string')inventory.push({name,quotaName:s.quotaLabels?.[id],active:false,tracked:false});
   }
@@ -234,7 +228,9 @@ export class Controls {
       s.labels??={};
       for (const row of rows) {
         s.labels[row.id]=row.name;
-        rememberQuotaLabel(s,row);
+        const label=quotaLabel(row);
+        if(label && label!==row.name) (s.quotaLabels??={})[row.id]=label;
+        else delete s.quotaLabels?.[row.id];
       }
       s.seen??=[]; s.pending??={};
       for (const [key,value] of Object.entries(s.pending)) if(value.expires<=Date.now())delete s.pending[key];
@@ -312,7 +308,6 @@ export class Controls {
       if(op==='track') s.tracking[row.id]='tracked';
       else if(op==='stop') s.tracking[row.id]='stopped';
       else if(s.tracking[row.id]!=='stopped') s.tracking[row.id]=op==='ignore'?'ignored':'hidden';
-      rememberQuotaLabel(s,row);
       publish(this.file,s);
       if(op!=='stop')return `${row.name}: ${op==='track'?'в лимитах':'скрыта из лимитов'}.`;
       const nonce=token();

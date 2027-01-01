@@ -182,17 +182,21 @@ for (const controls of [false, true]) {
 
   test(`${path}: a broken legacy percentage preserves the reset and following periods`, async () => {
     const f = fixture(controls);
-    const malformed = ['--', '', 'garbage', '1e1', '101', '-1'];
+    const malformed = ['--%', '%', 'garbage%', '1e1%', '101%', '-1%', '--', '', 'garbage', '48'];
+    const weeklyReading = 'Неделя — осталось 72% · сброс в 01:23 Asia/Tomsk';
     for (const value of malformed) {
-      f.supply(['**Осталось лимитов · 16:00**', '**А**', `День — осталось ${value}% · сброс в 13:15`,
-        'Неделя — осталось 72% · сброс в 01:23', 'Месяц — осталось 0%'].join('\n'));
+      f.supply(['**Осталось лимитов · 16:00**', '**А**', `День — осталось${value && ' ' + value} · сброс в 13:15`,
+        'Неделя — осталось 72% · сброс в 01:23', 'Месяц — осталось 0%', 'private-boundary', '5 часов — осталось 83%'].join('\n'));
       const reply = await f.ask(overview);
       expect(reply, value).toMatch(/День — остаток неизвестен · сброс в 13:15 Asia\/Tomsk/);
-      expect(reply).toMatch(/Неделя — осталось 72% · сброс в 01:23 Asia\/Tomsk/);
+      expect(reply).toContain(weeklyReading);
       expect(reply).toContain('Месяц — осталось 0%');
-      expect(reply).not.toMatch(/--|garbage|1e1|101%|-1%/);
+      const scoped = await f.ask(weekly);
+      expect(scoped).toContain(weeklyReading);
+      expect(scoped).not.toMatch(/День|13:15|Месяц|0%/);
+      for (const text of [reply, scoped]) expect(text).not.toMatch(/--|\s%|garbage|1e1|101%|-1%|48|83%/);
     }
-    f.expectReads(malformed.length);
+    f.expectReads(2 * malformed.length);
   });
 
   test(`${path}: legacy resets reject impossible dates and times but allow leap day without a year`, async () => {

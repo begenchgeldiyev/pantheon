@@ -161,10 +161,10 @@ function legacyReport(raw: string): Report | undefined {
       else report.counts.set(key(name), null);
     } else if (block) {
       if (line.startsWith('Недоступно · ')) continue;
-      const row = line.match(/^(.{1,72}) — осталось ([^·]*)%(?: · сброс(?: (.*))?)?$/u);
+      const row = line.match(/^(.{1,72}) — осталось(?: ([^·]*))?(?: · сброс(?: (.*))?)?$/u);
       if (!row) { block = undefined; continue; }
-      const remaining = /^(?:100|\d{1,2})$/.test(row[2]) ? Number(row[2]) : undefined;
-      addPeriod(block, row[1], remaining, legacyReset(row[3]));
+      const percent = row[2]?.match(/^(100|\d{1,2})%$/);
+      addPeriod(block, row[1], percent ? Number(percent[1]) : undefined, legacyReset(row[3]));
     }
   }
   return report;

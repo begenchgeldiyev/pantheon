@@ -46,6 +46,7 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
     const method=url.split('/').at(-1)!;
     const body=init.body instanceof FormData?init.body:JSON.parse(String(init.body));
     sent.push({method,body});
+    if(method==='setMessageReaction')return Response.json({ok:true,result:true});
     const row={chat:{id:-100111},message_thread_id:Number(body instanceof FormData?body.get('message_thread_id'):body.message_thread_id),
       message_id:101,photo:[{}]};
     return Response.json({ok:true,result:method==='sendMediaGroup'?JSON.parse(body.get('media')).map((_:unknown,i:number)=>({...row,message_id:101+i})):row});
@@ -53,11 +54,17 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
   provider.ready=async()=>true;
   provider.check=async()=>({count:3,members:['11','22','33']});
   const grant={...settings,epoch:1,verified:true,ownerPaused:false,membershipPaused:false,calendarEnabled:false};
+  const claimed=new Set<string>();
   const bridge=new Bridge(async({action,source,command})=>{
     if(['setup','observe','grant'].includes(String(action)))return grant;
     if(action==='resolve')return {...source as object,open:true,current:true};
     if(action==='invoke'&&(command as {op:string}).op==='context')return {status:'ok',data:{facts:[]}};
-    if(action==='claim')return 'claimed';
+    if(action==='claim'){
+      const {item}=command as {item:string};
+      if(claimed.has(item))return {status:'denied',data:{}};
+      claimed.add(item);
+      return 'claimed';
+    }
     if(['begin','topic','discover','admit','submit','settle'].includes(String(action)))return true;
     throw Error('Unexpected RPC '+action);
   });
@@ -66,7 +73,7 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
   const noop=async()=>{};
   const staged=Object.assign((name:string)=>{
     if(name.endsWith('/pantheon-telegram-boundary.mjs'))return {scheduledCurrent:()=>false,scheduledAuthority:()=>null};
-    if(name==='./pantheon-telegram-reactions.mjs')return {processingReaction:()=>({setQueued:noop,setThinking:noop,setTool:noop,finish:noop})};
+    if(name==='./pantheon-telegram-reactions.mjs')return {processingReaction:()=>({setQueued:noop,setThinking:noop,setTool:noop,idle:noop,finish:noop})};
     if(name==='./pantheon-image-reply.mjs')return {...images,illustrate:(input:unknown,current:unknown)=>images.illustrate(input,current,commons,'fixture')};
     throw Error('Unexpected gateway import '+name);
   },Module.createRequire(import.meta.url));
@@ -77,8 +84,9 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
 
   let id=100;
   const history=new Map<string,{role:string;content:string;call?:object}[]>();
-  async function turn(text:string,reply?:string,call?:object,topic=34){
+  async function turn(text:string,reply?:string,call?:object,topic=34,runtime=false){
     sent.length=0;
+    claimed.clear();
     await hook('telegram.admission')('test',{update_id:++id,message:{message_id:id,message_thread_id:topic,is_topic_message:true,
       text,date:Math.floor(Date.now()/1000),chat:{id:-100111,type:'supergroup',is_forum:true},from:{id:22,is_bot:false}}},
       async()=>({answer:'Смотрите здесь',sources:[{url:'https://example.org/research'}],untrusted:true}));
@@ -95,8 +103,12 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
       ];
       return [{type:'message',role,content:[{type:role==='assistant'?'output_text':'input_text',text:content}]}];
     }):past;
-    const body={input:[...prior,user]};
+    const context=runtime?[{role:'user',content:'runtime context'}]:[];
+    const body={input:[...prior,user,...context.map(item=>({...item}))]};
     expect(await hook('hestia.payload')(ctx,body)).toBeTrue();
+    if(runtime)expect(body.input.at(-1)?.content).toEqual([
+      {type:'input_text',text:'runtime context'},{type:'input_text',text:expect.stringContaining('"sharedFacts"')},
+    ]);
     const request=JSON.parse(user.content[0].text).text;
     if(!call&&reply===undefined){
       // Read the previous assistant list or the tool's ordered question from the projected session.
@@ -111,25 +123,26 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
       call={op:'photo',args:{subjects}};
     }
     reply??=links; // Try to append a URL dump even after a successful tool call.
-    past.push({role:'user',content:message});
-    let result;
-    if(call){
-      const response=await gateway.tool(ctx)!.execute('fixture',call);
-      result=JSON.parse(response.content[0].text);
-      past.push({role:'tool',content:response.content[0].text,call});
+    past.push({role:'user',content:message},...context);
+    const results=[];
+    for(const input of Array.isArray(call)?call:call?[call]:[]){
+      const response=await gateway.tool(ctx)!.execute('fixture',input);
+      results.push(JSON.parse(response.content[0].text));
+      past.push({role:'tool',content:response.content[0].text,call:input});
     }
     past.push({role:'assistant',content:reply});
     history.set(sessionKey,past);
     await gateway.end({success:true,runId,messages:past},ctx);
-    for(const {body} of sent){
+    for(const {method,body} of sent){
       const fields=body instanceof FormData?Object.fromEntries(body):body;
       expect(String(fields.chat_id)).toBe(settings.forum);
-      expect(Number(fields.message_thread_id)).toBe(topic);
+      if(method==='setMessageReaction')expect(fields.message_id).toBe(id);
+      else expect(Number(fields.message_thread_id)).toBe(topic);
       expect(JSON.stringify(fields)).not.toMatch(/yandex|example\.org|images\/search/i);
       if(fields.text)expect(fields.text).not.toMatch(/https?:|www\./i);
     }
     expect(unexpected).toEqual([]);
-    return result;
+    return Array.isArray(call)?results:results[0];
   }
   async function suggest(indices:number[],topic=34){
     const list=numbered(indices);
@@ -300,6 +313,63 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
 }
 
 for(const format of ['messages','responses'] as const){
+  for(const request of [bare,'2 и 5']){
+    test(`${format} reserves the output for photos when reaction is tried on «${request}»`,async()=>{
+      const f=await fixture([],format);
+      if(request===bare)await f.suggest([0,1]);
+      else await f.askSix();
+      const reaction={op:'reaction',args:{emoji:'👍'}};
+      const result=await f.turn(request,links,reaction);
+      await f.photos([0,1]);
+      expect(result.status).toBe('denied');
+      expect((await f.turn('Спасибо!','NO_REPLY',reaction)).status).toBe('ok');
+      expect(f.sent.map(x=>x.method)).toEqual(['setMessageReaction']);
+    });
+  }
+
+  test(`${format} excludes the current choice before appended runtime context`,async()=>{
+    const f=await fixture([],format);
+    await f.askSix();
+    const wrong=await f.turn('2 и 5',links,{op:'photo',args:{subject:'pizza'}},34,true);
+    expect(wrong.status).toBe('denied');
+    await f.photos([0,1]);
+  });
+
+  test(`${format} applies a four-dish choice only once before runtime context`,async()=>{
+    const f=await fixture([],format);
+    await f.askSix();
+    await f.turn('4, 3, 2, 1',links,undefined,34,true);
+    f.expectChoices([2,4,0,3]);
+  });
+
+  test(`${format} keeps earlier choices across runtime context and skipped calls`,async()=>{
+    const f=await fixture([],format);
+    await f.suggest(six);
+    await f.turn(bare,links,undefined,34,true);
+    f.expectChoices(six);
+    await f.turn('4, 3, 2, 1',links,undefined,34,true);
+    f.expectChoices([2,4,0,3]);
+    await f.turn('2 и 3',links);
+    await f.photos([4,0]);
+  });
+
+  for(const hidden of [links,'Какие 1–3 блюда показать на фото? Укажите названия или номера.\n'+numbered([0,1,2,3,4,5])]){
+    test(`${format} keeps the photo question after denied search and hidden ${hidden===links?'links':'reordering'}`,async()=>{
+      const f=await fixture([],format);
+      await f.turn('Что на ужин?',numbered(six).replace('паста с креветками','Паста — с креветками'));
+      const [photo,search]=await f.turn(bare,hidden,[
+        {op:'photo',args:{subjects:six.map(i=>dishes[i][0])}},
+        {op:'search',args:{kind:'food',subjects:['tea']}},
+      ]);
+      expect(photo.status).toBe('clarify');
+      expect(search.status).toBe('denied');
+      f.expectChoices(six);
+      expect(f.sent[0].body.text).toBe(photo.data.question);
+      await f.turn('2 и 5',links);
+      await f.photos([0,1]);
+    });
+  }
+
   test(`${format} keeps all four subjects when a description shares a line with the fourth dish`,async()=>{
     const f=await fixture([],format);
     const choices=[0,1,2,5];

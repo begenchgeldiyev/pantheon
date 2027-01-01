@@ -203,14 +203,15 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
   let pending=false;
   for(let i=Math.max(start,0);i<history.length;){
     const request=history[i].role==='user'?priorIntent(history[i++]):undefined;
-    let assistant:Message|undefined,tool:Message|undefined;
+    let assistant:Message|undefined,question:string[]|undefined;
     while(i<history.length&&history[i].role!=='user'){
       const item=history[i++];
       if(item.role==='assistant')assistant=item;
-      if(item.type==='function_call_output'||item.role==='tool')tool=item;
+      if(!question&&(item.type==='function_call_output'||item.role==='tool')){
+        const result=historyResult(historyText(item.output??item.content));
+        if(result?.status==='clarify')question=fromQuestion(result.data?.question);
+      }
     }
-    const result=historyResult(historyText(tool?.output??tool?.content));
-    const question=result?.status==='clarify'?fromQuestion(result.data?.question):undefined;
     if(question){
       choices=question;
     }else if(request==='ask'){
@@ -378,7 +379,14 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     if(!user)return false;
     if(typeof user.content==='string')user.content=[{type:'input_text',text:user.content}];
     if(!Array.isArray(user.content))return false;
-    if(!run.ready)run.photoOnly=photoFollowup(entry.msg,body.input.slice(0,index),photoTerms);
+    if(!run.ready){
+      // OpenClaw can append user-role context after the participant. Keep
+      // the first item of each group for replay and omit the current group.
+      const history=body.input.slice(0,index+1).filter((item:Message,i:number)=>
+        item.role!=='user'||body.input[i-1]?.role!=='user');
+      history.pop();
+      run.photoOnly=photoFollowup(entry.msg,history,photoTerms);
+    }
     user.content.push(...blocks);run.ready=true;void run.status.setThinking();
     return true;
   }
@@ -393,7 +401,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       const keys=args.subjects??[args.subject];
       if(keys.length!==expected.length||expected.some((key,i)=>keys[i]!==key))return denied;
     }
-    if(op==='photo'&&!requests||op==='search'&&run.photoOnly||!await bridge.current(turn,run.entry.research)||
+    if(op==='photo'&&!requests||(op==='search'||op==='reaction')&&run.photoOnly||!await bridge.current(turn,run.entry.research)||
         find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
     if(op==='reaction'){
       if(bridge.blocksReaction(turn))return denied;

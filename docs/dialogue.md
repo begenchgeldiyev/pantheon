@@ -240,7 +240,9 @@ Treat each of the following as a separate step.
    an earlier `ready`, a missing reply or a new ID chosen to bypass a receipt.
 3. Read each result back on the same calendar. Require exactly one marker
    match on create, the same ID and occurrence on update, or the matching
-   cancelled event on deletion. Pass the actual event to `resolve`. For creates
+   cancelled event on deletion. A cancellation may omit `pantheonRequest`.
+   A conflicting marker blocks both deletion and its verification.
+   Pass the actual event to `resolve`. For creates
    and updates, check the ID, both times, private properties, saved `summary`
    and `colorId`. A missing or changed known `pantheonRequest` leaves identity
    unverified. Reconcile a marker-matched create or a move with a known marker
@@ -260,8 +262,10 @@ Treat each of the following as a separate step.
    matching `resolve`. Until the mapping agrees, the receipt stays `unknown`
    across restarts. For pending receipts, `status` retains the `lookup` and
    reports evidence from the latest matching readback. A changed interval
-   clears earlier field checks. Only `labelStatus:"verified"` confirms the
-   mapping. A later `status` reports that saved result without a new check.
+   clears earlier field checks. A delayed mapping check cannot verify a
+   superseded readback. Only `labelStatus:"verified"` confirms the mapping.
+   After verification, `status` reports the saved result. A new matching
+   `resolve` checks the current mapping again without changing that history.
    Standalone local CLI checks do not verify the operator's mapping.
    For other intended labels on text requests, keep using `verify_label`
    separately with the observed `id`, `summary` and `colorId`. Leave unlabelled
@@ -292,7 +296,9 @@ Expect `[work] Работа над Маяком` and `colorId:"9"`. Never use `[
 category or filler like `[work] Рабочая работа`. For «До 11:30, пожалуйста»,
 identify that event again and prepare an update with `change:"shorten"` and
 `minutes:30`. Check one agreed prefix, the current title and the same color
-after every move. For an older event without a saved choice, change only
+after every move. Keep bracketed title text such as `[Маяк]` in
+`[work] [Маяк] Обсудить смету`, even when changing the category.
+For an older event without a saved choice, change only
 the times unless the owner explicitly reclassifies it. Check each observed
 field independently. If the calendar uses its default color and omits
 `colorId`, leave it omitted and still check the title. Never claim to have

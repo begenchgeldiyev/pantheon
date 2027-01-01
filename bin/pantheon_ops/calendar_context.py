@@ -133,7 +133,7 @@ def bind_identity(db, scope, plan, *, confirming=False):
             if ('originalStartTime' in plan or confirming) and plan.get('originalStartTime') != occurrence:
                 return False
             plan['originalStartTime'] = occurrence
-        if plan['operation'] == 'update' and 'pantheonRequest' in known:
+        if 'pantheonRequest' in known:
             marker = plan_marker(plan)
             if (marker is not None or confirming) and marker != known['pantheonRequest']:
                 return False
@@ -143,7 +143,10 @@ def bind_identity(db, scope, plan, *, confirming=False):
 
 def matches_marker(plan, event):
     expected = plan_marker(plan)
-    return expected is None or private_properties(event).get('pantheonRequest') == expected
+    private = private_properties(event)
+    if plan['operation'] == 'delete' and 'pantheonRequest' not in private:
+        return True  # Cancellation tombstones may omit private properties.
+    return expected is None or private.get('pantheonRequest') == expected
 
 
 def retain_update_identity(plan, event):
@@ -205,8 +208,13 @@ def classify(db, scope, item, plan, saved=None):
             return plan
         choice = classification(saved)
 
-    # Use the current provider title on every move, including after an external rename.
-    title = re.sub(r'^(?:\[[^\[\]\r\n]*\]\s*)+', '', source.get('summary', '').strip())
+    # Strip only category prefixes. The rest of a renamed title may itself start with brackets.
+    prefixes = ('[work]', '[personal]', choice['prefix'])
+    if saved:
+        prefixes += (saved['prefix'],)
+    title = source.get('summary', '').strip()
+    while title.startswith(prefixes):
+        title = title.partition(']')[2].lstrip()
     if not title:
         return {'ask': 'target'}
     fields.update(summary=choice['prefix'] + ' ' + title, colorId=choice['colorId'])
@@ -246,16 +254,17 @@ def prepare(db, scope, item):
     if series:
         # A missing key belongs to older plans that never captured this field.
         plan['originalStartTime'] = occurrence
-    if operation == 'update':
-        if item.get('change') == 'after':
-            raise ValueError('use followup then create')
-        # Private properties are readback evidence, never part of the patch.
-        private = private_properties(event).copy()
-        marker = private.get('pantheonRequest')
-        if 'pantheonRequest' in private and (not isinstance(marker, str) or not marker.strip()):
-            return {'ask': 'target'}
-        if private:
-            plan['private'] = private
+    if operation == 'update' and item.get('change') == 'after':
+        raise ValueError('use followup then create')
+    # Private properties are readback evidence, never part of the patch.
+    private = private_properties(event)
+    marker = private.get('pantheonRequest')
+    if 'pantheonRequest' in private and (not isinstance(marker, str) or not marker.strip()):
+        return {'ask': 'target'}
+    if operation == 'update' and private:
+        plan['private'] = private.copy()
+    elif marker:
+        plan['private'] = {'pantheonRequest': marker}
     if not bind_identity(db, scope, plan):
         return {'ask': 'target'}
     if operation == 'delete':
@@ -357,6 +366,15 @@ def receipt(status, plan):
 
 def resolve(db, key, item, now, status, plan):
     event = item.get('event')
+    # A newer matching readback replaces the token under the same lock as its evidence.
+    # A late verifier must neither overwrite that readback nor repeat its own stale checks.
+    pending_token = plan.pop('readbackToken', None)
+    if 'verifiedLabel' in item:
+        if status != 'unknown' or not pending_token or pending_token != item.get('readbackToken'):
+            plan.pop('evidence', None)
+            return receipt('unknown', plan)
+        if item['verifiedLabel'] != plan['classification']['label']:
+            return receipt('unknown', plan)
     if (status == 'unknown' and item.get('rejected') is True and not event
             and not item.get('error') and 'evidence' not in plan and 'readbackId' not in plan):
         status = 'failed'
@@ -378,7 +396,7 @@ def resolve(db, key, item, now, status, plan):
             retain_update_identity(plan, event)
     else:
         event_id = identifier(event['id'])
-        evidence = partial_evidence(plan, event)
+        evidence = {} if plan['operation'] == 'delete' else partial_evidence(plan, event)
         if status == 'verified':
             # Recheck the event going to the independent label verifier.
             # A later lookup must never reinstate an older event choice.
@@ -386,9 +404,11 @@ def resolve(db, key, item, now, status, plan):
         retain_update_identity(plan, event)
         if 'classification' in plan and item.get('requireLabel') is True:
             plan['requireLabel'] = True
-        if not evidence and plan.get('requireLabel') and item.get('verifiedLabel') != plan['classification']['label']:
+        if not evidence and plan.get('requireLabel') and 'verifiedLabel' not in item:
             # Persist the readback before the runtime checks the operator's mapping.
             evidence = dict(time='verified', summary='verified', color='verified', labelStatus='unknown')
+            if 'readbackToken' in item:
+                plan['readbackToken'] = identifier(item['readbackToken'])
         if evidence:
             plan.update(evidence=evidence, readbackId=event_id)
         else:

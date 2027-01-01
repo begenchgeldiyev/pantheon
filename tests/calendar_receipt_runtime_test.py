@@ -1,4 +1,5 @@
 """Offline receipt tools, real local CLI and a synthetic read-only label checker."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -54,6 +56,7 @@ try {
   const {details,content}=await tool.execute('fixture',args);
   assert.deepEqual(JSON.parse(content[0].text),details);
   assert.equal(details.request,request);
+  assert.ok(!('readbackToken' in details));
   console.log(JSON.stringify(details));
 } catch (err) {
   assert.match(err.message,/^(Unsupported calendar action|Invalid calendar arguments)$/);
@@ -62,12 +65,17 @@ try {
 """
 
 PLAN = """#!/usr/bin/env python3
-import json, sys
+import json, sys, time
 from pathlib import Path
 data = json.load(sys.stdin)
 with Path('calls').open('a') as log:
     print(json.dumps([sys.argv[1:], data]), file=log)
 assert sys.argv[1:] == ['verify-label']
+if Path('pause').exists():
+    Path('checking').touch()
+    while Path('pause').exists():
+        time.sleep(0.01)
+    Path('checking').unlink()
 label = data['label']
 color = {'work':'9', 'personal':'2'}[label]
 if Path('disagree').exists():
@@ -120,7 +128,7 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 self.assertEqual((event['summary'], event['colorId']), ('[work] Работа над Маяком', '9'))
                 self.assertEqual(self.call(request, photo=photo, action='resolve', label='personal', event=event),
                                  {'denied': True})
-                for injection in (dict(requireLabel=False), dict(verifiedLabel='work')):
+                for injection in (dict(requireLabel=False), dict(verifiedLabel='work'), dict(readbackToken='fake')):
                     self.assertEqual(self.call(request, photo=photo, action='resolve', event=event, **injection),
                                      {'denied': True})
                 partial = self.call(request, photo=photo, action='resolve', event=dict(event, colorId='2'))
@@ -148,6 +156,53 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertEqual(calls, [[['verify-label'], dict(calendar='primary', label='work',
                                  event=dict(id=f'event-{request}', summary='[work] Работа над Маяком', colorId='9'))]
                                  for request in (2, 2, 3, 3)])
+
+    def test_delayed_verifier_cannot_release_slot_after_newer_readback(self):
+        original = dict(id='one', summary=CREATE['summary'], start=CREATE['start'], end=CREATE['end'])
+        ready = self.call(1, action='prepare', operation='update', event=original,
+                          change='move', minutes=60, override=WORK)
+        moved = {**original, **ready['fields']}
+        dependent = dict(action='prepare', item='mail', operation='create', dependsOn='one',
+                         summary='Почта', start=original['start'], end=original['end'])
+        pause = self.home / 'pause'
+        pause.touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            delayed = pool.submit(self.call, 1, action='resolve', event=moved)
+            try:
+                deadline = time.monotonic() + 4
+                while not (self.home / 'checking').exists():
+                    self.assertLess(time.monotonic(), deadline, 'verifier did not start')
+                    time.sleep(0.01)
+                latest = self.call(1, action='resolve', event=original)
+                self.assertEqual(latest, dict(request='1', status='unknown', lookup={'eventId': 'one'}))
+                self.assertEqual(self.call(1, action='status'), latest)
+            finally:
+                pause.unlink()
+            self.assertEqual(delayed.result(), latest)
+            self.assertFalse((self.home / 'checking').exists(), 'verifier timed out before release')
+        self.assertEqual(self.call(1, action='status'), latest)
+        self.assertEqual(self.call(1, **dependent)['reason'], 'unverified_dependency')
+        self.assertEqual(self.call(1, action='resolve', event=moved)['labelStatus'], 'verified')
+        self.assertEqual(self.call(1, **dependent)['status'], 'ready')
+
+    def test_matching_resolve_rechecks_mapping_without_changing_verified_history(self):
+        ready = self.call(1, **CREATE, override=WORK)
+        event = dict(ready['fields'], id='one')
+        historical = self.call(1, action='resolve', event=event)
+        self.assertEqual(historical['labelStatus'], 'verified')
+        self.assertEqual(self.call(1, action='resolve', event=event), historical)
+        (self.home / 'disagree').touch()
+        for fault in ('disagree', 'unavailable'):
+            with self.subTest(fault=fault):
+                if fault == 'unavailable':
+                    (self.home / 'bin/pantheon-plan').unlink()
+                current = self.call(1, action='resolve', event=event)
+                self.assertEqual(current, dict(historical, status='unknown', labelStatus='unknown',
+                                               lookup={'eventId': 'one'}))
+                partial = self.call(1, action='resolve', event=dict(event, colorId='2'))
+                self.assertEqual((partial['status'], partial['time'], partial['color']),
+                                 ('unknown', 'verified', 'unknown'))
+                self.assertEqual(self.call(1, action='status'), historical)
 
     def test_mapping_disagreement_keeps_move_and_dependent_create_pending(self):
         for request, choice in [(10, WORK), (20, PERSONAL)]:

@@ -61,6 +61,10 @@ class CalendarTest(unittest.TestCase):
         return fields
 
     def resolve_classified(self, request, event, choice, **values):
+        if 'verifiedLabel' in values:
+            values['readbackToken'] = 'fixture-check'
+            pending = self.run_item('resolve', request=request, event=event, readbackToken=values['readbackToken'])
+            self.assertEqual(pending['labelStatus'], 'unknown')
         result = self.run_item('resolve', request=request, event=event, **values)
         self.assertEqual(result['status'], 'verified')
         self.assertEqual(result['label'], choice['label'])
@@ -98,6 +102,37 @@ class CalendarTest(unittest.TestCase):
             result = self.run_cli('resolve', request=request, event=event)
             self.assertEqual(result['status'], 'verified')
             self.assertEqual(result['label'], 'work')
+
+    def test_move_and_override_keep_bracketed_title_after_category_prefixes(self):
+        self.remember()
+        created = self.run_item('prepare', request='create', **self.lighthouse)
+        event = dict(self.classified_fields(created, self.work), id='one')
+        self.resolve_classified('create', event, self.work)
+        title = '[Маяк] Обсудить смету'
+        event['summary'] = '[work] ' + title
+        move = self.prepare(event=event)
+        moved = {**event, **self.classified_fields(move, self.work, title)}
+        self.resolve_classified('msg1', moved, self.work)
+        moved['summary'] = '[work] [work] ' + title
+        custom = dict(self.personal, prefix='[Личное]')
+        override = self.prepare(request='once', event=moved, override=custom)
+        changed = {**moved, **self.classified_fields(override, custom, title)}
+        self.resolve_classified('once', changed, custom)
+        self.classified_fields(self.prepare(request='again', event=changed, override=self.work), self.work, title)
+
+    def test_delete_rejects_conflicting_marker_but_accepts_sparse_cancellation(self):
+        self.remember()
+        created = self.run_item('prepare', request='create', **self.lighthouse)
+        event = dict(self.classified_fields(created, self.work), id='one')
+        self.resolve_classified('create', event, self.work)
+        conflict = dict(event, extendedProperties={'private': {'pantheonRequest': 'other'}})
+        self.assertEqual(self.prepare(operation='delete', event=conflict), {'ask': 'target'})
+        self.assertEqual(self.prepare(operation='delete', event=event)['fields'], {'eventId': 'one'})
+        wrong = self.run_item('resolve', event=dict(conflict, status='cancelled'))
+        self.assertEqual(wrong, dict(status='unknown', lookup={'eventId': 'one'}))
+        proposal = self.prepare(request='check', event=event, ask=True)['proposal']
+        self.assertEqual(proposal['summary'], event['summary'])
+        self.assertEqual(self.run_item('resolve', event=dict(id='one', status='cancelled')), {'status': 'verified'})
 
     def test_single_event_exception_survives_moves_without_changing_project(self):
         self.remember()
@@ -191,7 +226,7 @@ class CalendarTest(unittest.TestCase):
                     self.assertEqual(result[check], 'unknown')
                 conflict = dict(moved, extendedProperties={'private': {'pantheonRequest': 'other'}})
                 for disputed in (moved, conflict):
-                    result = self.run_item('resolve', request=check, event=disputed, verifiedLabel='personal')
+                    result = self.run_item('resolve', request=check, event=disputed)
                     self.assertEqual(result, dict(status='unknown', lookup={'eventId': check}))
                     self.assertEqual(self.prepare_mail(request=check)['reason'], 'unverified_dependency')
                 self.resolve_classified(check, marked, self.personal, verifiedLabel='personal')
@@ -672,6 +707,18 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.prepare_mail()['status'], 'ready')
         self.assertEqual(self.run_item('resolve', event=wrong), unknown)
         self.assertEqual(self.run_item('status')['status'], 'verified')
+
+    def test_only_latest_of_identical_readbacks_can_finalize_pending_label(self):
+        move = self.prepare(event=self.reading, minutes=60, override=self.personal, requireLabel=True)
+        moved = dict(move['fields'], id='one')
+        pending = self.run_item('resolve', event=moved, readbackToken='first')
+        self.assertEqual(self.run_item('resolve', event=moved, readbackToken='second'), pending)
+        for label in ('personal', None):
+            stale = self.run_item('resolve', event=moved, readbackToken='first', verifiedLabel=label)
+            self.assertEqual(stale, dict(status='unknown', lookup={'eventId': 'one'}))
+            self.assertEqual(self.run_item('status'), pending)
+        current = self.run_item('resolve', event=moved, readbackToken='second', verifiedLabel='personal')
+        self.assertEqual(current['labelStatus'], 'verified')
 
     def test_confirmed_move_with_unverified_color_cannot_release_slot(self):
         self.remember()

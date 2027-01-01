@@ -1,6 +1,7 @@
 import { dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { calendarInstruction } from './pantheon-image-reply.mjs';
 import { photoContext } from './pantheon-photo-context.mjs';
@@ -341,20 +342,23 @@ function receiptTool(file,{owner,request},current) {
       };
       checkInstruction();
       if (!validReceiptArgs(args,properties,!!current)) throw Error('Invalid calendar arguments');
+      const readbackToken = args.action==='resolve' ? randomUUID() : undefined;
       const local = verifiedLabel => runCalendarHelper(join(homedir(),'bin','pantheon-dialogue','pantheon-calendar'),
-        ['--state-dir',join(dirname(file),'calendar')],{...args,owner,request,requireLabel:true,verifiedLabel},signal);
+        ['--state-dir',join(dirname(file),'calendar')],{...args,owner,request,requireLabel:true,readbackToken,verifiedLabel},signal);
       let result = args.action==='verify_label' ? await verifyLabel(args,signal) : await local();
       checkInstruction();
       if (args.action==='resolve' && args.event && !args.error && !args.rejected &&
-          result?.labelStatus==='unknown' && result.label) {
-        // Only the stored intent selects the label. Finalize the same readback
-        // under the helper's write lock after the independent check succeeds.
+          result?.label && (result.labelStatus==='unknown' || result.status==='verified')) {
         const evidence = await verifyLabel({calendar:args.calendar,label:result.label,event:args.event},signal);
         checkInstruction();
-        if (evidence.status==='verified') {
-          const confirmed = await local(evidence.label);
+        if (result.status==='verified') {
+          // A new check of a historical receipt never rewrites its saved outcome.
+          result = {...result,time:'verified',summary:'verified',color:'verified',labelStatus:evidence.status};
+          if (evidence.status!=='verified') result = {...result,status:'unknown',lookup:{eventId:args.event.id}};
+        } else {
+          // Even an inconclusive check may have been superseded while the operator ran.
+          result = await local(evidence.label ?? null);
           checkInstruction();
-          if (confirmed?.status==='verified') result = confirmed;
         }
       }
       const details = {...result,request};

@@ -6,6 +6,7 @@ import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugi
 import { Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
 import { answerLimits, parseLimits } from './limits.ts';
+import { hasTimerMarker, reserveTimer, scheduleTimer, timerSeconds } from './timer.ts';
 import { formatVoice, voiceCommand, type Reply, type Selection, type Speech } from './voice.ts';
 
 const replyFormat = Symbol.for('pantheon.telegram.reply-format');
@@ -20,6 +21,12 @@ type Context = { senderId?: string; sessionKey?: string; messageId?: string; acc
   conversationId?: string; channelId?: string };
 type Message = Context & { content: string; channel?: string; isGroup?: boolean; body?: string; [origin]?:Origin };
 type PortfolioEntry = { enabled?: boolean; config?: Record<string, unknown> };
+
+function standaloneTimerSource(message: Origin['message']) {
+  return message.message_id > 0 && !message.is_topic_message && !message.direct_messages_topic &&
+    !Object.keys(message).some(key => key.startsWith('forward_') || key.startsWith('reply_to_')) &&
+    !(Array.isArray(message.entities) && message.entities.some(e => ['blockquote', 'expandable_blockquote'].includes(e.type)));
+}
 
 // The portfolio webhook replaces private questions before any dispatch hook runs.
 function filtersNotes(account: string, entry?: PortfolioEntry) {
@@ -54,7 +61,7 @@ export class Dialogue {
   private currentOwner = '';
 
   constructor(private account: string, private owner: () => string, private read: () => Promise<string>,
-              fork?: Fork, now = Date.now, portfolio?: PortfolioEntry, private speech?: Speech) {
+              fork?: Fork, private now = Date.now, portfolio?: PortfolioEntry, private speech?: Speech) {
     if (fork) this.notes = new Notes(fork, now, filtersNotes(account, portfolio));
   }
 
@@ -112,25 +119,43 @@ export class Dialogue {
         (event.senderId && event.senderId !== owner)) return;
     const key = owner + ':' + event.messageId;
     if (this.recent.has(key)) return { handled: true };
+    const source = event[origin];
+    const trusted = source && source.account === this.account && source.session === route &&
+      source.message && String(source.message.message_id) === event.messageId;
+    // The same voice update can arrive with a different transcript or none at all.
+    if (trusted && hasTimerMarker(source, owner)) return { handled: true };
     const command = event.content.trim().toLowerCase();
+    const raw = trusted && originalCommand(source.message, owner, source.transcript);
+    const standalone = trusted && standaloneTimerSource(source.message);
+    const seconds = standalone && typeof raw === 'string' ? timerSeconds(raw) : undefined;
     // The first message after expiry still belongs to Notes for its one-time notice.
     const forNotes = this.notes?.accepts(command);
-    if (!forNotes) {
-      const source = event[origin];
-      const trusted = source && source.account === this.account && source.session === route &&
-        String(source.message?.message_id) === event.messageId;
+    if (forNotes) {
+      // Check the voice envelope even without a transcript. The placeholder is never parsed as a command.
+      const voiceNote = standalone && source.message.voice && originalCommand(source.message, owner, 'voice');
+      if (trusted && (voiceNote || seconds !== undefined)) {
+        // The draft is transient, but replay must never turn a fragment into a command.
+        try { if (!reserveTimer(source, owner)) return { handled: true }; }
+        catch { /* Keep capturing notes even if timer storage is unavailable. */ }
+      }
+    } else {
       const request = trusted && voiceCommand(source, owner, this.lastAnswer);
       if (request) {
         this.remember(key, request.selection);
         const text = request.selection ? formatUnavailable : request.text;
         return text ? { handled: true, text } : { handled: true };
       }
+      const current = () => this.identity() === owner && !this.notes?.collecting();
+      if (trusted && seconds !== undefined) {
+        this.remember(key);
+        let text: string | undefined;
+        try { text = await scheduleTimer(source, owner, seconds, this.now, current); }
+        catch { text = 'Не удалось подтвердить таймер. Проверь напоминания.'; }
+        return text && current() ? { handled: true, text } : { handled: true };
+      }
       const controls = installedControls(this.account + ':' + owner);
       if (controls) {
-        if (!trusted) return;
-        const raw = originalCommand(source.message, owner, source.transcript);
-        if (!raw) return;
-        const current = () => this.identity() === owner && !this.notes?.collecting();
+        if (!trusted || !raw) return;
         const text = await controls.command(raw, event.messageId, current, source.send, this.read, source.effective, source.sharedStatus);
         if (text === undefined) return;
         this.remember(key);

@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix='pantheon-install-', dir=os.environ.get(
     files += ['bin/pantheon_ops/portfolio.py', 'server/pantheon-portfolio.service']
     files += ['plugins/pantheon-portfolio/'+n for n in ['index.ts','queries.ts','package.json','openclaw.plugin.json']]
     files += ['bin/pantheon-calendar', 'bin/pantheon_ops/calendar_context.py']
-    dialogue_files = ['index.ts','notes.ts','controls.ts','limits.ts','voice.ts','package.json','openclaw.plugin.json']
+    dialogue_files = ['index.ts','notes.ts','controls.ts','limits.ts','voice.ts','timer.ts','package.json','openclaw.plugin.json']
     files += ['plugins/pantheon-dialogue/'+n for n in dialogue_files]
     for name in files:
         dest = source/name
@@ -49,7 +49,8 @@ with tempfile.TemporaryDirectory(prefix='pantheon-install-', dir=os.environ.get(
     missing.write_bytes(saved)
     for mode, name in [('laptop','laptop/seneca-standup.timer'), ('plugin','plugins/pantheon-message-guard/openclaw.plugin.json'),
                        ('dialogue-plugin','plugins/pantheon-dialogue/voice.ts'),
-                       ('dialogue-plugin','plugins/pantheon-dialogue/limits.ts')]:
+                       ('dialogue-plugin','plugins/pantheon-dialogue/limits.ts'),
+                       ('dialogue-plugin','plugins/pantheon-dialogue/timer.ts')]:
         missing = source/name; saved = missing.read_bytes(); missing.unlink()
         dest, unitdest = root/(mode+'-missing'), root/(mode+'-missing-units')
         install(mode, dest, unitdest if mode == 'laptop' else None, code=2)

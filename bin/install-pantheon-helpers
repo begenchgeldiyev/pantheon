@@ -55,7 +55,7 @@ case "$MODE" in
     ;;
   dialogue-plugin)
     [ "$#" -eq 2 ] || usage
-    DATA=(plugins/pantheon-dialogue/{index,notes,controls,limits,voice}.ts
+    DATA=(plugins/pantheon-dialogue/{index,notes,controls,limits,voice,timer}.ts
           plugins/pantheon-dialogue/package.json plugins/pantheon-dialogue/openclaw.plugin.json)
     ;;
   portfolio-plugin)

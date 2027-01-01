@@ -328,6 +328,87 @@ class CalendarTest(unittest.TestCase):
         self.assertIn('Отклонено', result['summary'])
         self.assertNotIn('fields', self.advance(result))
 
+    def test_linked_pending_create_counts_once_before_and_after_settlement(self):
+        for classified in (False, True):
+            for call in (False, True):
+                with self.subTest(classified=classified, call=call):
+                    self.db = self.root / f'pending-create-{classified}-{call}.sqlite'
+                    category = dict(override=self.work, requireLabel=True) if classified else {}
+                    ready = self.run_item('prepare', operation='create', summary='Чтение',
+                                          **self.window('12:00', '12:30'), **category)
+                    book = dict(ready['fields'], id='book')
+                    if classified:
+                        pending = self.run_item('resolve', event=book, readbackToken='check')
+                        self.assertEqual(pending['labelStatus'], 'unknown')
+                    self.events = [book, self.call] if call else [book]
+                    pair = self.run_item('stage', **self.lunch, related=self.first, revision=0,
+                                         operation='create', summary='Обед', events=self.events,
+                                         **self.window('12:30', '13:10'))
+                    expected = [self.window('13:00', '13:10')] if call else []
+                    self.assertEqual(pair['conflicts'], expected)
+                    self.assertEqual((pair['status'], pair['write']), ('unknown', self.first))
+                    lookup = {'eventId': 'book'} if classified else book['extendedProperties']['private']
+                    self.assertEqual(pair['lookup'], lookup)
+                    self.assertNotIn('fields', self.advance(pair, approved=True))
+                    evidence = dict(readbackToken='check', verifiedLabel='work') if classified else {}
+                    settled = self.settle(pair, event=book, **evidence)
+                    self.assertEqual(self.run_item('inspect', related=self.lunch)['summary'], settled['summary'])
+                    self.assertEqual(settled['status'], 'confirm' if call else 'staged')
+                    self.assertEqual(settled['conflicts'], expected)
+                    self.assertEqual(settled['summary'].count('?'), int(call))
+                    write = self.advance(settled, approved=call)
+                    self.assertEqual((write['status'], write['write']), ('ready', self.lunch))
+                    self.assertNotIn('fields', self.advance(settled, approved=True))
+
+    def test_pending_lunch_snapshot_does_not_conflict_with_itself_during_reading_correction(self):
+        first = self.advance(self.stage_pair())
+        book = dict(self.book, **first['fields'])
+        self.events = [book]
+        lunch = self.advance(self.settle(first, event=book))
+        meal = dict(lunch['fields'], id='meal')
+        self.events.append(meal)
+        corrected = self.run_item('stage', **self.latest, replaces=self.first, revision=lunch['revision'],
+                                  operation='update', event=book, events=self.events,
+                                  **self.window('12:00', '12:20'))
+        self.assertEqual(corrected['conflicts'], [])
+        self.assertEqual((corrected['status'], corrected['write']), ('unknown', self.lunch))
+        self.assertNotIn('fields', self.advance(corrected, related=self.latest))
+        settled = self.settle(lunch, event=meal)
+        self.assertEqual(settled['status'], 'staged')
+        self.assertEqual(self.advance(settled, related=self.latest)['write'], self.latest)
+
+    def test_pending_create_snapshot_does_not_hide_unrelated_or_ambiguous_events(self):
+        window = self.window('12:00', '12:30')
+        for case in ('absent', 'unmarked', 'different', 'recurring', 'ambiguous', 'other-id', 'external'):
+            with self.subTest(case=case):
+                self.db = self.root / f'pending-{case}.sqlite'
+                ready = self.run_item('prepare', operation='create', summary='Чтение', **window)
+                book = dict(ready['fields'], id='book')
+                other = dict(book, id='other')
+                unmarked = dict(other, extendedProperties={})
+                if case == 'other-id':
+                    self.run_item('resolve', event=dict(book, end=self.book['end']))
+                self.events = {
+                    'absent': [],
+                    'unmarked': [unmarked],
+                    'different': [dict(other, extendedProperties={'private': {'pantheonRequest': 'different'}})],
+                    'recurring': [dict(other, recurringEventId='series')],
+                    'ambiguous': [book, other],
+                    'other-id': [other],
+                    'external': [book, unmarked],
+                }[case]
+                pair = self.run_item('stage', **self.lunch, related=self.first, revision=0,
+                                     operation='create', summary='Обед', events=self.events,
+                                     **self.window('12:30', '13:00'))
+                count = {'absent': 0, 'ambiguous': 2}.get(case, 1)
+                self.assertEqual(pair['conflicts'], [window] * count)
+                self.assertEqual(pair['status'], 'unknown')
+                self.assertNotIn('fields', self.advance(pair, approved=True))
+                if case != 'other-id':
+                    failed = self.settle(pair, rejected=True)
+                    self.assertEqual(failed['status'], 'failed')
+                    self.assertNotIn('fields', self.advance(failed, approved=True))
+
     def test_issued_create_must_be_read_back_before_targeted_correction(self):
         self.events = []
         write = self.run_item('prepare', **self.lunch, operation='create', summary='Обед',

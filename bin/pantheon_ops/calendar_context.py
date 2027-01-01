@@ -602,6 +602,14 @@ def snapshot_conflicts(db, members, events):
     final = []
     for m in members:
         target = m.fields.get('eventId')
+        if m.status == 'unknown' and m.plan['operation'] == 'create':
+            # A create may appear in the snapshot before its readback. Count
+            # it once, without recording an ID or settling the receipt.
+            marker = plan_marker(m.plan)
+            matches = [event for event in events if event.get('status') != 'cancelled'
+                       and private_properties(event).get('pantheonRequest') == marker]
+            if marker and len(matches) == 1 and matches_identity(m.plan, matches[0]):
+                target = matches[0]['id']
         if target:
             current, window = busy.pop(target, (None, None))
             # An issued write may have taken effect. Readback gates all further writes.

@@ -143,14 +143,32 @@ function botQuestion(message,chat,botId){
     message.from.is_bot===true && typeof message.text==='string' && !!message.text.trim() && !message.voice;
 }
 
-function calendarAnswer(text){
-  // A pasted answer can follow arbitrary headers, punctuation or a whole
-  // question on the same line. Exempt only a directly named event or project,
-  // never other quoted spans such as the answer following a quoted title.
-  const named=/(?<![\p{L}\p{N}])(?:добавь|запланируй|создай|поставь|перенеси|удали|встречу|событие|проект[ауе]?|названием)[ \t]+$/iu;
-  const quote=/«[^«»\r\n]*»|“[^“”\r\n]*”|„[^„“\r\n]*“|"[^"\r\n]*"/gu;
-  const words=text.replace(quote,(span,index)=>named.test(text.slice(0,index))?' ':span);
-  return /(?<![\p{L}\p{N}])(?:да|нет)(?![\p{L}\p{N}])/iu.test(words);
+function newCalendarRequest(text){
+  // Recognize a request independently of any proposed item. A copy of the
+  // question (even without an answer) must never supply its own authority.
+  const command=/^(?:добавь|запланируй|создай|поставь|внеси|запиши|перенеси|сдвинь|сократи|продли|измени|отмени|удали)$/iu;
+  const subject=/^(?:встречу|событие|созвон|календар[ье]|проект[ауе]?)$/iu;
+  const quote=/«[^«»\r\n]+»|“[^“”\r\n]+”|„[^„“\r\n]+“|"[^"\r\n]+"|‘[^‘’\r\n]+’|'[^'\r\n]+'/gu;
+  const words=text.trim().replace(quote,(span,index,body)=>{
+    const before=/(\p{L}+)[ \t]+$/u.exec(body.slice(0,index))?.[1];
+    return command.test(before)||subject.test(before)||/^(?:названием|над)$/iu.test(before)?'название':span;
+  });
+  // Outside a named title, reject questions, quotes, reply headers and
+  // speaker labels. Keep time separators and project labels like [work].
+  if (/[?？«»“”„"‘’'`>•→]|\[(?:reply|ответ)|(?<!\d):|:(?!\d)/iu.test(words) ||
+      /\s[-–—]\s*\p{L}/u.test(words) ||
+      /(?<![\p{L}\p{N}])(?:да|нет)(?![\p{L}\p{N}])/iu.test(words))return false;
+  const request=words.replace(/^(?:(?:гермес|зевс|пожалуйста)[,\s]+)+/iu,'');
+  // Even an imperative can just be an answer («Добавь всё равно»). Require
+  // an event, calendar, project or time cue in the owner's own words.
+  const [verb,...args]=request.split(/[,\s.!]+/u);
+  if(command.test(verb)||/^(?:запомни|отмечай)$/iu.test(verb)){
+    return args.some(word=>subject.test(word)||/^(?:название|правило|метку|\[\p{L}+\])$/iu.test(word) ||
+      /^(?:\d{1,4}(?::\d\d)?(?:[–—-]\d{1,4}(?::\d\d)?)?|сегодня|завтра|послезавтра|полчаса|часа?|минут)$/iu.test(word));
+  }
+  // Calendar shorthand used for times, one-event overrides and future rules.
+  return /^(?:с\s+\d{1,4}(?::\d\d)?\s+до|до)\s+\d{1,4}(?::\d\d)?(?!\d)/iu.test(request) ||
+    /^(?:на полчаса (?:меньше|больше)|только сегодня это (?:личное|рабочее)|теперь всегда отмечай так)[.!]*$/iu.test(request);
 }
 
 function calendarInput(message,account,botId,transcript,api,registerQuestion){
@@ -171,7 +189,7 @@ function calendarInput(message,account,botId,transcript,api,registerQuestion){
     }else if(reply.from?.is_bot!==false||reply.from.id!==chat)return;
   }
   const affirmative=/^да(?:(?:[,.!]\s*|\s+)оставь\s+пересечение)?[.!]*$/iu.test(text.trim());
-  const canPrepare=!voice&&!telegram.replyTo&&!calendarAnswer(text);
+  const canPrepare=!voice&&!telegram.replyTo&&newCalendarRequest(text);
   const instruction=Object.freeze({owner:String(chat),request:String(id),telegram:Object.freeze(telegram),
     affirmative,canPrepare});
   if(canPrepare&&telegramId(botId)&&typeof api?.sendMessage==='function'){

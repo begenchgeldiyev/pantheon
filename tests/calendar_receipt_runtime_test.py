@@ -116,10 +116,21 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_pasted_answers_cannot_start_a_new_operation(self):
+        question = ('Пересечение с «Звонок» 24.12.2026 11:10–11:30. '
+                    'Добавить «Работа над Маяком» 24.12.2026 11:00–12:00, оставив пересечение?')
         for request, body in enumerate([
             '— Да', '→ Нет', 'Ответ Гермесу: «Да, оставь пересечение»',
             '«Оставить пересечение?» ДА', 'Гермес спросил про Маяк\n• нет, не надо',
             'Добавь «Ужин»? Ответ: «Да»', 'Добавь «Ужин» на завтра?\n— «Нет»',
+            question, f'> {question}\n— Не надо', f'«{question}» Оставь пересечение',
+            'Оставь пересечение', 'Не надо', 'Согласен', 'Пропусти', 'Добавь',
+            'Добавь с пересечением', 'Добавь всё равно', 'Гермес, добавь, пожалуйста',
+            '[Reply to Hermes #123] Оставь пересечение', 'Ответ Гермесу: Оставь пересечение',
+            'Гермес: Добавь «Маяк» в 11:00', '«Добавь Маяк завтра в 11:00»',
+            '> Добавь «Маяк» в 11:00\nОтмена', 'Добавь «Маяк» в 11:00? Оставь пересечение',
+            'Добавь «Маяк» в 11:00\n> Не надо', 'Добавь «Маяк» в 11:00 — «Не надо»',
+            'Добавь «Маяк» в 11:00\n— Не надо', 'Добавь «Маяк» в 11:00 • Оставь пересечение',
+            'Добавь «Маяк» в 11:00\n[Reply to Hermes #123] Оставь пересечение',
         ], 1):
             with self.subTest(body=body):
                 self.assertEqual(self.call(request, body=body, override=WORK, **CREATE), {'denied': True})
@@ -131,6 +142,26 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         create = dict(CREATE, project='Данные', summary='Да или нет')
         ready = self.call(2, body='Добавь «Да или нет» на 24 декабря в 11:00', **create)
         self.assertEqual((ready['status'], ready['label']), ('ready', 'work'))
+
+    def test_calendar_instructions_and_project_shorthand(self):
+        for request, body in enumerate([
+            'Запомни, у работы над “Маяком” ставь [work], название оставляй после метки',
+            'Теперь всегда отмечай так',
+        ], 1):
+            with self.subTest(body=body):
+                result = self.call(request, body=body, action='remember', project='Маяк', classification=WORK)
+                self.assertEqual(result.get('status'), 'remembered')
+        for request, body in enumerate([
+            'Гермес, добавь «Да или нет?» на завтра в 11:00',
+            'Пожалуйста, создай встречу “План?” в 11:00',
+            'Добавь в календарь «План — да или нет?» на 11:00 — 12:00',
+            'Перенеси «Чтение» на 12:00 и добавь «Разбор почты» на 11:00',
+            'Внеси в календарь ревью макета завтра с 14 до 15', 'Только сегодня это личное',
+            'С 1100 до 1200 работа над Маяком', 'с 14 до 15', 'До 11:30, пожалуйста',
+        ], 3):
+            with self.subTest(body=body):
+                result = self.call(request, body=body, override=WORK, **CREATE)
+                self.assertEqual(result.get('status'), 'ready')
 
     def test_classified_readback_and_operator_disagreement(self):
         rule = dict(action='remember', project='Маяк', classification=WORK)

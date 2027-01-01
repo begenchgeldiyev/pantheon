@@ -293,6 +293,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   const restricted=bind(await send(await source(serial++,first),first));
   await denied(restricted,{...reading,calendar:'restricted',ask:true,conflicts:[]});
   assert.equal(questions.length,2);
+  const firstRejected=serial;
   for(const [text,reply_to_message,extra] of [
     ['> Оставить пересечение?\nДа, оставь пересечение'],
     ['«Да, оставь пересечение»'],
@@ -302,6 +303,18 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     ['Ответ Гермесу: '+yes],
     [a.sent.text+' — Нет'],
     ['> '+a.sent.text+'\n• Да.'],
+    [a.sent.text],
+    [b.sent.text+'\nОставь пересечение'],
+    ['> '+a.sent.text+'\n— Не надо'],
+    [`«${a.sent.text}» Оставь пересечение`],
+    ['[Reply to Hermes #123] Оставь пересечение'],
+    ['Ответ Гермесу: Оставь пересечение'],
+    ['Гермес: '+first],
+    ['> '+first+'\nОтмена'],
+    [`«${first}»`],
+    ['Оставь пересечение'],
+    ['Не надо'],
+    ['Оставь пересечение',originals.get(Number(a.request))],
     ['Нет'],
     [yes,{...a.sent,chat:{...message.chat,id:456}}],
     [yes,{...a.sent,from:{...a.sent.from,id:998}}],
@@ -318,6 +331,12 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     await denied(rejected,{...confirm,conflicts:[a.conflict]});
     await denied(rejected,{...reading,item:a.item,summary:a.summary,start:a.start,end:a.end});
   }
+  const receipts=new DatabaseSync(join(dir,'calendar','calendar.sqlite'),{readOnly:true});
+  try {
+    const row=receipts.prepare('SELECT count(*) AS n FROM operations WHERE CAST(request AS INTEGER) BETWEEN ? AND ?')
+      .get(firstRejected,serial-1);
+    assert.equal(row.n,0,'rejected answers must leave no new operation');
+  } finally { receipts.close(); }
 
   // Exercise both Reply orders across configurations, including one spoken
   // confirmation through real preflight, dispatch and sessions_send.

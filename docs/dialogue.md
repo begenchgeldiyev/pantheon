@@ -405,6 +405,14 @@ such as «Что добавить — чтение в 15:00 или обед в 1
 expired or mismatched Reply as no authorization. Never turn a rejected
 confirmation into a fresh `prepare`.
 
+For a new text request, use a direct instruction with a named event, time,
+calendar or project, such as «Перенеси „Чтение“ на 16:00». The runtime also
+recognizes the time and category shorthand above. It declines copied questions,
+reply headers, blockquotes and standalone answers such as «Оставь пересечение»
+or «Не надо». Keep question marks and quoted text inside explicitly named
+titles. If a genuine request is unclear or the wording is unsupported, ask
+the owner to restate it. Never rewrite the owner's words to obtain permission.
+
 For a matched pending proposal, read the actual target and all conflicts
 **again** from the provider. Call `confirm` with `calendar`, the fresh
 `conflicts` and, for update or delete, the fresh `event`. Omit `item` on

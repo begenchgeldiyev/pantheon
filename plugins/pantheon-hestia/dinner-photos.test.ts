@@ -300,6 +300,34 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
 }
 
 for(const format of ['messages','responses'] as const){
+  for(const call of [undefined,{op:'photo',args:{subjects:['pizza']}}]){
+    test(`${format} keeps punctuated suggestions with Markdown hard breaks on a ${call?'wrong':'skipped'} call`,async()=>{
+      const f=await fixture([],format);
+      await f.turn('Что на ужин?','1. паста с креветками.  \n2. домашняя шаурма.');
+      const result=await f.turn(bare,links,call);
+      if(call)expect(result.status).toBe('denied');
+      await f.photos([0,2]);
+    });
+
+    for(const miss of [false,true]){
+      test(`${format} repeats a selection after a ${miss?'miss':'hit'} with a ${call?'wrong':'skipped'} call`,async()=>{
+        const f=await fixture(miss?[1]:[],format);
+        await f.suggest([0,1,2,4]);
+        await f.turn(bare);
+        f.expectChoices([0,1,2,4]);
+        const selected=await f.turn('2');
+        expect(selected.status).toBe(miss?'failed':'ok');
+        const result=await f.turn(bare,links,call);
+        if(call)expect(result.status).toBe('denied');
+        if(miss)expect(f.sent.map(x=>x.body.text)).toEqual(['Не нашла подходящего фото.']);
+        else await f.photos([1]);
+        await f.turn('1','Записала число.');
+        expect(f.sent.map(x=>x.body.text)).toEqual(['Записала число.']);
+        expect(f.queries).toEqual(Array(2).fill(dishes[1][2]+' filetype:bitmap'));
+      });
+    }
+  }
+
   test(`${format} repeats the original question across skipped calls, then honors its numbers`,async()=>{
     const f=await fixture([],format);
     await f.askSix();

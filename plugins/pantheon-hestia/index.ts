@@ -144,7 +144,7 @@ function dishList(text:string,terms:Record<string,string>){
   const keys:string[]=[];
   for(const [,marker,line] of rows){
     if(/^\d/.test(marker)&&parseInt(marker)!==keys.length+1)return;
-    const name=line.split(/\s+[—–-]\s+|:/,1)[0].replace(/\*\*|[.!;]$/g,'').trim().toLowerCase();
+    const name=line.split(/\s+[—–-]\s+|:/,1)[0].trimEnd().replace(/\*\*|[.!;]$/g,'').trim().toLowerCase();
     const matches=Object.keys(terms).filter(key=>terms[key].toLowerCase()===name);
     if(matches.length!==1||keys.includes(matches[0]))return;
     keys.push(matches[0]);
@@ -205,10 +205,9 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
     }else if(request==='ask'){
       choices??=fromQuestion(historyText(assistant?.content));
     }else if(request&&pending&&choices){
-      // A completed choice hides the model's prose. Only another oversized
-      // choice leaves a new question, in the order the participant selected.
-      const selected=select(request,choices);
-      choices=selected&&selected.length>3?selected:undefined;
+      // Keep the selection for a bare repeat, even after a miss. Only an
+      // oversized selection leaves a question pending for another number.
+      choices=select(request,choices);
     }else{
       const reply=historyText(assistant?.content);
       choices=dishList(reply,terms);

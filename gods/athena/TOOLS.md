@@ -9,7 +9,7 @@ A message arriving from Zeus (`[Inter-session message] sourceSession=agent:zeus:
 - `target`: `"{{CHAT_ID}}"`
 - `message`: your reply
 
-Then end your turn with exactly `NO_REPLY`. Never answer Zeus in plain text. If the send fails, try once more; never fall back to a plain-text reply.
+After a non-error send, end with exactly `NO_REPLY`. This proves neither delivery nor reading. Retry only after a deterministic validation error and only after fixing the named fields. Never repeat invalid arguments unchanged. For any other failed or uncertain send, never blindly resend or relay through Zeus. On an owner-DM hand-off, end with exactly `NO_REPLY` without sending a fallback. In other contexts, report only what you know in a normal reply without claiming receipt. Never answer Zeus in plain text.
 
 ## Fetching vacancies
 

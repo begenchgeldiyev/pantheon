@@ -203,17 +203,24 @@ for(const [scenario,format,call] of [
   ['rejected photo','messages',{op:'photo',args:{subjects:['shrimp_pasta','unknown']}}],
   ['wrong single dish','responses',{op:'photo',args:{subject:'pizza'}}],
   ['attempted search','responses',{op:'search',args:{kind:'food',subjects:['tea']}}],
-] as const){
-  test(`${scenario} after «2 и 3» still yields the selected album without links or citations`,async()=>{
+] as const)for(const choice of ['2 и 3','2\n3','паста с креветками\nплов']){
+  test(`${scenario} after ${JSON.stringify(choice)} still yields the selected album without links or citations`,async()=>{
     const f=await fixture([],format);
     await f.askSix();
     await f.suggest([1,2,5],78);
-    const result=await f.turn('2 и 3',call?.op==='search'?'Смотрите здесь':links,call);
-    if(call?.op==='photo')expect(result.status).toBe('denied');
+    const result=await f.turn(choice,call?.op==='search'?'Смотрите здесь':links,call);
+    if(call)expect(result.status).toBe('denied');
     await f.photos([0,4]);
     expect(f.queries).toHaveLength(2);
   });
 }
+
+test('a line break inside one exact dish name keeps the whole choice',async()=>{
+  const f=await fixture();
+  await f.askSix();
+  await f.turn('Паста с\nкреветками',links);
+  await f.photos([0]);
+});
 
 test('a prepared album suppresses a false attachment failure even without links',async()=>{
   const f=await fixture();
@@ -263,6 +270,8 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
     const result=await f.turn(bare,hidden,call);
     if(call)expect(result.status).toBe('denied');
     f.expectChoices(six);
+    await f.turn(bare,hidden);
+    f.expectChoices(six);
     const selected=await f.turn('2 и 3',links,{op:'photo',args:{subjects:['shrimp_pasta','pilaf']}});
     await f.photos([0,4]);
     expect(selected.status).toBe('ok');
@@ -270,6 +279,15 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
 }
 
 for(const format of ['messages','responses'] as const){
+  test(`${format} repeats the original question across skipped calls, then honors its numbers`,async()=>{
+    const f=await fixture([],format);
+    await f.askSix();
+    await f.turn(bare,links);
+    f.expectChoices(six);
+    await f.turn('2 и 3',links);
+    await f.photos([0,4]);
+  });
+
   test(`${format} replays reordered clarifications even when no photo call is recorded`,async()=>{
     const f=await fixture([],format);
     await f.suggest(six);
@@ -278,6 +296,8 @@ for(const format of ['messages','responses'] as const){
     await f.turn('6, 4, 2, 5, 1',links);
     f.expectChoices([5,2,0,1,3]);
     await f.turn('4, 2, 5, 1','Какие 1–3 блюда показать на фото? Укажите названия или номера.\n'+numbered(six));
+    f.expectChoices([1,2,3,5]);
+    await f.turn(bare,links);
     f.expectChoices([1,2,3,5]);
     const wrong=await f.turn('2 и 3',links,{op:'photo',args:{subjects:['shrimp_pasta','pilaf']}});
     expect(wrong.status).toBe('denied');
@@ -296,8 +316,8 @@ for(const format of ['messages','responses'] as const){
     await f.photos([0,4]);
   });
 
-  for(const choice of ['2 и 3?','2 и 3, пожалуйста']){
-    test(`${format} recognizes «${choice}» after a skipped photo call`,async()=>{
+  for(const choice of ['2 и 3?','2 и 3, пожалуйста','2 и\n3']){
+    test(`${format} recognizes ${JSON.stringify(choice)} after a skipped photo call`,async()=>{
       const f=await fixture([],format);
       await f.suggest(six);
       await f.turn(bare,links);
@@ -318,12 +338,12 @@ test('a polite mixed selection after a repeated clarification blocks search and 
   await f.photos([5,3]);
 });
 
-test('a photo question does not capture numbers in another topic or unrelated numeric questions',async()=>{
+test.each(['Сколько будет 2 и 3 вместе?','Сколько будет вместе?\n2\n3'])('a photo question ignores another topic and %j',async question=>{
   const f=await fixture();
   await f.askSix();
   await f.turn('2 и 3','Записала числа.',undefined,78);
   expect(f.sent.map(x=>x.body.text)).toEqual(['Записала числа.']);
-  await f.turn('Сколько будет 2 и 3 вместе?','Пять.');
+  await f.turn(question,'Пять.');
   expect(f.sent.map(x=>x.body.text)).toEqual(['Пять.']);
   await f.turn('2 и 3, пожалуйста','Пять.');
   expect(f.sent.map(x=>x.body.text)).toEqual(['Пять.']);

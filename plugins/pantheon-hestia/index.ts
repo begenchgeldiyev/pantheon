@@ -164,47 +164,58 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
     const tool=items.findLast(item=>item.type==='function_call_output'||item.role==='tool');
     return {request:historyResult(prior)?.text??prior,assistant,tool};
   }
-  const text=msg.text??msg.caption??'';
-  if(asksForPhotos(text))return {subjects:dishList(previousTurn()?.assistant??'',terms)};
-
   const labels=new Set(Object.values(terms).map(name=>name.toLowerCase()));
   function selection(value:unknown){
     if(typeof value!=='string')return;
-    const clean=value.trim().toLowerCase().replace(/\s+/gu,' ').replace(/[.!?…]+$/u,'').trim()
-      .replace(/^пожалуйста[, ]+/u,'').replace(/[, ]+пожалуйста$/u,'');
-    const parts=[...new Set(clean.split(/\s*[,;]\s*|\s+и\s+/u))];
+    const clean=value.trim().toLowerCase().replace(/[.!?…]+$/u,'').trim()
+      .replace(/^пожалуйста[,\s]+/u,'').replace(/[,\s]+пожалуйста$/u,'').replace(/\s+и\s+/gu,' и ');
+    const whole=clean.replace(/\s+/gu,' ');
+    if(labels.has(whole))return [whole];
+    const parts=[...new Set(clean.split(/\s*[,;\r\n]\s*/u).flatMap(item=>{
+      const label=item.replace(/\s+/gu,' ');
+      return labels.has(label)?[label]:label.split(' и ');
+    }))];
     if(parts.every(part=>/^[1-6]$/.test(part)||labels.has(part)))return parts;
   }
-  const current=selection(text);
-  if(!current)return;
-  const selections=[current];
+  const text=msg.text??msg.caption??'';
+  const bare=asksForPhotos(text);
+  const current=bare?undefined:selection(text);
+  if(!bare&&!current)return;
+  const unresolved=bare?{subjects:undefined}:undefined;
+  const selections=current?[current]:[];
   const fromQuestion=(question:unknown)=>typeof question==='string'&&question.startsWith(photoQuestion+'\n')?
     dishList(question,terms):undefined;
-  // Skipped or denied calls leave no visible question in history. Walk back
-  // only through consecutive large selections, then replay their displayed order.
+  // Only a bare request can turn an ordinary suggestion list into choices.
+  // Replay consecutive clarifications from their source, ignoring hidden reordering.
+  let afterAsk=bare;
+  let fallbackQuestion:string|undefined;
   let choices:string[]|undefined;
   for(let turn=previousTurn();turn;turn=previousTurn()){
     const result=historyResult(historyText(turn.tool?.output??turn.tool?.content));
     if(result?.status==='clarify')choices=fromQuestion(result.data?.question);
     if(choices)break;
     if(typeof turn.request==='string'&&asksForPhotos(turn.request)){
-      choices=dishList(previousTurn()?.assistant??'',terms)??fromQuestion(turn.assistant);
-      break;
+      afterAsk=true;
+      fallbackQuestion=turn.assistant;
+      continue;
     }
     const parts=selection(turn.request);
     if(!parts){
-      choices=fromQuestion(turn.assistant);
+      choices=afterAsk?dishList(turn.assistant,terms):fromQuestion(turn.assistant);
       break;
     }
-    if(parts.length<4)return;
+    if(parts.length<4)return unresolved;
+    afterAsk=false;
+    fallbackQuestion=undefined;
     selections.push(parts);
   }
+  choices??=fromQuestion(fallbackQuestion);
   for(const parts of selections.reverse()){
-    if(!choices||choices.length<4)return;
+    if(!choices||choices.length<4)return unresolved;
     const selected:string[]=[];
     for(const part of parts){
       const key=/^[1-6]$/.test(part)?choices[Number(part)-1]:choices.find(k=>terms[k].toLowerCase()===part);
-      if(!key)return;
+      if(!key)return unresolved;
       if(!selected.includes(key))selected.push(key);
     }
     choices=selected;

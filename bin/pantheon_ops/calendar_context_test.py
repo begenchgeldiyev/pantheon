@@ -584,6 +584,113 @@ class CalendarTest(unittest.TestCase):
                              {'status': 'unknown'})
         self.assertEqual(self.run_item('prepare', **self.latest, **create)['status'], 'ready')
 
+    def test_refused_telegram_link_and_its_correction_cannot_be_renamed(self):
+        self.prepare(telegram=self.peer, event=self.book, change='shorten', minutes=30,
+                     scheduleHint=dict(title='Чтение', end='12:30'))
+        self.run_item('resolve', telegram=self.peer, rejected=True)
+        create = dict(telegram=self.peer, operation='create', summary='Обед', **self.window('12:30', '13:00'))
+        hint = dict(title='обед', start='12:30', end='13:00')
+        failed = self.run_item('stage', **self.lunch, related=self.first, revision=0, events=[self.book],
+                               **create, scheduleHint=hint)
+        self.assertEqual(failed['status'], 'failed')
+        extension = dict(create, **self.window('12:30', '13:10'))
+        self.assertNotIn('fields', self.run_item('stage', **self.latest, replaces=self.lunch, revision=0,
+                                                  events=[self.book], **extension))
+        for ref, args in [(self.lunch, dict(create, scheduleHint=hint)), (self.latest, extension)]:
+            for action in ('prepare', 'stage'):
+                with self.subTest(ref=ref, action=action):
+                    renamed = dict(ref, item='renamed-' + action)
+                    extra = dict(events=[self.book]) if action == 'stage' else {}
+                    result = self.run_item(action, **renamed, **args, **extra)
+                    self.assertNotIn('fields', result)
+                    self.assertNotIn('revision', result)
+                    self.assertNotIn('question', result)
+            renamed = dict(ref, item='another')
+            equivalent = dict(args, start='2026-12-19T05:30:00Z', summary='обед')
+            self.assertNotIn('fields', self.run_item('prepare', **renamed, **equivalent))
+            different = dict(create, summary='Почта', **self.window('14:00', '15:00'))
+            self.assertEqual(self.run_item('prepare', **renamed, **different)['status'], 'ready')
+        other = dict(create, telegram=dict(self.peer, account='foreign'))
+        self.assertEqual(self.run_item('prepare', request='msg2', item='other', **other)['status'], 'ready')
+
+    def test_skipped_dependency_rename_cannot_steal_the_original_retry(self):
+        move = self.prepare(telegram=self.peer, event=self.reading, minutes=60)
+        self.assertEqual(self.prepare_mail(telegram=self.peer)['status'], 'skipped')
+        create = dict(telegram=self.peer, operation='create', summary='Разбор почты',
+                      **self.window('15:00', '16:00'))
+        self.assertNotIn('fields', self.run_item('prepare', item='fresh', **create))
+        self.assertNotIn('revision', self.run_item('stage', item='other', events=[], **create))
+        self.assertNotIn('fields', self.prepare_mail(item='again', telegram=self.peer))
+        moved = dict(self.reading, **move['fields'])
+        self.assertEqual(self.run_item('resolve', telegram=self.peer, event=moved)['status'], 'verified')
+        self.assertNotIn('fields', self.prepare_mail(item='again', telegram=self.peer))
+        self.assertEqual(self.prepare_mail(telegram=self.peer)['status'], 'ready')
+
+    def test_refused_update_reserves_only_the_matching_occurrence(self):
+        self.prepare(telegram=self.peer, event=self.book)
+        self.run_item('resolve', telegram=self.peer, rejected=True)
+        event = dict(self.call, recurringEventId='series', originalStartTime=self.call['start'])
+        edit = dict(telegram=self.peer, operation='update', scope='occurrence', event=event,
+                    change='shorten', minutes=15)
+        refused = self.run_item('stage', **self.lunch, related=self.first, revision=0, events=[event], **edit)
+        self.assertEqual(refused['status'], 'failed')
+        renamed = dict(self.lunch, item='another')
+        equivalent = dict(event, originalStartTime={'dateTime': '2026-12-19T06:00:00Z'})
+        self.assertNotIn('fields', self.run_item('prepare', **renamed, **dict(edit, event=equivalent)))
+        different = dict(event, originalStartTime=self.call['end'])
+        self.assertEqual(self.run_item('prepare', **renamed, **dict(edit, event=different))['status'], 'ready')
+
+    def test_old_dependency_without_target_metadata_still_requires_the_original_move(self):
+        move = self.prepare(telegram=self.peer, event=self.reading, minutes=60)
+        self.assertEqual(self.prepare_mail(telegram=self.peer)['status'], 'skipped')
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('DROP TABLE calendar_intent_targets')
+        self.assertNotIn('fields', self.run_item('prepare', item='mail', operation='create', telegram=self.peer,
+                                                 summary='Разбор почты', **self.window('15:00', '16:00')))
+        self.assertEqual(self.prepare_mail(telegram=self.peer)['status'], 'skipped')
+        self.assertNotIn('fields', self.run_item('prepare', item='renamed', operation='create', telegram=self.peer,
+                                                 summary='Разбор почты', **self.window('15:00', '16:00')))
+        self.run_item('resolve', telegram=self.peer, event=dict(self.reading, **move['fields']))
+        self.assertEqual(self.prepare_mail(telegram=self.peer)['status'], 'ready')
+
+    def test_telegram_settle_needs_a_member_of_the_actual_group(self):
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                self.db = self.root / f'authority-{rejected}.sqlite'
+                source = dict(request='51', item='step51')
+                move = self.prepare(**source, telegram=self.peer, event=self.book, change='shorten', minutes=30,
+                                    scheduleHint=dict(title='Чтение', end='12:30'))
+                current = dict(self.book, **move['fields'])
+                evidence = dict(rejected=True) if rejected else dict(event=current)
+                correction = dict(title='обед', end='13:10', correction=True)
+                for caller in (dict(request='72', item='random', scheduleHint=correction),
+                               dict(request='73', item='random'), dict(source, item='other')):
+                    refused = self.run_item('settle', **caller, telegram=self.peer, related=source, **evidence)
+                    self.assertNotIn('summary', refused)
+                    self.assertEqual(self.run_item('status', telegram=self.peer, **source)['status'], 'unknown')
+                self.assertNotIn('fields', self.prepare(request='74', telegram=self.peer, event=self.book))
+                self.assertEqual(self.run_item('resolve', **source, telegram=self.peer, event=current)['status'],
+                                 'verified')
+
+    def test_active_telegram_correction_cannot_settle_another_group(self):
+        plan = self.telegram_plan()
+        write = self.finalize(plan)
+        other = dict(request='other', item='call')
+        staged = self.run_item('stage', **other, telegram=self.peer, operation='update', event=self.call,
+                               events=[self.call], change='shorten', minutes=15)
+        second = self.run_item('advance', **other, telegram=self.peer, related=other,
+                               events=[self.call], revision=staged['revision'])
+        self.assertEqual(second['status'], 'ready')
+        self.run_item('settle', **self.latest, telegram=self.peer, scheduleHint=self.hint, related=other, rejected=True)
+        self.run_item('settle', **other, telegram=self.peer, related=write['write'], rejected=True)
+        for ref in (self.first, other):
+            self.assertEqual(self.run_item('status', telegram=self.peer, **ref)['status'], 'unknown')
+        checked = self.run_item('settle', **self.latest, telegram=self.peer, scheduleHint=self.hint,
+                                related=write['write'], event=dict(self.book, **write['fields']))
+        self.assertEqual(checked['status'], 'staged')
+        self.assertEqual(self.run_item('settle', **other, telegram=self.peer, related=other,
+                                       rejected=True)['status'], 'failed')
+
     def test_verified_source_cannot_spawn_two_outstanding_corrections(self):
         self.prepare(event=self.book, change='shorten', minutes=30)
         current = dict(self.book, **self.window('12:00', '12:30'))

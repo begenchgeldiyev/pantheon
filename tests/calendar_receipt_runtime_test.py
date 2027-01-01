@@ -328,6 +328,88 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 self.assertNotIn(result.get('status'), ('staged', 'confirm', 'ready'))
         self.assertEqual(self.call(2, **change)['status'], 'staged')
 
+    def test_refused_link_and_its_correction_cannot_be_renamed_into_creates(self):
+        half = '2026-12-24T12:30:00+07:00'
+        book = dict(id='reading', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        cut = dict(body='Чтение до 1230', item='step51')
+        lunch = dict(body='с 1230до1300 обед', operation='create', summary='Обед', start=half, end=book['end'])
+        # Use separate calendars so a bypass on one path cannot mask the other.
+        for action in ('prepare', 'stage'):
+            with self.subTest(action=action):
+                ready = self.call(51, calendar=action, **cut, action='prepare', operation='update',
+                                  event=book, start=book['start'], end=half)
+                self.assertEqual(ready['status'], 'ready')
+                failed = self.call(51, calendar=action, **cut, action='resolve', rejected=True)
+                self.assertEqual(failed['status'], 'failed')
+                refused = self.call(52, calendar=action, **lunch, action='stage', item='step52', events=[book],
+                                    related=dict(request='51', item='step51'), revision=0)
+                self.assertEqual(refused['status'], 'failed')
+                # Use an explicit command so the shorthand guard cannot mask a lost dependency.
+                extend = dict(lunch, body='Продли «Обед» до 13:10', end='2026-12-24T13:10:00+07:00')
+                chained = self.call(53, calendar=action, **extend, action='stage', item='step53', events=[book],
+                                    replaces=dict(request='52', item='step52'), revision=0)
+                self.assertNotIn('fields', chained)
+                for request, create in [(52, lunch), (53, extend)]:
+                    with self.subTest(request=request):
+                        args = dict(create, calendar=action, item='other')
+                        if action == 'prepare':
+                            self.assertNotIn('fields', self.call(request, **args, action='prepare'))
+                            continue
+                        staged = self.call(request, **args, action='stage', events=[book])
+                        ref = dict(request=str(request), item='other')
+                        result = self.call(request, calendar=action, body=create['body'], action='advance',
+                                           item='other', related=ref, revision=staged.get('revision', 1), events=[book])
+                        if 'question' in result:
+                            result = self.call(request + 100, calendar=action, body='Да', reply=result['question'],
+                                               action='advance', events=[book])
+                        self.assertNotIn('fields', result)
+                        self.assertNotIn(staged.get('status'), ('staged', 'confirm', 'ready'))
+
+    def test_skipped_create_keeps_its_item_without_blocking_an_independent_create(self):
+        body = 'Перенеси «Чтение» на 13:00 и добавь «Обед» на 12:00 и добавь «Ужин» на 18:00'
+        book = dict(id='reading', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        move = self.call(61, body=body, action='prepare', item='move', operation='update',
+                         event=book, change='move', minutes=60)
+        self.assertEqual(move['status'], 'ready')
+        lunch = dict(body=body, operation='create', summary='Обед', start=book['start'], end=book['end'])
+        dependent = dict(lunch, action='prepare', item='lunch', dependsOn='move')
+        self.assertEqual(self.call(61, **dependent)['status'], 'skipped')
+        self.assertNotIn('fields', self.call(61, **lunch, action='prepare', item='renamed'))
+        staged = self.call(61, **lunch, action='stage', item='another', events=[book])
+        self.assertNotIn(staged.get('status'), ('staged', 'confirm', 'ready'))
+        dinner = self.call(61, body=body, operation='create', summary='Ужин', action='prepare', item='dinner',
+                           start='2026-12-24T18:00:00+07:00', end='2026-12-24T19:00:00+07:00')
+        self.assertEqual(dinner['status'], 'ready')
+        verified = self.call(61, body=body, action='resolve', item='move', event={**book, **move['fields']})
+        self.assertEqual(verified['status'], 'verified')
+        self.assertEqual(self.call(61, **dependent)['status'], 'ready')
+        self.assertNotIn('fields', self.call(61, **dependent))
+
+    def test_unrelated_turn_cannot_settle_an_unknown_reading_update(self):
+        group = self.stage_conflicting_correction()
+        sources = [(72, 'random', 'нет, обед до 1310'), (73, 'other', 'Добавь «Ужин» на 18:00'),
+                   (3, group['item'], group['body'])]
+        for index, (request, item, body) in enumerate(sources):
+            for reject in (True, False):
+                with self.subTest(request=request, reject=reject):
+                    source = 51 + 2 * index + int(not reject)
+                    original = dict(body='Чтение до 1230', item=f'step{source}')
+                    book = dict(id=f'book-{source}', summary='Чтение', start='2026-12-25T12:00:00+07:00',
+                                end='2026-12-25T13:00:00+07:00')
+                    ready = self.call(source, **original, action='prepare', operation='update', event=book,
+                                      start=book['start'], end='2026-12-25T12:30:00+07:00')
+                    moved = {**book, **ready['fields']}
+                    evidence = dict(rejected=True) if reject else dict(event=moved)
+                    ref = dict(request=str(source), item=original['item'])
+                    self.call(request, body=body, item=item, action='settle', related=ref, **evidence)
+                    status = self.call(source, **original, action='status')
+                    self.assertEqual((status['status'], status.get('lookup')), ('unknown', {'eventId': book['id']}))
+                    retry = self.call(source + 100, **original, action='prepare', operation='update', event=book,
+                                      start=book['start'], end=moved['end'])
+                    self.assertNotIn('fields', retry)
+                    checked = self.call(source, **original, action='resolve', event=moved)
+                    self.assertEqual(checked['status'], 'verified')
+
     def stage_conflicting_correction(self):
         noon = CREATE['end']
         half, one, ten = [f'2026-12-24T{time}:00+07:00' for time in ('12:30', '13:00', '13:10')]

@@ -254,6 +254,25 @@ def repeated_target(db, key, account, plan):
             continue
         if same_target(plan, json.loads(encoded)):
             return True
+    return reserved_target(db, key, account, plan)
+
+
+def reserved_target(db, key, account, plan):
+    """A refused dependency can have an identity before it has an operation."""
+    rows = db.execute('''SELECT account, target FROM calendar_intent_targets
+                         WHERE owner=? AND calendar=? AND request=? AND item<>?''', key)
+    for previous, encoded in rows:
+        if foreign_account(account, previous):
+            continue
+        other = json.loads(encoded)
+        if plan['operation'] == other['operation'] == 'create':
+            # The shorthand accepts the same title with different capitalization.
+            titles = {title.casefold() for title in create_titles(plan)}
+            if (interval(plan['fields']) == interval(other['fields'])
+                    and not titles.isdisjoint(title.casefold() for title in create_titles(other))):
+                return True
+        elif same_target(plan, other):
+            return True
     return False
 
 
@@ -546,6 +565,19 @@ def resolve(db, key, item, now, status, plan):
     return receipt(status, plan)
 
 
+def intent_target(db, scope, item):
+    """Capture only the target. No permission, provider marker or readback."""
+    if item['operation'] == 'create':
+        fields = dict(interval(item), summary=identifier(item['summary']))
+        plan = dict(operation='create', fields=fields)
+        # Keep the source title even if the category still needs clarification.
+        classify(db, scope, item, plan)
+        return plan
+    event = item['event']
+    return dict(operation='update', fields=dict(eventId=identifier(event['id'])),
+                series=event.get('recurringEventId'), originalStartTime=original_start(event))
+
+
 def reserve_intent(db, key, relation, target, item):
     """Keep a refused change bound to its original target across retries."""
     # Refusals may be chained. Use the actual receipt at the end of the
@@ -571,6 +603,15 @@ def reserve_intent(db, key, relation, target, item):
         return
     db.execute('INSERT OR IGNORE INTO calendar_intents VALUES (?,?,?,?,?,?,?)',
                (*key, relation, *target[2:]))
+    try:
+        identity = intent_target(db, key[:2], item)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return  # Keep the link even when there is no usable target evidence.
+    account = item.get('telegram', {}).get('account')
+    # A renamed retry must never reserve the target against its original key.
+    if not reserved_target(db, key, account, identity):
+        db.execute('INSERT OR IGNORE INTO calendar_intent_targets VALUES (?,?,?,?,?,?)',
+                   (*key, account, json.dumps(identity)))
 
 
 def dependency_error(db, key, item, *, reserve=False):
@@ -897,6 +938,10 @@ def linked_request(db, key, item, now, existing):
                                    and (not revision_matches or group.expired(now))):
             return group.response(now)
         if action == 'settle':
+            # A reference identifies a write, but only its own turn or another
+            # active member of this group can reconcile it on Telegram.
+            if account and 'replyTo' not in item['telegram'] and not any(m.key == key for m in group.members):
+                return {'ask': 'target'}
             if member.status != 'unknown' and not (member.status == 'verified' and 'classification' in member.plan):
                 return group.response(now)
             result = resolve(db, member.key, item, now, member.status, member.plan)
@@ -1266,6 +1311,9 @@ def request(db, item, now):
         db.execute("""CREATE TABLE IF NOT EXISTS calendar_intents (
             owner TEXT, calendar TEXT, request TEXT, item TEXT, relation TEXT, target_request TEXT, target_item TEXT,
             PRIMARY KEY(owner, calendar, request, item))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS calendar_intent_targets (
+            owner TEXT, calendar TEXT, request TEXT, item TEXT, account TEXT, target TEXT,
+            PRIMARY KEY(owner, calendar, request, item, target))""")
         # Append once per instruction. Replaying an earlier save cannot make it newest.
         db.execute('''CREATE TABLE IF NOT EXISTS project_rules (
             sequence INTEGER PRIMARY KEY, owner TEXT, calendar TEXT, request TEXT, item TEXT,

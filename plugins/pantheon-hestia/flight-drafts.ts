@@ -62,25 +62,32 @@ function attemptedConfirmation(words:string){
 // Scope weak signals (a qualifier, ticket or time) to the command that
 // owns them. Still check every clause for a mixed flight instruction.
 function independentTask(text:string,words:string,names:PublicNames,fields:Fields){
-  const list=shopping.test(words);
-  if(!list&&!(payment.test(words)&&amount.test(text))&&!shoppingUpdate.test(words)&&
-    !removeTicket.test(words)&&!schedule.test(words))return;
+  const clauses=text.split(/[!?;…]|[.,](?!\d)| (?:и|а) /u)
+    .map(part=>({part,body:replyWords(part)})).filter(c=>c.body);
+  const list=clauses.some(({body})=>shopping.test(body));
+  if(!list&&!clauses.some(({part,body})=>payment.test(body)&&amount.test(part)||
+    shoppingUpdate.test(body)||removeTicket.test(body)||schedule.test(body))){
+    // Other commands already pass through draftReply. Check for a separate
+    // short answer before letting a command hide it in either order.
+    if(clauses.length>1&&clauses.some(({body})=>independent.test(body)||lookup.test(body))&&
+      clauses.some(({part})=>reviseFlight(fields,part,names)))return 'reject';
+    return;
+  }
   if(objection.test(words))return 'reject';
   let possibleApproval=approval.test(words)||version.test(words)||seller.test(words)||cancellationAssent.test(words);
-  for(const part of text.split(/[!?;]|[.,](?!\d)/u)){
-    let clause=replyWords(part);
-    if(!clause)continue;
-    const scheduled=schedule.test(clause);
-    if(scheduled)clause=replyWords(part.replace(/(?<!\d)\d{1,2}:\d\d(?!\d)/gu,' '))
-      .replace(/(?<!\p{L})(?:завтра|послезавтра)(?!\p{L})/gu,'');
-    if(constraint.test(clause)||/(?:^| )на \d/u.test(clause))return 'reject';
+  for(const {part,body} of clauses){
+    const scheduled=schedule.test(body);
+    // A named event owns its date, clock time and relative shift. Keep
+    // checking explicit flight fields and every other clause independently.
+    let clause=scheduled?body.replace(/(?<!\p{L})на день(?!\p{L})/gu,''):body;
+    if(!scheduled&&(constraint.test(clause)||/(?:^| )на \d/u.test(clause)))return 'reject';
     if(shoppingUpdate.test(clause)){
       clause=clause.replace(shoppingUpdate,'');
       if(flightSubject.test(clause)||modifier.test(clause)&&!/^\d+ /u.test(clause))return 'reject';
     }
     if(payment.test(clause)&&amount.test(part)){
       clause=clause.replace(/(?<!\p{L})билет(?:а|ы|ов)?(?!\p{L})/gu,'').replace(/(?<!\p{L})только (?=\d)/u,'');
-    }else{
+    }else if(!scheduled){
       // A short answer like "на двоих" can itself be an edit. Only
       // veto a mixed turn here, never apply part of one.
       if(dateHint.test(clause)||reviseFlight(fields,clause,names))return 'reject';

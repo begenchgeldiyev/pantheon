@@ -7,20 +7,21 @@ async function fixture(offerWalk=true){
   const access={...settings,epoch:1,verified:true,membershipPaused:false,ownerPaused:false,calendarEnabled:true};
   const start=Date.parse('2035-02-15T18:00:00+07:00')/1000,end=start+3600;
   const walk={title:'Прогулка',kind:'other',start,end,zone:'Asia/Tomsk',reminder:{offset:3600}};
+  const cinema={title:'Кино',kind:'cinema',start,end,zone:walk.zone};
   const shifted={...walk,start:start+1800,end:end+1800};
   const writes:Command[]=[],queries:string[]=[];
-  const bridge=new Bridge(async({action,command})=>{
+  const bridge=new Bridge(async({action,command,ref})=>{
     if(action==='setup'||action==='grant')return access;
     if(action==='resolve')return {...access,topic:'general',open:true,current:true};
     if(action==='admit'||action==='submit'||action==='settle')return true;
     if(action==='claim')return 'claimed';
-    if(action==='event')return {...walk,topic:'general',revision:1};
+    if(action==='event')return {...(ref==='cinema'?cinema:walk),topic:'general',revision:1};
     if(action!=='invoke')throw Error(String(action));
     const cmd=command as Command;
     if(cmd.op==='reminder.list')return {status:'ok',data:{items:[]}};
     writes.push(cmd);
     if(cmd.op==='calendar.create'&&writes.length===1)return {status:'clarify',data:{start,end:end+86400,busy:[[start,start+1800]]}};
-    return {status:'ok',data:{ref:'walk',revision:1}};
+    return {status:'ok',data:{ref:cmd.args.ref??'walk',revision:1}};
   },undefined,{'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],'сочи':['city_aer','Сочи']});
   await bridge.setup(settings);
   let id=10;
@@ -43,7 +44,7 @@ async function fixture(offerWalk=true){
     const request=await admit('Запланируй прогулку завтра с 18:00 до 19:00 и напомни здесь за час');
     expect((await bridge.plan(request,'calendar.create',walk,io)).status).toBe('clarify');
   }
-  return {bridge,admit,search,confirm,io,walk,shifted,code,writes,queries};
+  return {bridge,admit,search,confirm,io,walk,cinema,shifted,code,writes,queries};
 }
 
 test.each(['Точно отменяем','Да, отменяем'])('only the proposed calendar cancellation can use “%s”',async text=>{
@@ -80,6 +81,35 @@ test('a calendar cancellation cannot mask a flight cancellation in the same turn
   expect(bridge.flight(mixed)?.clarify).toBe('Поиск отменён.');
   await search(await admit(code));
   expect(queries).toEqual([]);
+});
+
+test.each([
+  'Трое взрослых. Отмени прогулку','Отмени прогулку. Трое взрослых',
+  'С багажом. Перенеси кино на час позже','Перенеси кино на час позже. С багажом',
+])('mixed flight edit blocks writes and revokes pending and repeated approval: %s',async text=>{
+  const {bridge,admit,search,code,writes,queries}=await fixture(false);
+  const pending=await admit(code);
+  const mixed=await admit(text);
+  const expense=await bridge.invoke(mixed,'budget.add',{purpose:'чай',amount:'5000',date:'2026-12-24',
+    currency:'RUB',category:'еда',completed:true,payer:'11'});
+  await search(mixed);
+  expect(bridge.allowed(mixed,'calendar.cancel')).toBe(false);
+  expect(bridge.allowed(mixed,'calendar.move')).toBe(false);
+  await search(pending);
+  await search(await admit(code));
+  expect(queries).toEqual([]);
+  expect(writes).toEqual([]);
+  expect(expense.status).toBe('denied');
+});
+
+test.each([11,22])('participant %i can move the cinema event without changing the flight code',async actor=>{
+  const {bridge,admit,search,io,cinema,code,writes,queries}=await fixture(false);
+  const move=await admit('Перенеси кино на час позже',actor);
+  const args={ref:'cinema',revision:1,start:cinema.start+3600,end:cinema.end+3600,zone:cinema.zone};
+  expect((await bridge.plan(move,'calendar.move',args,io)).status).toBe('ok');
+  expect(writes.map(c=>[c.op,c.args.ref,c.args.start])).toEqual([['calendar.move','cinema',args.start]]);
+  await search(await admit(code));
+  expect(queries).toEqual(['авиабилеты Казань Сочи Альфа-Тревел 2027-05-18 взрослых: 2 эконом без багажа']);
 });
 
 test('calendar assent while a flight is pending can only confirm the offered slot',async()=>{

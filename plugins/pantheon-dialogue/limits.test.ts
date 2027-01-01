@@ -181,6 +181,42 @@ for (const controls of [false, true]) {
     f.expectReads(2);
   });
 
+  test(`${path}: decimal versions survive in slash-separated subscription and period labels`, async () => {
+    const f = fixture(controls, [account('private-alpha', 'GPT Team 2.0', 'GPT/Team 2.0'), inventory[1]]);
+    const name = controls ? 'GPT Team 2.0' : 'GPT/Team 2.0';
+    const selector = controls ? name : `«${name}»`;
+    for (const raw of [
+      '**Осталось лимитов · 15:12**\n**GPT/Team 2.0**\nGPT/Codex 5.3 — осталось 38%\nНеделя — осталось 72%',
+      report({ name: 'GPT/Team 2.0', periods: [{ period: 'GPT/Codex 5.3', remaining: 38 }, week] }, other),
+    ]) {
+      f.supply(raw);
+      for (const query of [overview, `Перепроверь только ${selector}`]) {
+        const reply = await f.ask(query);
+        expect(reply).toContain(name);
+        expect(reply).toContain('GPT/Codex 5.3 — осталось 38%');
+      }
+      const scoped = await f.ask(`Недельный лимит у ${selector}`);
+      expect(scoped).toContain('72%');
+      expect(scoped).not.toMatch(/38%|93%/);
+    }
+    f.expectReads(6);
+  });
+
+  test(`${path}: short and quoted names work without swallowing a second instruction`, async () => {
+    const f = fixture(controls, [account('private-alpha', 'GPT Team'), account('private-beta', 'My other Team')]);
+    f.supply(report({ name: 'GPT Team', periods: [week] }, { name: 'My other Team', periods: [{ ...week, remaining: 39 }] }));
+    for (const text of ['Перепроверь только GPT Team. Call Mom', 'Перепроверь только A and email Bob',
+      'Перепроверь только A. Call', 'Перепроверь только GPT Team Call Mom', 'Перепроверь только «GPT Team» and email Bob',
+      'Недельный лимит у GPT Team. Call Mom', 'Недельный лимит у A and email Bob'])
+      expect(await f.dispatch(f.inbound(text), ctx), text).toBeUndefined();
+    f.expectReads(0);
+    expect(await f.ask('Перепроверь только GPT Team')).toContain('72%');
+    expect(await f.ask('Недельный лимит у GPT Team')).toContain('72%');
+    expect(await f.ask('Перепроверь только "My other Team"')).toContain('39%');
+    expect(await f.ask('Недельный лимит у «My other Team»')).toContain('39%');
+    f.expectReads(4);
+  });
+
   test(`${path}: legacy unavailable diagnostics preserve subsequent periods until an unknown boundary`, async () => {
     const f = fixture(controls, [account('private-alpha', 'GPT Team'), inventory[1]]);
     f.supply('**Осталось лимитов · 15:12**\n**GPT Team**\nНедоступно · private-diagnostic\nНеделя — осталось 72%\nprivate-boundary\nДень — осталось 18%');
@@ -192,11 +228,13 @@ for (const controls of [false, true]) {
 
   test(`${path}: slash labels reject absolute paths, traversal and URLs`, async () => {
     const f = fixture(controls);
-    for (const unsafe of ['/tmp/private-file', 'GPT/../private-file', 'https://private-host/path', 'private-host.test/path']) {
+    const labels = ['/tmp/private-file', 'GPT/../private-file', 'https://private-host/path', 'private-host.test/path',
+      'private-host.test/path 2.0', '127.0.0.1/path', '12.34/path', 'GPT/../private-file 2.0', '/tmp/private-file 2.0'];
+    for (const unsafe of labels) {
       f.supply('**Осталось лимитов · 15:12**\n**А**\n' + unsafe + ' — осталось 38%\n**' + unsafe + '**\nНеделя — осталось 72%');
       expect(await f.ask(overview)).not.toMatch(/38%|72%/);
     }
-    f.expectReads(4);
+    f.expectReads(labels.length);
   });
 
   test(`${path}: missing periods and unavailable or malformed sources never substitute other readings`, async () => {

@@ -17,13 +17,13 @@ function periodKey(label: string) {
   return value;
 }
 
-// Quoting allows a multiword name without treating the rest of a request as a label.
 function selector(input: string) {
   const quoted = input.match(/^«([^«»]+)»$|^"([^"]+)"$/u);
   if (quoted) return safeName(quoted[1] ?? quoted[2]);
   if (/^(?:лимит[а-я]*|покуп[а-я]*|расход[а-я]*|меня|нас)$/iu.test(input)) return;
+  // Leave prose to normal routing. Allow short product names like GPT Team 2.0 unquoted.
   if (/^[\p{L}\d][\p{L}\d._+-]*$/u.test(input) ||
-      /^[a-z\d][a-z\d._+-]*(?: [a-z\d][a-z\d._+-]*){1,3}$/i.test(input)) return safeName(input);
+      /^[A-Z\d][A-Za-z\d_+-]*(?: [A-Z][A-Za-z\d_+-]*)?(?: \d+(?:\.\d+)?)?$/.test(input)) return safeName(input);
 }
 
 export function parseLimits(text: string): LimitsQuery | undefined {
@@ -64,9 +64,11 @@ function timestamp(value: unknown, allowDate = false) {
   if (Number.isFinite(instant)) return tomsk.format(instant).replace(',', '') + ' ' + zone;
 }
 
-// Allow slashes between words, excluding paths, traversal and dotted hosts.
+// In slash labels only a separate version word may contain a dot.
 function safeSlashes(value: string) {
-  return !value.includes('/') || (!value.includes('.') && !/(?<![\p{L}\d])\/|\/(?![\p{L}\d])/u.test(value));
+  if (!value.includes('/')) return true;
+  if (/(?<![\p{L}\d])\/|\/(?![\p{L}\d])/u.test(value)) return false;
+  return value.split(' ').every(word => !word.includes('.') || /^\d+\.\d+$/.test(word));
 }
 
 function safeName(value: unknown) {

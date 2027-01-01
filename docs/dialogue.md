@@ -377,8 +377,10 @@ unavailable in shared chats. Try three separate messages outside note capture.
 3. «Цифра выглядит неверно, перепроверь только А» requests another report
    and shows only А. A helper invocation alone cannot confirm a fresh reading.
 
-For Russian display names with several words, use quotation marks in either
-follow-up, as in `Перепроверь только «Мой план»`.
+In either follow-up, two capitalized Latin words and an optional version
+can go unquoted, as in `GPT Team` or `GPT Team 2.0`. Quote other multiword
+names, as in `Перепроверь только «Мой план»`. Without profile controls,
+quote slash-separated names too, as in `Недельный лимит у «GPT/Team 2.0»`.
 
 Each accepted request runs the operator's fixed `~/bin/ai-limits` once with
 `LIMITS_TZ=Asia/Tomsk`, no arguments, a 15-second timeout and a 16,384-byte

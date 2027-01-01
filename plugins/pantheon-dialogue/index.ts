@@ -113,7 +113,9 @@ export class Dialogue {
     const key = owner + ':' + event.messageId;
     if (this.recent.has(key)) return { handled: true };
     const command = event.content.trim().toLowerCase();
-    if (!this.notes?.accepts(command)) {
+    // The first message after expiry still belongs to Notes for its one-time notice.
+    const forNotes = this.notes?.accepts(command);
+    if (!forNotes) {
       const source = event[origin];
       const trusted = source && source.account === this.account && source.session === route &&
         String(source.message?.message_id) === event.messageId;
@@ -135,8 +137,8 @@ export class Dialogue {
         return text && current() ? { handled: true, text } : { handled: true };
       }
     }
-    const quota = this.notes?.collecting() ? undefined : parseLimits(event.content);
-    if (!quota && !this.notes?.accepts(command)) return;
+    const quota = forNotes ? undefined : parseLimits(event.content);
+    if (!quota && !forNotes) return;
     this.remember(key);
     const text = quota
       ? await answerLimits(quota, this.read)

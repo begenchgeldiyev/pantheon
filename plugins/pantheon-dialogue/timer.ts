@@ -78,10 +78,11 @@ export function hasTimerMarker(source: Origin, owner: string) {
   const { chat, from } = source.message;
   if (chat?.type !== 'private' || String(chat.id) !== owner || String(from?.id) !== owner || from?.is_bot) return false;
   try {
-    checkMarker(lstatSync(markerPath(homedir(), source, owner, false)));
+    // Any entry at this identity blocks replay, even a damaged marker or dangling symlink.
+    lstatSync(markerPath(homedir(), source, owner, false));
     return true;
   } catch {
-    // Only a valid marker suppresses unrelated input. New timers still require an exclusive write.
+    // Storage failure must not silence unrelated input. New timers still require an exclusive write.
     return false;
   }
 }
@@ -114,6 +115,10 @@ function confirmed(stdout: string, name: string, owner: string, deadline: number
   if (!result || typeof result !== 'object' || result.error || result.warning || result.updated || result.ok === false) return false;
   const wrapped = 'job' in result;
   if (wrapped ? result.created !== true : 'created' in result) return false;
+  if ('deliveryPreview' in result && !isDeepStrictEqual(result.deliveryPreview, {
+    label: `announce -> telegram:${owner}`,
+    detail: 'commits to the destination conversation; sends one external notification',
+  })) return false;
   const job = wrapped ? result.job : result;
   return typeof job?.id === 'string' && /^\S+$/.test(job.id) && job.name === 'main--' + name &&
     job.agentId === 'main' && job.enabled === true && job.deleteAfterRun === true && !job.reauthorizationRequired &&

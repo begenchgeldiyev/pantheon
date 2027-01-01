@@ -198,6 +198,28 @@ test('mismatched or incomplete native jobs never confirm or retry', async () => 
   expect(calls()).toHaveLength(id);
 }, 30000);
 
+test.each(['raw', 'wrapped'])('a present delivery preview must resolve the owner announcement (%s job)', async shape => {
+  const result = shape === 'wrapped' ? { created: true, job } : job;
+  const preview = {
+    label: 'announce -> telegram:123',
+    detail: 'commits to the destination conversation; sends one external notification',
+  };
+  reply({ ...result, deliveryPreview: preview });
+  let id = 1;
+  expect(await run(id)).toBe(success);
+  for (const deliveryPreview of [
+    { ...preview, label: 'announce -> telegram:321' },
+    { ...preview, detail: 'delivery preview unavailable: private diagnostic' },
+    { ...preview, detail: 'Target unresolved. Configure a channel and delivery target, or use delivery:{mode:"none"} for no automatic delivery.' },
+    { ...preview, failed: true }, { label: preview.label }, null, 'invalid',
+  ]) {
+    reply({ ...result, deliveryPreview });
+    expect(await run(++id)).toBe(uncertain);
+    expect(await run(id)).toBeUndefined();
+  }
+  expect(calls()).toHaveLength(id);
+});
+
 test('only an unambiguous creation result on a clean exit confirms a timer', async () => {
   let id = 0;
   for (const result of ['private text', 'null', {}, [], { job }, { created: false, job }, { created: true },

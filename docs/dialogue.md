@@ -395,18 +395,23 @@ plugin reports elapsed time immediately without starting another minute.
 It never substitutes processing time for a missing or invalid date. A short
 confirmation in Asia/Tomsk means the scheduler returned a matching job for
 Hermes, the deadline, the fixed command and the owner's Telegram destination.
-It proves neither execution nor delivery.
+If the scheduler includes a delivery preview, it must also confirm a Telegram
+announcement to that owner with one external notification. An unavailable or
+conflicting preview leaves the result uncertain. Confirmation proves neither
+execution nor delivery.
 
 Keep `~/.local/state/pantheon/timers/` on durable storage, owned by the gateway
 user with mode 0700. Before invoking the wrapper the plugin exclusively creates
 an empty mode-0600 file keyed by account, owner and Telegram message ID.
-The same marker records a standalone timer request captured as a note, without
-storing the fragment or scheduling a job. It survives cancellation, draft
-expiry and restart. The plugin checks the original identity before interpreting
-any shortcut, so a replay with a missing or changed transcript is consumed
-silently. Ordinary messages and other notes create no timer state. If marker
-storage is unavailable, note capture continues without durable replay protection
-and new timers cannot launch. A crash
+During note capture the plugin reserves the same identity for standalone text
+timer requests and every eligible standalone voice fragment, even when its
+transcript is missing. The marker stores no text or audio and schedules no job.
+Ordinary messages outside capture and unrelated text notes create no timer state.
+Markers survive cancellation, draft expiry and restart. Before interpreting
+any shortcut, the plugin silently consumes a replay if the matching entry
+exists in the validated private directory, even if the entry is damaged or
+the transcript has changed. If marker storage is unavailable, note capture
+continues without durable replay protection and new timers cannot launch. A crash
 between recording intent and submission can leave no job. A timeout or
 unverifiable result can also leave a scheduled job. Check the scheduler's job list and run history
 privately before deciding on any new request. Never delete the record to

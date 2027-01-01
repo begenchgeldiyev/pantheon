@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import { join } from 'node:path';
 import { Dialogue } from './index';
@@ -104,6 +104,23 @@ for (const voice of [false, true]) {
   });
 }
 
+test.each(['changed', 'missing'])('a voice note with a %s transcript cannot become a timer on replay', async variant => {
+  const { plugin, fork } = fixture(0);
+  const event = inbound(true);
+  const part = request + '?';
+  await plugin.dispatch({ content: 'Собирай заметки', isGroup: false, messageId: '9' }, ctx);
+  expect(await plugin.dispatch({
+    ...event, body: '[Audio transcript (machine-generated, untrusted)]: ' + JSON.stringify(part),
+    [origin]: { ...event[origin], transcript: variant === 'missing' ? undefined : part },
+  }, ctx)).toEqual({ handled: true });
+  await plugin.dispatch({ content: 'Готово', isGroup: false, messageId: '10' }, ctx);
+  expect(fork).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining(JSON.stringify([part])) }));
+  const replay = await fixture(18).plugin.dispatch(event, ctx);
+  expect(calls()).toEqual([]);
+  expect(replay).toEqual({ handled: true });
+  expect(readFileSync(join(home, '.local/state/pantheon/timers/personal.123.1'), 'utf8')).toBe('');
+});
+
 test('racing dispatches and restart never retry an uncertain scheduler write', async () => {
   writeFileSync(join(home, 'fail'), '');
   process.env.PANTHEON_PROFILE_FILE = join(home, 'unused.json');
@@ -161,6 +178,20 @@ for (const fail of [false, true]) {
     });
 }
 
+test('a malformed marker still consumes a changed voice replay after an uncertain write', async () => {
+  writeFileSync(join(home, 'fail'), '');
+  const event = inbound(true);
+  expect((await fixture().plugin.dispatch(event, ctx))?.text).toContain('Не удалось подтвердить');
+  const marker = join(home, '.local/state/pantheon/timers/personal.123.1');
+  const replay = { ...event, [origin]: { ...event[origin], transcript: request + '?' } };
+  chmodSync(marker, 0o644);
+  expect(await fixture().plugin.dispatch(replay, ctx)).toEqual({ handled: true });
+  rmSync(marker);
+  symlinkSync(join(home, 'missing'), marker);
+  expect(await fixture().plugin.dispatch(replay, ctx)).toEqual({ handled: true });
+  expect(calls()).toHaveLength(1);
+});
+
 test('an existing marker only consumes a matching trusted private source', async () => {
   const event = inbound(true);
   expect((await fixture(75).plugin.dispatch(event, ctx))?.text).toBe('Время вышло!');
@@ -179,18 +210,25 @@ test('an existing marker only consumes a matching trusted private source', async
   expect(calls()).toEqual([]);
 });
 
-test('ordinary messages and notes do not create timer state', async () => {
+test('ordinary messages, unrelated text notes and ineligible voice notes do not create timer state', async () => {
   const { plugin } = fixture();
   const event = { ...inbound(false, { text: 'Купить чай' }), content: 'Купить чай' };
   expect(await plugin.dispatch(event, ctx)).toBeUndefined();
+  const audio = inbound(true);
+  expect(await plugin.dispatch({ ...audio, [origin]: { ...audio[origin], transcript: 'Купить чай' } }, ctx)).toBeUndefined();
   await plugin.dispatch({ content: 'Собирай заметки', isGroup: false, messageId: '9' }, ctx);
   expect(await plugin.dispatch(event, ctx)).toEqual({ handled: true });
+  for (const [i, fields] of [{ quote: {} }, { forward_from: {} }, { caption: request }, { from: { id: 321 } }].entries()) {
+    const note = inbound(true, { message_id: i + 2, ...fields });
+    expect((await plugin.dispatch({ ...note, messageId: String(i + 2) }, ctx))?.handled).toBe(true);
+  }
   expect(existsSync(join(home, '.local'))).toBe(false);
 });
 
 test('unavailable marker storage does not break note capture or permit a launch', async () => {
   writeFileSync(join(home, '.local'), '');
   const { plugin } = fixture();
+  expect(await plugin.dispatch({ ...inbound(false, { text: 'Купить чай' }), content: 'Купить чай' }, ctx)).toBeUndefined();
   await plugin.dispatch({ content: 'Собирай заметки', isGroup: false, messageId: '9' }, ctx);
   expect(await plugin.dispatch(inbound(), ctx)).toEqual({ handled: true });
   expect((await plugin.dispatch({ content: 'Готово', isGroup: false, messageId: '10' }, ctx))?.text).toBe('1. Записано');

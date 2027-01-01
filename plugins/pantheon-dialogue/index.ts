@@ -23,11 +23,10 @@ type Context = { senderId?: string; sessionKey?: string; messageId?: string; acc
 type Message = Context & { content: string; channel?: string; isGroup?: boolean; body?: string; [origin]?:Origin };
 type PortfolioEntry = { enabled?: boolean; config?: Record<string, unknown> };
 
-function timerRequest(message: Origin['message'], raw: string) {
-  if (message.message_id <= 0 || message.is_topic_message || message.direct_messages_topic ||
-      Object.keys(message).some(key => key.startsWith('forward_')) ||
-      (Array.isArray(message.entities) && message.entities.some(e => ['blockquote', 'expandable_blockquote'].includes(e.type)))) return;
-  return timerSeconds(raw);
+function standaloneTimerSource(message: Origin['message']) {
+  return message.message_id > 0 && !message.is_topic_message && !message.direct_messages_topic &&
+    !Object.keys(message).some(key => key.startsWith('forward_')) &&
+    !(Array.isArray(message.entities) && message.entities.some(e => ['blockquote', 'expandable_blockquote'].includes(e.type)));
 }
 
 // The portfolio webhook replaces private questions before any dispatch hook runs.
@@ -151,9 +150,12 @@ export class Dialogue {
     if (trusted && hasTimerMarker(source, owner)) return { handled: true };
     const command = event.content.trim().toLowerCase();
     const raw = trusted && originalCommand(source.message, owner, source.transcript);
-    const seconds = trusted && typeof raw === 'string' ? timerRequest(source.message, raw) : undefined;
+    const standalone = trusted && standaloneTimerSource(source.message);
+    const seconds = standalone && typeof raw === 'string' ? timerSeconds(raw) : undefined;
     if (this.notes?.accepts(command)) {
-      if (trusted && seconds !== undefined) {
+      // Check the voice envelope even without a transcript. The placeholder is never parsed as a command.
+      const voiceNote = standalone && source.message.voice && originalCommand(source.message, owner, 'voice');
+      if (trusted && (voiceNote || seconds !== undefined)) {
         // The draft is transient, but replay must never turn a fragment into a command.
         try { if (!reserveTimer(source, owner)) return { handled: true }; }
         catch { /* Keep capturing notes even if timer storage is unavailable. */ }

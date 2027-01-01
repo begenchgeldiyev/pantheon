@@ -169,6 +169,31 @@ for (const controls of [false, true]) {
     f.expectReads(3);
   });
 
+  test(`${path}: a broken legacy clock preserves the percentage and following period`, async () => {
+    const f = fixture(controls);
+    f.supply('**Осталось лимитов · 16:00**\n**А**\nДень — осталось 50% · сброс в --:--\nНеделя — осталось 72% · сброс в 01:23');
+    const reply = await f.ask(overview);
+    expect(reply).toMatch(/День — осталось 50%.*время сброса неизвестно/);
+    expect(reply).toMatch(/Неделя — осталось 72%.*01:23 Asia\/Tomsk/);
+    expect(reply).not.toContain('--:--');
+    expect(await f.ask(weekly)).toContain('01:23');
+    f.expectReads(2);
+  });
+
+  test(`${path}: legacy resets reject impossible dates and times but allow leap day without a year`, async () => {
+    const f = fixture(controls);
+    f.supply(['**Осталось лимитов · 16:00**', '**А**', 'День — осталось 50% · сброс чт 31 фев',
+      'Месяц — осталось 36% · сброс пт 12 абв', '5 часов — осталось 14% · сброс в 24:00',
+      'Неделя — осталось 72% · сброс чт 29 фев'].join('\n'));
+    const reply = await f.ask(recheck);
+    expect(reply).toMatch(/50%.*время сброса неизвестно/);
+    expect(reply).toMatch(/36%.*время сброса неизвестно/);
+    expect(reply).toMatch(/14%.*время сброса неизвестно/);
+    expect(reply).not.toMatch(/31 фев|абв|24:00/);
+    expect(reply).toMatch(/72%.*сброс чт 29 фев.*точного времени нет/);
+    f.expectReads(1);
+  });
+
   for (const [format, size] of [['legacy', 11], ['JSON', 9]] as const) {
     test(`${path}: a large ${format} overview keeps every plan, reading and reset count`, async () => {
       const rows = Array.from({ length: size }, (_, i) => account(`private-${i}`, `Plan ${i + 1}`));
@@ -302,6 +327,32 @@ for (const controls of [false, true]) {
     f.expectReads(5);
   });
 
+  test(`${path}: legacy reset counts survive missing quota blocks only in the overview`, async () => {
+    const label = controls ? 'Provider Beta' : 'Бета';
+    const f = fixture(controls, [inventory[0], account('private-beta', 'Бета', label), account('private-hidden', 'Скрытая')]);
+    const prefix = '**Осталось лимитов · 16:00**\n**А**\nНеделя — осталось 72%\n**Сбросы**\nА — 2\n';
+    f.supply(prefix + label + ' — 9' + (controls ? '\nСкрытая — 83' : ''));
+    const full = await f.ask(overview);
+    expect(full).toContain('А — 2');
+    expect(full).toContain('Бета — 9');
+    expect(full).toMatch(/^Бета\s+недоступно/im);
+    expect(full).not.toMatch(/Provider Beta|Скрытая|— 83/);
+    for (const query of [weekly, recheck]) {
+      const reply = await f.ask(query);
+      expect(reply).toContain('72%');
+      expect(reply).not.toMatch(/Сбросы|— [29]\b|Provider Beta|Бета/);
+    }
+    const beta = await f.ask('Перепроверь только Бета');
+    expect(beta).toMatch(unavailable);
+    expect(beta).not.toMatch(/Сбросы|— [29]\b|Provider Beta|72%/);
+    f.supply(prefix + `${label} — 9\n${label.toLowerCase()} — 47\n/tmp/private-file — 65\nBroken — 123456`);
+    const duplicate = await f.ask(overview);
+    expect(duplicate).toContain('А — 2');
+    expect(duplicate).not.toMatch(/— (9|47|65)|Broken|123456/);
+    if (!controls) expect(duplicate).not.toMatch(/Бета/i);
+    f.expectReads(5);
+  });
+
   test(`${path}: duplicate helper blocks cannot supply a reading or reset count`, async () => {
     const f = fixture(controls);
     for (const raw of [
@@ -396,6 +447,24 @@ test('profile controls keep a removed tracked name in ambiguity checks', async (
   for (const reply of [full, ...scoped])
     expect(reply).not.toMatch(/\d+%|\d\d:\d\d|— (67|54)|First|Second/);
   f.expectReads(4);
+});
+
+test('profile controls keep a missing tracked connection’s shared helper label ambiguous', async () => {
+  const first = account('private-alpha', 'А', 'Team');
+  const f = fixture(true, [first, account('private-beta', 'Бета', 'Team')]);
+  f.supply(report({ name: 'Team', periods: [{ ...week, remaining: 87, source: 'cached' }], resets: 9 }));
+  const initial = await f.ask(overview);
+  writeFileSync(join(home, 'connections.json'), JSON.stringify([first]), { mode: 0o600 });
+  const full = await f.ask(overview);
+  expect(full).toContain('Бета · подключение недоступно');
+  const scoped = [await f.ask(weekly), await f.ask(recheck)];
+  for (const reply of scoped) expect(reply).not.toContain('Бета');
+  f.supply('**Осталось лимитов · 16:00**\n**Сбросы**\nTeam — 9');
+  for (const reply of [initial, full, ...scoped, await f.ask(overview)]) {
+    expect(reply).toMatch(unavailable);
+    expect(reply).not.toMatch(/Team|87%|02:45|23:45|— 9/);
+  }
+  f.expectReads(5);
 });
 
 for (const failure of ['nonzero exit', 'malformed report']) {

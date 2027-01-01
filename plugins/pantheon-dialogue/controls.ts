@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import { answerLimits, parseLimits, type LimitsQuery } from './limits.ts';
+import { answerLimits, parseLimits, quotaLabel, type LimitsQuery } from './limits.ts';
 
 const agents = { zeus:'Зевс', main:'Гермес', seneca:'Сенека' };
 type Agent = keyof typeof agents;
@@ -31,6 +31,7 @@ type Decision = { id:string; generation:string; prompt:string; expires:number; s
 type State = { version:1; revision:number; profiles:Record<Agent,Profile>; blocked?:boolean; switching?:boolean;
   shared?:{mode:'common'|'individual';primary:Profile;reserves:Profile[];paused:boolean;calendarEnabled:boolean};
   labels?:Record<string,string>;
+  quotaLabels?:Record<string,string>;
   removing?:Pick<Profile,'connectionId'|'generation'>;
   tracking:Record<string,'tracked'|'hidden'|'stopped'|'ignored'>; pending:Record<string,Decision>; seen:string[] };
 type Adapter = (op:'verify'|'remove', subject:Partial<Profile>)=>Promise<boolean>;
@@ -90,8 +91,15 @@ function missingTracked(s:State,rows:Connection[]) {
   return Object.keys(s.tracking).filter(id=>s.tracking[id]==='tracked' && !present.has(id));
 }
 
+function rememberQuotaLabel(s:State,row:Connection) {
+  // The display name already covers default labels and older profile files.
+  const label=quotaLabel(row);
+  if(s.tracking[row.id]==='tracked' && label && label!==row.name) (s.quotaLabels??={})[row.id]=label;
+  else delete s.quotaLabels?.[row.id];
+}
+
 function connectionNotices(s:State,rows:Connection[]) {
-  const lines=missingTracked(s,rows).map(id=>`${s.labels?.[id]??id} · подключение недоступно`);
+  const lines=missingTracked(s,rows).map(id=>`${s.labels?.[id]??'Подписка'} · подключение недоступно`);
   for(const r of rows) if(!s.tracking[r.id]) lines.push(`Новое подключение: «Отслеживай ${r.name}» или «Игнорируй ${r.name}».`);
   return lines;
 }
@@ -102,10 +110,13 @@ function report(s:State,rows:Connection[],query:LimitsQuery,read:()=>Promise<str
     name,quotaName,active:query.kind==='all' && usage(s,id).length>0,
     tracked:s.tracking[id]==='tracked' && (!scope || scope.has(id)),
   }));
-  const missingNames=missingTracked(s,rows).map(id=>s.labels?.[id]).filter(name=>typeof name==='string');
+  for(const id of missingTracked(s,rows)) {
+    const name=s.labels?.[id];
+    if(typeof name==='string')inventory.push({name,quotaName:s.quotaLabels?.[id],active:false,tracked:false});
+  }
   const frame=scope ? {heading:'Гестия · лимиты подключений целиком'}
     : query.kind==='all' ? {notices:connectionNotices(s,rows)} : {};
-  return answerLimits(query,read,inventory,missingNames,frame);
+  return answerLimits(query,read,inventory,frame);
 }
 
 const normalize = (text:string) => text.trim().replace(/[.!?]+$/,'').replace(/\s+/g,' ');
@@ -221,7 +232,10 @@ export class Controls {
       const rows=validate(this.inventory());
       s.tracking??=Object.fromEntries(rows.filter(r=>initial.includes(r.name)).map(r=>[r.id,'tracked']));
       s.labels??={};
-      for (const row of rows) s.labels[row.id]=row.name;
+      for (const row of rows) {
+        s.labels[row.id]=row.name;
+        rememberQuotaLabel(s,row);
+      }
       s.seen??=[]; s.pending??={};
       for (const [key,value] of Object.entries(s.pending)) if(value.expires<=Date.now())delete s.pending[key];
       return await fn(s,rows);
@@ -298,6 +312,7 @@ export class Controls {
       if(op==='track') s.tracking[row.id]='tracked';
       else if(op==='stop') s.tracking[row.id]='stopped';
       else if(s.tracking[row.id]!=='stopped') s.tracking[row.id]=op==='ignore'?'ignored':'hidden';
+      rememberQuotaLabel(s,row);
       publish(this.file,s);
       if(op!=='stop')return `${row.name}: ${op==='track'?'в лимитах':'скрыта из лимитов'}.`;
       const nonce=token();

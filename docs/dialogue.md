@@ -392,6 +392,14 @@ Each accepted request runs the operator's fixed `~/bin/ai-limits` once with
 output limit. The plugin filters the aggregate locally. No message text
 goes to a shell or to the helper. Ambiguous names, duplicate report blocks,
 missing periods and helper failures leave the affected readings unconfirmed.
+The overview can still show a unique reset count when the quota is unavailable.
+An invalid legacy reset leaves the percentage and other periods intact.
+
+Profile controls remember a tracked connection's last display name and any
+distinct helper label in the private profile file. Both names still count
+when checking for ambiguity while the connection is missing. Older files
+with only a display name use it as the helper label until the connection
+appears again.
 Keep credentials and connection details out of report labels and diagnostics.
 
 The helper can return the existing Russian report or a version 1 JSON object

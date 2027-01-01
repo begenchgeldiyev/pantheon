@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 import json
+import re
 from zoneinfo import ZoneInfo
 
 ZONE = ZoneInfo('Asia/Tomsk')
@@ -66,10 +67,35 @@ def _record(request, row):
         raise ValueError
     if not all(isinstance(v, str) and v.strip() for v in row.values()):
         raise ValueError
+    # fromisoformat normalizes overflowing offset minutes and seconds.
+    if not re.search(r'(?:Z|[+-]\d\d(?::?[0-5]\d){0,2}(?:[.,]\d+)?)\Z', row['at']):
+        raise ValueError
     at = datetime.fromisoformat(row['at'])
     if at.utcoffset() is None or not request.start <= at < request.end:
         raise ValueError
     return _units(_json(row))
+
+
+def _pack(header, rows, total):
+    overhead = _units(_json(dict(header, part=1, parts=total, records=[])))
+    if overhead >= LIMIT:
+        raise ValueError('binding too large')
+    groups, oversized = [], []
+    remaining = 0
+    for row, size in rows:
+        if size + 1 >= remaining:  # Comma between records.
+            index = len(groups) + 1
+            capacity = LIMIT - overhead - (len(str(index)) - 1)
+            if size >= capacity:
+                oversized.append(row['id'])
+                continue
+            groups.append([])
+            remaining = capacity
+        else:
+            remaining -= 1
+        groups[-1].append(row)
+        remaining -= size
+    return groups or [[]], oversized
 
 
 def pages(request, records, *, complete):
@@ -77,34 +103,39 @@ def pages(request, records, *, complete):
 
     Transport each yielded string separately. Never pass a pre-truncated reply here.
     """
-    rows = []
+    rows, identities = [], {}
     for row in records:
         try:
             size = _record(request, row)
         except (ValueError, OverflowError):
             complete = False
             continue
-        rows.append((row.copy(), size))
-
-    # Reserve both index widths before packing. Switching false to true only shrinks JSON.
-    bound = max(1, len(rows))
-    header = dict(request.binding(), part=bound, parts=bound,
-                  count=len({row['id'] for row, _ in rows}),
-                  complete=complete is True, oversized=False)
-    overhead = _units(_json(dict(header, records=[])))
-    if overhead >= LIMIT:
-        raise ValueError('binding too large')
-    groups = [[]]
-    used = overhead
-    for row, size in rows:
-        if overhead + size >= LIMIT:
-            header['oversized'] = True
+        row = row.copy()
+        if identities.get(row['id']) == row:
             continue
-        if used + size + bool(groups[-1]) >= LIMIT:
-            groups.append([])
-            used = overhead
-        used += size + bool(groups[-1])
-        groups[-1].append(row)
+        identities[row['id']] = row
+        rows.append((row, size))
+
+    header = dict(request.binding(), count=len(identities),
+                  complete=complete is True, oversized=False)
+    # Each retry either widens the total by a digit or removes at least one ID.
+    min_parts = 1
+    while True:
+        groups, oversized = _pack(header, rows, min_parts)
+        if len(groups) >= 10 * min_parts:
+            min_parts *= 10
+            continue
+        if not oversized:
+            break
+        # If dropping rows shrinks the total's width, retry after just one
+        # omission. The shorter envelope may fit the other borderline rows.
+        if len(groups) < min_parts:
+            oversized = oversized[:1]
+        # Omit every variant of an oversized ID so a conflict cannot look verified.
+        omitted = set(oversized)
+        rows = [(row, size) for row, size in rows if row['id'] not in omitted]
+        header['oversized'] = True
+        min_parts = 1
     for index, group in enumerate(groups, 1):
         yield _json(dict(header, part=index, parts=len(groups), records=group))
 
@@ -137,7 +168,7 @@ def _decode(request, response):
 
 
 def _collect(request, read):
-    parts, gaps = {}, set()
+    parts, records, gaps = {}, {}, set()
     manifest = None
     try:
         for response in read(request):
@@ -155,8 +186,21 @@ def _collect(request, read):
                 gaps.add('неполный охват недели')
             if page['oversized']:
                 gaps.add('слишком длинная запись')
+            # Even a disputed part can contradict an identity on a usable part.
+            ids = []
+            for row in page['records']:
+                try:
+                    _record(request, row)
+                except (ValueError, OverflowError):
+                    gaps.add('некорректная запись')
+                    continue
+                key = row['id']
+                ids.append(key)
+                if records.setdefault(key, row) != row:
+                    records[key] = None
+                    gaps.add('противоречивые записи')
             index = page['part']
-            if parts.setdefault(index, page) != page:
+            if parts.setdefault(index, (page, ids)) != (page, ids):
                 gaps.add('противоречивые части')
                 parts[index] = None
     except Exception:
@@ -168,21 +212,11 @@ def _collect(request, read):
     total, count = manifest
     if len(parts) != total:
         gaps.add(f'получено частей {len(parts)} из {total}')
-    records = {}
-    for page in parts.values():
-        if page is None:
-            continue
-        for row in page['records']:
-            try:
-                _record(request, row)
-            except (ValueError, OverflowError):
-                gaps.add('некорректная запись')
-                continue
-            key = row['id']
-            if records.setdefault(key, row) != row:
-                records[key] = None
-                gaps.add('противоречивые записи')
-    verified = {k: v for k, v in records.items() if v is not None}
+    verified = {}
+    for part in parts.values():
+        if part is not None:
+            _, ids = part
+            verified.update((key, records[key]) for key in ids if records[key] is not None)
     if len(verified) != count:
         gaps.add(f'подтверждено записей {len(verified)} из {count}')
     return verified, gaps

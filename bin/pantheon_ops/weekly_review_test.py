@@ -1,5 +1,6 @@
 """Isolated synthetic scheduler, producers and transport for the personal review."""
 from datetime import datetime, timedelta
+from itertools import permutations
 import json
 import unittest
 from unittest.mock import Mock
@@ -7,6 +8,7 @@ from unittest.mock import Mock
 from weekly_review import Approval, DENIED, LIMIT, Request, ZONE, pages, review
 
 DUE = datetime(2026, 12, 28, 9, tzinfo=ZONE)
+WEEK = Request('session', 'activity', DUE - timedelta(days=7, hours=9), DUE - timedelta(hours=9))
 APPROVED = Approval('weekly', '0 9 * * 1 Asia/Tomsk', DUE)
 KEY = 'agent:zeus:cron:weekly:run:session'
 ACTIVE = dict(enabled=True, jobId='weekly', schedule=APPROVED.schedule, occurrence=DUE,
@@ -177,6 +179,32 @@ class ReviewTest(unittest.TestCase):
         self.assertIn('противоречивые части', result)
         self.assertNotIn('Прогулка', result)
 
+    def test_conflicting_copies_taint_an_identity_even_on_an_independent_part(self):
+        reply, = producer([FACT, PLAN])(WEEK)
+        first = change(reply, parts=2, records=[FACT])
+        conflict = change(first, records=[dict(FACT, text='Ошибка')])
+        second = change(reply, part=2, parts=2)
+        for order in permutations([first, conflict, second]):
+            with self.subTest(order=order):
+                self.claimed.clear()
+                facts = self.render(activity=lambda request: order).splitlines()[1]
+                self.assertIn('Факты: 1 — Бассейн.', facts)
+                self.assertIn('противоречивые части', facts)
+                self.assertIn('противоречивые записи', facts)
+                self.assertNotIn('Прогулка', facts)
+                self.assertNotIn('Ошибка', facts)
+
+    def test_oversized_conflict_cannot_leave_a_verified_copy(self):
+        long = dict(FACT, text='я' * 5000)
+        for pair in [(FACT, long), (long, FACT)]:
+            with self.subTest(short_first=pair[0] is FACT):
+                self.claimed.clear()
+                facts = self.render(activity=producer([*pair, PLAN])).splitlines()[1]
+                self.assertIn('Факты: 1 — Бассейн.', facts)
+                self.assertIn('слишком длинная запись', facts)
+                self.assertIn('подтверждено записей 1 из 2', facts)
+                self.assertNotIn('Прогулка', facts)
+
     def test_malformed_truncated_or_wrong_binding_is_a_gap(self):
         def broken(request):
             reply, = producer([PLAN])(request)
@@ -256,9 +284,54 @@ class ReviewTest(unittest.TestCase):
         self.assertIn('неполный охват недели', result)
         self.assertNotIn('Ошибка', result)
 
+    def test_invalid_offset_components_rejected_by_both_sides(self):
+        valid = [dict(FACT, at='2026-12-22T05:00:00.123Z'),
+                 dict(PLAN, at='2026-12-22T12:00:00.456+06:30')]
+        invalid = [dict(FACT, id=offset, at='2026-12-22T12:00:00' + offset, text='Ошибка')
+                   for offset in ('+06:99', '+06:60', '-06:60', '+06:30:60', '+24:00')]
+
+        def tampered(request):
+            reply, = producer(valid)(request)
+            return [change(reply, records=valid + invalid)]
+
+        result = self.render(activity=tampered, calendar=producer(valid + invalid))
+        self.assertIn('Факты: 2 — Прогулка, Бассейн. Пробелы: некорректная запись.', result)
+        self.assertIn('Планы календаря: 2 — Прогулка, Бассейн. Пробелы: неполный охват недели.', result)
+
+    def test_packing_uses_actual_part_and_total_widths(self):
+        for total, index, size in [(2, 1, 4095), (2, 1, 4094), (2, 1, 4093),
+                                   (10, 9, 4095), (10, 10, 4095), (100, 99, 4095)]:
+            with self.subTest(total=total, index=index, size=size):
+                rows = [dict(FACT, id=str(i), text='я' * (2200 if total > 2 else 1))
+                        for i in range(max(10, total))]
+                row = rows[index - 1]
+                envelope = dict(WEEK.binding(), part=index, parts=total, count=len(rows),
+                                complete=True, oversized=False, records=[row])
+                row['text'] += 'я' * (size - units(compact(envelope)))
+                replies = list(pages(WEEK, rows, complete=True))
+                self.assertEqual(len(replies), total)
+                self.assertEqual(units(replies[index - 1]), size)
+                self.assertTrue(all(units(raw) < LIMIT for raw in replies))
+                decoded = [json.loads(raw) for raw in replies]
+                self.assertTrue(all(p['parts'] == total and not p['oversized'] for p in decoded))
+                self.assertEqual([r for p in decoded for r in p['records']], rows)
+
+    def test_wider_total_cannot_discard_all_borderline_records(self):
+        # Ten parts need an extra digit, but omitting just one row restores nine.
+        row = dict(FACT, id='0')
+        envelope = dict(WEEK.binding(), part=1, parts=9, count=10,
+                        complete=True, oversized=False, records=[row])
+        row['text'] += 'я' * (4095 - units(compact(envelope)))
+        rows = [dict(row, id=str(i)) for i in range(9)] + [PLAN]
+        replies = list(pages(WEEK, rows, complete=True))
+        self.assertEqual(len(replies), 9)
+        self.assertTrue(all(units(raw) < LIMIT for raw in replies))
+        decoded = [json.loads(raw) for raw in replies]
+        self.assertTrue(all(p['parts'] == 9 and p['oversized'] for p in decoded))
+        self.assertEqual(decoded[-1]['records'], [PLAN])
+
     def test_serialized_size_boundary_and_oversized_record(self):
-        request = Request('session', 'activity', DUE - timedelta(days=7, hours=9),
-                          DUE - timedelta(hours=9))
+        request = WEEK
         row = dict(FACT, text='🌨️"\n')
         raw, = pages(request, [row], complete=True)
         row['text'] += 'я' * (4095 - units(raw))

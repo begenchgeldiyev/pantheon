@@ -269,12 +269,63 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
   });
 }
 
+for(const format of ['messages','responses'] as const){
+  test(`${format} replays reordered clarifications even when no photo call is recorded`,async()=>{
+    const f=await fixture([],format);
+    await f.suggest(six);
+    await f.turn(bare,links);
+    f.expectChoices(six);
+    await f.turn('6, 4, 2, 5, 1',links);
+    f.expectChoices([5,2,0,1,3]);
+    await f.turn('4, 2, 5, 1','Какие 1–3 блюда показать на фото? Укажите названия или номера.\n'+numbered(six));
+    f.expectChoices([1,2,3,5]);
+    const wrong=await f.turn('2 и 3',links,{op:'photo',args:{subjects:['shrimp_pasta','pilaf']}});
+    expect(wrong.status).toBe('denied');
+    await f.photos([2,3]);
+    await f.turn('2 и 3?','Пять.');
+    expect(f.sent.map(x=>x.body.text)).toEqual(['Пять.']);
+    expect(f.queries).toHaveLength(2);
+  });
+
+  test(`${format} recovers a skipped four-dish clarification after a recorded question`,async()=>{
+    const f=await fixture([],format);
+    await f.askSix();
+    await f.turn('1, 2, 3, 4',links);
+    f.expectChoices(six.slice(0,4));
+    await f.turn('2 и 3',links);
+    await f.photos([0,4]);
+  });
+
+  for(const choice of ['2 и 3?','2 и 3, пожалуйста']){
+    test(`${format} recognizes «${choice}» after a skipped photo call`,async()=>{
+      const f=await fixture([],format);
+      await f.suggest(six);
+      await f.turn(bare,links);
+      f.expectChoices(six);
+      await f.turn(choice,links);
+      await f.photos([0,4]);
+    });
+  }
+}
+
+test('a polite mixed selection after a repeated clarification blocks search and its citations',async()=>{
+  const f=await fixture([],'responses');
+  await f.askSix();
+  await f.turn('Пожалуйста, 5, 1, 3, 6!',links);
+  f.expectChoices([1,3,4,5]);
+  const result=await f.turn('Омлет и 2, пожалуйста?','Смотрите здесь',{op:'search',args:{kind:'food',subjects:['tea']}});
+  expect(result.status).toBe('denied');
+  await f.photos([5,3]);
+});
+
 test('a photo question does not capture numbers in another topic or unrelated numeric questions',async()=>{
   const f=await fixture();
   await f.askSix();
   await f.turn('2 и 3','Записала числа.',undefined,78);
   expect(f.sent.map(x=>x.body.text)).toEqual(['Записала числа.']);
   await f.turn('Сколько будет 2 и 3 вместе?','Пять.');
+  expect(f.sent.map(x=>x.body.text)).toEqual(['Пять.']);
+  await f.turn('2 и 3, пожалуйста','Пять.');
   expect(f.sent.map(x=>x.body.text)).toEqual(['Пять.']);
   expect(f.queries).toEqual([]);
 });

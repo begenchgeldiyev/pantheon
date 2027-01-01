@@ -153,39 +153,63 @@ function dishList(text:string,terms:Record<string,string>){
 }
 
 function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>){
-  const text=(msg.text??msg.caption??'').trim().toLowerCase();
-  const start=history.findLastIndex(item=>item.role==='user');
-  const previous=history.slice(start+1);
-  const assistant=historyText(previous.findLast(item=>item.role==='assistant')?.content);
-  if(asksForPhotos(text))return {subjects:dishList(assistant,terms)};
+  let cursor=history.length;
+  function previousTurn(){
+    if(!cursor)return;
+    const end=cursor;
+    while(cursor>0&&history[cursor-1].role!=='user')cursor--;
+    const items=history.slice(cursor,end);
+    const prior=cursor>0?historyText(history[--cursor].content):'';
+    const assistant=historyText(items.findLast(item=>item.role==='assistant')?.content);
+    const tool=items.findLast(item=>item.type==='function_call_output'||item.role==='tool');
+    return {request:historyResult(prior)?.text??prior,assistant,tool};
+  }
+  const text=msg.text??msg.caption??'';
+  if(asksForPhotos(text))return {subjects:dishList(previousTurn()?.assistant??'',terms)};
 
-  // The tool's question is what was shown, even if the assistant finished
-  // with NO_REPLY or links. Only the immediately preceding turn can qualify.
-  const tool=previous.findLast(item=>item.type==='function_call_output'||item.role==='tool');
-  const result=historyResult(historyText(tool?.output??tool?.content));
+  const labels=new Set(Object.values(terms).map(name=>name.toLowerCase()));
+  function selection(value:unknown){
+    if(typeof value!=='string')return;
+    const clean=value.trim().toLowerCase().replace(/\s+/gu,' ').replace(/[.!?…]+$/u,'').trim()
+      .replace(/^пожалуйста[, ]+/u,'').replace(/[, ]+пожалуйста$/u,'');
+    const parts=[...new Set(clean.split(/\s*[,;]\s*|\s+и\s+/u))];
+    if(parts.every(part=>/^[1-6]$/.test(part)||labels.has(part)))return parts;
+  }
+  const current=selection(text);
+  if(!current)return;
+  const selections=[current];
   const fromQuestion=(question:unknown)=>typeof question==='string'&&question.startsWith(photoQuestion+'\n')?
     dishList(question,terms):undefined;
-  let choices=result?.status==='clarify'?fromQuestion(result.data?.question):undefined;
-  if(!choices&&start>=0){
-    // A runtime clarification after a skipped/denied call has no tool result
-    // in the transcript. Its original list takes precedence over suppressed prose.
-    const prior=historyText(history[start].content);
-    const request=historyResult(prior)?.text??prior;
-    if(typeof request==='string'&&asksForPhotos(request)){
-      const before=history.slice(0,start);
-      const list=before.slice(before.findLastIndex(item=>item.role==='user')+1).findLast(item=>item.role==='assistant');
-      choices=dishList(historyText(list?.content),terms);
+  // Skipped or denied calls leave no visible question in history. Walk back
+  // only through consecutive large selections, then replay their displayed order.
+  let choices:string[]|undefined;
+  for(let turn=previousTurn();turn;turn=previousTurn()){
+    const result=historyResult(historyText(turn.tool?.output??turn.tool?.content));
+    if(result?.status==='clarify')choices=fromQuestion(result.data?.question);
+    if(choices)break;
+    if(typeof turn.request==='string'&&asksForPhotos(turn.request)){
+      choices=dishList(previousTurn()?.assistant??'',terms)??fromQuestion(turn.assistant);
+      break;
     }
+    const parts=selection(turn.request);
+    if(!parts){
+      choices=fromQuestion(turn.assistant);
+      break;
+    }
+    if(parts.length<4)return;
+    selections.push(parts);
   }
-  choices??=fromQuestion(assistant);
-  if(!choices||choices.length<4)return;
-  const selected:string[]=[];
-  for(const part of text.replace(/[.!]+$/,'').split(/\s*[,;]\s*|\s+и\s+/u)){
-    const key=/^[1-6]$/.test(part)?choices[Number(part)-1]:choices.find(k=>terms[k].toLowerCase()===part);
-    if(!key)return;
-    if(!selected.includes(key))selected.push(key);
+  for(const parts of selections.reverse()){
+    if(!choices||choices.length<4)return;
+    const selected:string[]=[];
+    for(const part of parts){
+      const key=/^[1-6]$/.test(part)?choices[Number(part)-1]:choices.find(k=>terms[k].toLowerCase()===part);
+      if(!key)return;
+      if(!selected.includes(key))selected.push(key);
+    }
+    choices=selected;
   }
-  return {subjects:selected};
+  return {subjects:choices};
 }
 
 function validate(settings:Settings,cfg:any) {

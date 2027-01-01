@@ -103,6 +103,24 @@ class CalendarTest(unittest.TestCase):
             self.assertEqual(result['status'], 'verified')
             self.assertEqual(result['label'], 'work')
 
+    def test_create_replaces_project_prefix_and_verifies_clean_title(self):
+        self.remember()
+        create = dict(self.lighthouse, summary='[Маяк] Работа над Маяком')
+        ready = self.run_item('prepare', request='create', **create)
+        fields = self.classified_fields(ready, self.work)
+        event = dict(fields, id='one', summary='[work] Работа над Маяком')
+        self.resolve_classified('create', event, self.work)
+
+    def test_create_only_strips_matching_project_prefix_with_a_remaining_title(self):
+        self.remember(project='Северный ветер')
+        for summary, title in [('[  СЕВЕРНЫЙ   ветер ] [work] [work] Смета', 'Смета'),
+                               ('[Черновик] Смета', '[Черновик] Смета'),
+                               ('[Северный ветер]', '[Северный ветер]')]:
+            with self.subTest(summary=summary):
+                create = dict(self.lighthouse, project='Северный ветер', summary=summary)
+                ready = self.run_item('prepare', request=summary, **create)
+                self.classified_fields(ready, self.work, title)
+
     def test_move_and_override_keep_bracketed_title_after_category_prefixes(self):
         self.remember()
         created = self.run_item('prepare', request='create', **self.lighthouse)

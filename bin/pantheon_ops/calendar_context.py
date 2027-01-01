@@ -213,6 +213,10 @@ def classify(db, scope, item, plan, saved=None):
     if saved:
         prefixes += (saved['prefix'],)
     title = source.get('summary', '').strip()
+    if creating and 'project' in item and title.startswith('['):
+        name, _, rest = title[1:].partition(']')
+        if rest and name.strip() and project_key(name) == project_key(item['project']):
+            title = rest.lstrip()
     while title.startswith(prefixes):
         title = title.partition(']')[2].lstrip()
     if not title:

@@ -176,7 +176,11 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.run_item('inspect', related=self.lunch), pair)
 
     def test_stale_target_revokes_approval_only_for_current_revision(self):
-        for action in ('advance', 'stage', 'replace'):
+        self.book['extendedProperties'] = {'private': {'pantheonRequest': 'original'}}
+        marker = dict(extendedProperties={'private': {'pantheonRequest': 'changed'}})
+        changes = {'marker': marker, 'event-only': marker, 'cancelled': dict(status='cancelled'),
+                   'occurrence': dict(originalStartTime=self.book['start'])}
+        for action in ('advance', 'stage', 'replace', 'snapshot-only', *changes):
             with self.subTest(action=action):
                 self.db = self.root / f'stale-{action}.sqlite'
                 pair = self.stage_pair(self.call)
@@ -184,23 +188,30 @@ class CalendarTest(unittest.TestCase):
                 first = self.advance(final, approved=True)
                 self.events[0] = dict(self.book, **first['fields'])
                 settled = self.settle(first, event=self.events[0])
-                drift = dict(self.book, **self.window('12:00', '12:55'))
-                bad = [drift, self.call]
+                drift = dict(self.events[0], **changes.get(action, self.window('12:00', '12:55')))
+                bad = self.events if action == 'event-only' else [drift, self.call]
 
                 def stale(revision):
                     if action == 'advance':
                         return self.advance(settled, revision=revision, events=bad, approved=True)
-                    change = (dict(replaces=self.first, operation='update', event=drift) if action == 'replace'
-                              else dict(related=self.first, operation='create', summary='Почта'))
+                    if action in ('stage', 'snapshot-only'):
+                        change = dict(related=self.first, operation='create', summary='Почта',
+                                      ambiguous=action == 'snapshot-only')
+                    else:
+                        change = dict(replaces=self.first, operation='update', event=drift)
                     return self.run_item('stage', request='new', revision=revision, events=bad,
                                          **change, **self.window('14:00', '15:00'))
 
+                question = self.run_item('stage', request='category', related=self.first, revision=settled['revision'],
+                                         operation='create', summary='Почта', ambiguous=True, events=self.events,
+                                         **self.window('14:00', '15:00'))
+                self.assertEqual(question, {'ask': 'category'})
                 self.assertEqual(stale(final['revision'])['status'], 'stale')
                 self.assertEqual(self.run_item('inspect', related=self.first), settled)
                 invalid = stale(settled['revision'])
-                self.assertEqual(invalid['status'], 'stale')
                 current = self.run_item('inspect', related=self.latest)
                 self.assertGreater(current['revision'], settled['revision'])
+                self.assertEqual(invalid['status'], 'stale')
                 self.assertEqual(current['status'], 'confirm')
                 self.assertNotIn('14:00–15:00', current['summary'])
                 self.assertEqual(self.advance(settled, approved=True)['status'], 'stale')

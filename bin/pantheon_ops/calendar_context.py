@@ -713,7 +713,9 @@ def linked_request(db, key, item, now, existing):
         if not group:
             return UNKNOWN
         member = group.members[pos]
-        if action == 'inspect' or (replacing and member.status == 'unknown'):
+        revision_matches = type(item.get('revision')) is int and item['revision'] == group.revision
+        if action == 'inspect' or (replacing and member.status == 'unknown'
+                                   and (not revision_matches or group.expired(now))):
             return group.response(now)
         if action == 'settle':
             if member.status != 'unknown' and not (member.status == 'verified' and 'classification' in member.plan):
@@ -731,7 +733,7 @@ def linked_request(db, key, item, now, existing):
             # The group owns the pending write and its corresponding lookup.
             response = group.response(now, 'unknown' if status == 'unknown' else None)
             return {**result, **response}
-        if type(item.get('revision')) is not int or item['revision'] != group.revision:
+        if not revision_matches:
             return group.response(now, 'stale')
         if group.expired(now):
             return group.response(now, 'expired')
@@ -745,6 +747,17 @@ def linked_request(db, key, item, now, existing):
 
 def stage(db, group, member, key, item, now):
     replacing = 'replaces' in item
+    # Check the approved targets before preparation can ask for clarification
+    # or refuse a replacement. Only a current revision reaches this point.
+    if group.approved and any(m.status == 'staged' for m in group.members):
+        if snapshot_conflicts(db, group.members, item.get('events')) is None:
+            return group.stale_target(db, now)
+        if replacing and member.status != 'unknown' and item.get('operation') == 'update':
+            event = item.get('event')
+            if not matches_identity(member.plan, event) or event.get('status') == 'cancelled':
+                return group.stale_target(db, now)
+    if replacing and member.status == 'unknown':
+        return group.response(now)
     if item.get('operation') not in ('create', 'update'):
         return UNKNOWN
     scope = key[:2]

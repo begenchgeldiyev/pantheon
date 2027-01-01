@@ -202,17 +202,28 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
   let pending=false;
   for(let i=Math.max(start,0);i<history.length;){
     const request=history[i].role==='user'?priorIntent(history[i++]):undefined;
-    let assistant:Message|undefined,question:string[]|undefined;
+    let assistant:Message|undefined,recorded:string[]|undefined;
+    const calls=new Map<string,Message>();
     while(i<history.length&&history[i].role!=='user'){
       const item=history[i++];
       if(item.role==='assistant')assistant=item;
-      if(!question&&(item.type==='function_call_output'||item.role==='tool')){
+      if(item.type==='function_call'&&item.name==='hestia'&&typeof item.call_id==='string'){
+        calls.set(item.call_id,historyResult(historyText(item.arguments)));
+      }
+      if(!recorded&&(item.type==='function_call_output'||item.role==='tool')){
         const result=historyResult(historyText(item.output??item.content));
-        if(result?.status==='clarify')question=fromQuestion(result.data?.question);
+        if(result?.status==='clarify')recorded=fromQuestion(result.data?.question);
+        // A completed subjects call replaces the assistant text, even on a miss.
+        // Recover the full selection from that call, including any missing dishes.
+        const call=item.role==='tool'?item.call:calls.get(item.call_id);
+        const keys=call?.args?.subjects;
+        if(call?.op==='photo'&&(result?.status==='failed'||result?.status==='ok'&&result.data?.attached>0)&&
+            Array.isArray(keys)&&keys.length>=1&&keys.length<=3&&new Set(keys).size===keys.length&&
+            keys.every(key=>typeof key==='string'&&Object.hasOwn(terms,key)))recorded=keys;
       }
     }
-    if(question){
-      choices=question;
+    if(recorded){
+      choices=recorded;
     }else if(request==='ask'){
       choices??=fromQuestion(historyText(assistant?.content));
     }else if(request&&pending&&choices){

@@ -164,6 +164,7 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
     expect(result.status).toBe('clarify');
     expectChoices(six);
     expect(sent[0].body.text).toBe(result.data.question);
+    return result.data.question;
   }
   async function photos(indices:number[],miss?:RegExp){
     const single=indices.length===1;
@@ -316,6 +317,46 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
 
 for(const format of ['messages','responses'] as const){
   const reaction={op:'reaction',args:{emoji:'👍'}};
+  for(const [scenario,choices,missing,hidden] of [
+    ['hit',[2],[],undefined],
+    ['hit with a different hidden list',[2],[],numbered([0,1])],
+    ['partial miss',[2,4],[4],undefined],
+    ['total miss',[2],[2],undefined],
+  ] as const){
+    test(`${format} repeats a free-form selection despite suppressed text after a ${scenario}`,async()=>{
+      const f=await fixture([...missing],format);
+      const question=await f.askSix();
+      const call={op:'photo',args:{subjects:choices.map(i=>dishes[i][0])}};
+      const request=choices.length===1?'домашнюю шаурму':'домашнюю шаурму и плов';
+      const wrong={op:'photo',args:{subjects:['pizza']}};
+      const [photo,later]=await f.turn(request,hidden??question,missing.length?[call,wrong]:[call]);
+      if(missing.length)expect(later.status).toBe('denied');
+      const total=missing.length===choices.length;
+      if(total)expect(photo).toEqual({status:'failed',data:{}});
+      else expect(photo.status).toBe('ok');
+      async function checkOutput(){
+        if(total)expect(f.sent.map(x=>x.body.text)).toEqual(['Не нашла подходящего фото.']);
+        else await f.photos([2],missing.length?/плов/iu:undefined);
+      }
+      await checkOutput();
+      expect(await f.turn(bare,links,call)).toEqual(photo);
+      await checkOutput();
+      const queries=choices.map(i=>dishes[i][2]+' filetype:bitmap');
+      expect(f.queries).toEqual([...queries,...queries]);
+      expect((await f.turn(bare,links,wrong)).status).toBe('denied');
+      await checkOutput();
+    });
+  }
+
+  test(`${format} allows a reaction immediately after a free-form selection suppresses the old question`,async()=>{
+    const f=await fixture([],format);
+    const question=await f.askSix();
+    await f.turn('домашнюю шаурму',question,{op:'photo',args:{subjects:['shawarma']}});
+    await f.photos([2]);
+    expect((await f.turn('Спасибо!','NO_REPLY',reaction)).status).toBe('ok');
+    expect(f.sent.map(x=>x.method)).toEqual(['setMessageReaction']);
+  });
+
   for(const request of [bare,'2 и 5']){
     test(`${format} reserves the output for photos when reaction is tried on «${request}»`,async()=>{
       const f=await fixture([],format);

@@ -139,12 +139,23 @@ function historyResult(text:string){
 // Match complete labels only. Never copy descriptions, model prose or unknown
 // items into a query or question, or renumber a partially recognized list.
 function dishList(text:string,terms:Record<string,string>){
-  const rows=Array.from(text.matchAll(/^[ \t]*(\d+[.)]|[-•*])[ \t]+(.+)$/gm));
+  // Every nonblank row must count. Skipping an unfamiliar marker could turn
+  // a four-dish question into an automatic lookup for the first three.
+  const rows=text.split(/[\r\n]/u).map(row=>row.trim().replace(/\s+/gu,' ')).filter(Boolean);
+  const unwrap=(s:string)=>s.replace(/^(\*\*|__|\*|_|`)(\S(?:.*\S)?)\1$/u,'$2');
+  const heading=unwrap(rows[0]??'');
+  if(heading===photoQuestion||/^\p{L}.*:$/u.test(heading))rows.shift();
   if(!rows.length||rows.length>6)return;
   const keys:string[]=[];
-  for(const [,marker,line] of rows){
+  for(const row of rows){
+    // Markdown may wrap just the marker, the whole row, or the dish name.
+    const marked=row.replace(/^\S+?(?=[.)]? )/u,unwrap);
+    const item=unwrap(marked).match(/^(\d+[.)]|[-•*]) (.+)$/u);
+    if(!item)return;
+    const [,marker,line]=item;
     if(/^\d/.test(marker)&&parseInt(marker)!==keys.length+1)return;
-    const name=line.split(/\s+[—–-]\s+|:/,1)[0].trimEnd().replace(/\*\*|[.!;]$/g,'').trim().toLowerCase();
+    const label=line.split(/\s+[—–-]\s+|:/,1)[0].trimEnd().replace(/[.!;]$/u,'');
+    const name=unwrap(label).replace(/[.!;]$/u,'').trim().toLowerCase();
     const matches=Object.keys(terms).filter(key=>terms[key].toLowerCase()===name);
     if(matches.length!==1||keys.includes(matches[0]))return;
     keys.push(matches[0]);

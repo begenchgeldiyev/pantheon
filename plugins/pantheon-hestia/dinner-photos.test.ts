@@ -300,6 +300,45 @@ for(const format of ['messages','responses'] as const)for(const call of [undefin
 }
 
 for(const format of ['messages','responses'] as const){
+  for(const [choices,last] of [
+    [[2,1,0,5],'4.\u00a0омлет'],
+    [[2,1,0,5],'**4. омлет**'],
+    [[2,5],'**2.** омлет'],
+    [[2,1,0,3,4,5],'__6)__\u202fомлет'],
+    [[2,1,0,5],'④ омлет'],
+  ] as const){
+    test(`${format} keeps the complete photo call when the last suggestion is ${JSON.stringify(last)}`,async()=>{
+      const f=await fixture([],format);
+      await f.turn('Что на ужин?',numbered(choices.slice(0,-1))+'\n'+last);
+      const result=await f.turn(bare,links,{op:'photo',args:{subjects:choices.map(i=>dishes[i][0])}});
+      if(choices.length>3){
+        f.expectChoices([...choices]);
+        expect(result.status).toBe('clarify');
+        expect(result.data.question).toBe(f.sent[0].body.text);
+      }else{
+        await f.photos([...choices]);
+        expect(result.status).toBe('ok');
+      }
+    });
+  }
+
+  test(`${format} recovers formatted rows even without a photo call`,async()=>{
+    const f=await fixture([],format);
+    await f.turn('Что на ужин?','На выбор:\n1.\u00a0домашняя шаурма\n**2. курица терияки с рисом**\n\n'+
+      '__3__) паста с\u202fкреветками\n**4.** **омлет**');
+    await f.turn(bare,links);
+    f.expectChoices([2,1,0,5]);
+  });
+
+  test(`${format} never looks up just the recognized prefix of an ambiguous menu`,async()=>{
+    const f=await fixture([],format);
+    await f.turn('Что на ужин?',numbered([2,1,0])+'\n④ омлет или пицца');
+    await f.turn(bare,links);
+    expect(f.queries).toEqual([]);
+    expect(f.sent.map(x=>x.method)).toEqual(['sendMessage']);
+    expect(f.sent[0].body.text).toContain('?');
+  });
+
   for(const call of [undefined,{op:'photo',args:{subjects:['pizza']}}]){
     test(`${format} keeps punctuated suggestions with Markdown hard breaks on a ${call?'wrong':'skipped'} call`,async()=>{
       const f=await fixture([],format);

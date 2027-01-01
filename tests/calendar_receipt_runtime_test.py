@@ -461,6 +461,47 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 self.assertNotIn('fields', replay)
                 self.assertEqual(self.call(request, body=body, item='move', action='status'), verified)
 
+    def test_linked_lunch_checks_later_verified_reading_even_with_a_delayed_snapshot(self):
+        book = dict(id='book', summary='Чтение', etag='R1', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        half = '2026-12-24T12:30:00+07:00'
+        for request, case in [(1, 'direct'), (5, 'reply'), (9, 'rejected')]:
+            with self.subTest(case=case):
+                reading = dict(request=str(request), item='cut')
+                lunch = dict(request=str(request + 1), item='lunch')
+                cut = self.call(request, calendar=case, body='Чтение до 1230', action='stage', item='cut',
+                                operation='update', event=book, events=[book], start=book['start'], end=half)
+                source = dict(message_id=request + 1, calendar=case, body='с 1230до1300 обед', item='lunch')
+                pair = self.call(**source, action='stage', operation='create', summary='Обед', start=half,
+                                 end=book['end'], events=[book], related=reading, revision=cut['revision'],
+                                 ask=case != 'direct')
+                first = self.call(**source, action='advance', related=lunch, revision=pair['revision'], events=[book])
+                if case != 'direct':
+                    source = dict(message_id=request + 2, calendar=case, body='Да', reply=first['question'])
+                    first = self.call(**source, action='advance', events=[book])
+                self.assertEqual(first['write'], reading)
+                short = {**book, **first['fields'], 'etag': 'R2'}
+                settled = self.call(**source, action='settle', related=reading, event=short)
+                self.assertIn('Проверено — Чтение 12:00–12:30', settled['summary'])
+                undo = dict(message_id=request + 3, calendar=case, body='Продли «Чтение» до 13:00', item='undo')
+                back = self.call(**undo, action='stage', operation='update', event=short, events=[short],
+                                 start=book['start'], end=book['end'])
+                ref = dict(request=str(request + 3), item='undo')
+                write = self.call(**undo, action='advance', related=ref, revision=back['revision'], events=[short])
+                self.assertEqual(write['write'], ref)
+                rejected = case == 'rejected'
+                evidence = dict(rejected=True) if rejected else dict(event=dict(book, etag='R3'))
+                result = self.call(**undo, action='settle', related=ref, **evidence)
+                self.assertEqual(result['status'], 'failed' if rejected else 'verified')
+                if case == 'direct':
+                    source.update(related=lunch, revision=settled['revision'])
+                delayed = self.call(**source, action='advance', events=[short])
+                if rejected:
+                    self.assertEqual((delayed['status'], delayed['write']), ('ready', lunch))
+                else:
+                    self.assertEqual(delayed['status'], 'stale')
+                    self.assertNotIn('fields', delayed)
+                self.assertNotIn('fields', self.call(**source, action='advance', events=[short]))
+
     def test_failed_link_invalidates_the_original_single_question(self):
         for index, change in enumerate([dict(etag='v2'), dict(status='cancelled'), dict(summary='Другое')]):
             with self.subTest(change=change):
@@ -480,6 +521,36 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                                    event=book, conflicts=[])
                 self.assertNotEqual(replay.get('status'), 'ready')
                 self.assertNotIn('fields', replay)
+
+    def test_failed_link_rechecks_conflicts_before_category_clarification(self):
+        book = dict(id='book', summary='Чтение', etag='v1', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        half = '2026-12-24T12:30:00+07:00'
+        call = dict(id='call', summary='Звонок', etag='v1', start='2026-12-24T12:15:00+07:00',
+                    end='2026-12-24T12:20:00+07:00')
+        later = dict(call, id='later', start=book['end'], end='2026-12-24T14:00:00+07:00')
+        cases = [('new', [], [call]), ('gone', [call], []), ('changed', [call], [dict(call, etag='v2')]),
+                 ('unrelated', [call], [call, later])]
+        for index, (case, before, now) in enumerate(cases):
+            with self.subTest(case=case):
+                request = 1 + 3 * index
+                proposal = self.call(request, calendar=case, body='Сократи «Чтение» до 12:30', item='cut',
+                                     action='prepare', operation='update', event=book, start=book['start'],
+                                     end=half, ask=True, conflicts=before)
+                self.assertEqual(proposal['questionStatus'], 'accepted')
+                failed = self.call(request + 1, calendar=case, body='с 1230до1300 обед', item='lunch', action='stage',
+                                   operation='create', summary='Обед', start=half, end=book['end'], ambiguous=True,
+                                   related=dict(request=str(request), item='cut'), revision=0, events=[book, *now])
+                self.assertNotIn('fields', failed)
+                answer = dict(calendar=case, body='Да', reply=proposal['question'], action='confirm',
+                              event=book, conflicts=before)
+                replay = self.call(request + 2, **answer)
+                if case == 'unrelated':
+                    self.assertEqual(failed.get('ask'), 'category')
+                    self.assertEqual(replay['status'], 'ready')
+                else:
+                    self.assertNotEqual(replay.get('status'), 'ready')
+                    self.assertNotIn('fields', replay)
+                self.assertNotIn('fields', self.call(request + 2, **answer))
 
     def test_rejected_cross_date_correction_keeps_the_verified_date(self):
         book = dict(id='book', summary='Чтение', start='2026-12-19T12:00:00+07:00', end='2026-12-19T13:00:00+07:00')

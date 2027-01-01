@@ -200,7 +200,7 @@ def pending_change(db, scope, plan, item, *, granting, linked=False):
                 continue
             if event_id != target and not (event_id is None and event and matches_marker(other, event)):
                 continue
-        elif not same_target(plan, other):
+        elif not same_occurrence(plan, other):
             continue
         elif not linked and group_id is None and (not granting or ('telegram' not in item and previous is None)):
             # Preserve the older rules for previews and legacy-only batches.
@@ -240,8 +240,13 @@ def same_target(plan, other):
         return (plan['operation'] == other['operation']
                 and interval(fields) == interval(previous)
                 and not create_titles(plan).isdisjoint(create_titles(other)))
+    return same_occurrence(plan, other)
+
+
+def same_occurrence(plan, other):
+    # Once a create has an ID, later moves can also refer to its occurrence.
     # A missing occurrence detail cannot establish that the target is distinct.
-    return fields['eventId'] == previous['eventId'] and all(
+    return plan['fields']['eventId'] == other['fields']['eventId'] and all(
         not plan.get(k) or not other.get(k) or plan[k] == other[k] for k in ('series', 'originalStartTime'))
 
 
@@ -368,8 +373,14 @@ def prepare(db, scope, item):
                         if isinstance(event.get(k), str) and event[k].strip()}
     if event.get('etag'):
         plan['etag'] = event['etag']
+    saved = event_choice(db, scope, plan)
+    if item.get('action') == 'stage' or item.get('ask'):
+        # A new proposal may start from an external edit. Only later
+        # verifications can supersede the source observed for this proposal.
+        plan['sourceOrder'] = verification_count(db, scope)
+        plan['originalChoice'] = saved
     fields.update(change_window(original, item) if 'change' in item else interval(item))
-    return classify(db, scope, item, plan, event_choice(db, scope, plan))
+    return classify(db, scope, item, plan, saved)
 
 
 def ready(plan):
@@ -460,13 +471,47 @@ def partial_evidence(plan, event):
     return evidence if 'unknown' in evidence.values() else {}
 
 
+def verification_count(db, scope):
+    # Verified receipts are permanent. Their order can differ from staging
+    # order, and several writes can settle in the same second.
+    return db.execute("""SELECT count(*) FROM operations
+                         WHERE owner=? AND calendar=? AND status='verified'""", scope).fetchone()[0]
+
+
+def latest_verified(db, scope, plan):
+    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
+                         AND json_extract(plan, '$.fields.eventId')=?
+                         ORDER BY json_extract(plan, '$.verifiedOrder') DESC, rowid DESC""",
+                      (*scope, plan['fields']['eventId']))
+    for encoded, in rows:
+        latest = json.loads(encoded)
+        if same_occurrence(plan, latest):
+            return latest
+    return None
+
+
+def observation_order(plan):
+    return plan.get('verifiedOrder', plan.get('sourceOrder', -1))
+
+
+def matches_latest(db, scope, plan, event):
+    # A delayed read may still match the old proposal perfectly. Require
+    # agreement with any newer verified write to this same occurrence.
+    latest = latest_verified(db, scope, plan)
+    if not latest or latest.get('verifiedOrder', 0) <= observation_order(plan):
+        return True
+    return (matches_identity(latest, event) and matches_result(latest, event)
+            and not partial_evidence(latest, event)
+            and ('verifiedEtag' not in latest or event.get('etag') == latest['verifiedEtag'])
+            and ('verifiedEvidence' not in latest or evidence_for_target(event) == latest['verifiedEvidence']))
+
+
 def record_event(db, scope, plan, event):
     event_id = event['id']
     plan['fields']['eventId'] = event_id
-    # Verified receipts are permanent. Their order can differ from staging
-    # order, and several writes can settle in the same second.
-    plan['verifiedOrder'] = db.execute("""SELECT count(*) + 1 FROM operations
-                                        WHERE owner=? AND calendar=? AND status='verified'""", scope).fetchone()[0]
+    plan['verifiedOrder'] = verification_count(db, scope) + 1
+    if event.get('etag') and 'verifiedEvidence' not in plan:
+        plan['verifiedEtag'] = event['etag']
     plan.pop('readbackId', None)
     plan.pop('evidence', None)
     identity = (*scope, event_id, plan.get('series') or '')
@@ -638,16 +683,9 @@ def dependency_error(db, key, item, *, reserve=False):
     # linking to this receipt. Check the latest readback and any pending write.
     if pending_change(db, key[:2], plan, item, granting=True, linked=True):
         return 'unverified_dependency'
-    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
-                         AND json_extract(plan, '$.fields.eventId')=?
-                         ORDER BY json_extract(plan, '$.verifiedOrder') DESC, rowid DESC""",
-                      (*key[:2], moved['eventId']))
-    for encoded, in rows:
-        latest = json.loads(encoded)
-        if same_target(plan, latest):
-            if latest['operation'] == 'update' and overlap(original, latest['fields']):
-                return 'slot_not_freed'
-            break
+    latest = latest_verified(db, key[:2], plan)
+    if latest and latest['operation'] != 'delete' and overlap(original, latest['fields']):
+        return 'slot_not_freed'
     return None
 
 
@@ -697,6 +735,7 @@ class Group:
     conflicts: str = '[]'
     approved: bool = False
     id: int | None = None
+    single_conflicts: list | None = None
 
     def expired(self, now):
         return any(not 0 <= now - m.touched < TTL for m in self.members)
@@ -806,7 +845,7 @@ def overlap(a, b):
 def current_target(db, member, event, window):
     """A fresh snapshot must still identify the event and the choice we planned for."""
     plan, scope = member.plan, member.key[:2]
-    if not matches_identity(plan, event):
+    if not matches_identity(plan, event) or not matches_latest(db, scope, plan, event):
         return False
     expected = plan.get('verifiedEvidence' if member.status == 'verified' else 'sourceEvidence')
     if expected is not None and event_evidence(event) != expected:
@@ -911,13 +950,17 @@ def find_group(db, key, *, inspect=False):
         return None, None
     if account:
         plan['telegramAccount'] = account
+    single_conflicts = None
     if status == 'confirm':
         if any(proposal_dependencies(db, key, plan)) or (snapshot and revision != plan.get('revision', 0)):
             return None, None
-        if snapshot and plan['operation'] == 'update':
-            plan['sourceEvidence'] = json.loads(snapshot)['event']
+        if snapshot:
+            shown = json.loads(snapshot)
+            single_conflicts = shown['conflicts']
+            if plan['operation'] == 'update':
+                plan['sourceEvidence'] = shown['event']
         status, plan['ask'] = 'staged', True
-    return Group([Member(key, status, plan, touched)], plan.get('revision', 0)), 0
+    return Group([Member(key, status, plan, touched)], plan.get('revision', 0), single_conflicts=single_conflicts), 0
 
 
 def linked_request(db, key, item, now, existing):
@@ -1008,6 +1051,12 @@ def stage(db, group, member, key, item, now):
                                             WHERE group_id=? AND progress=?''', (group.id, group.revision)).fetchone()
         if current is None or (claimed and group.pending_conflicts(current) != group.pending_conflicts(group.conflicts)):
             return group.stale_target(db, now)
+        if group.single_conflicts is not None:
+            # A single has only external conflicts, sorted by provider ID.
+            # Retire its question even if preparation below asks for details.
+            # A successful promotion can still ask about the new final grid.
+            if [other[1] for _, other, _ in json.loads(current)] != group.single_conflicts:
+                group.stale_target(db, now)
         if replacing and member.status != 'unknown' and item.get('operation') == 'update':
             event = item.get('event')
             if not matches_identity(member.plan, event) or event.get('status') == 'cancelled':
@@ -1038,8 +1087,6 @@ def stage(db, group, member, key, item, now):
     blocked = pending_change(db, scope, plan, item, granting=True, linked=True)
     if blocked:
         return blocked
-    if plan['operation'] == 'update':
-        plan['originalChoice'] = event_choice(db, scope, plan)
     if item.get('ask') or (account and replacing and member.status == 'staged' and member.plan.get('ask')):
         plan['ask'] = True
     new = Member(key, 'staged', plan, now)
@@ -1053,6 +1100,8 @@ def stage(db, group, member, key, item, now):
                 or (original and plan_marker(member.plan) != plan_marker(plan))):
             return group.stale_target(db, now)
         # The original interval above is fixed across pending corrections.
+        if original:
+            plan['sourceOrder'] = observation_order(member.plan)
         # Report it as retained only after an authoritative rejection.
         if member.status == 'verified':
             plan['previousVerifiedTitle'] = member.title
@@ -1443,8 +1492,6 @@ def handle_operation(db, key, item, now):
             plan['telegramAccount'] = account
         if item.get('photoReceipt'):
             plan['photoReceipt'] = True
-        if state == 'confirm' and plan['operation'] == 'update':
-            plan['originalChoice'] = event_choice(db, scope, plan)
         if state == 'confirm' and telegram:
             snapshot = evidence(plan['operation'], item)
             if snapshot is None or item['ask'] is not True:
@@ -1503,6 +1550,7 @@ def handle_operation(db, key, item, now):
             if blocked:
                 return blocked
             if (('originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice'])
+                    or (reply and plan['operation'] == 'update' and not matches_latest(db, scope, plan, item['event']))
                     or not bind_identity(db, scope, plan, confirming=True)):
                 if reply:
                     db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)

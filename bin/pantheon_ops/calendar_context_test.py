@@ -888,6 +888,93 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(result['status'], 'stale')
         self.assertNotIn('fields', result)
 
+    def test_delayed_snapshot_cannot_undo_a_verified_return_before_lunch(self):
+        for consent in (False, True):
+            for outcome in ('verified', 'failed', 'unknown'):
+                with self.subTest(consent=consent, outcome=outcome):
+                    self.db = self.root / f'delayed-{consent}-{outcome}.sqlite'
+                    plan = self.telegram_plan(self.call) if consent else self.telegram_plan()
+                    if consent:
+                        reply = self.plan_reply(plan)
+                        move = self.reply(reply, 'advance', events=self.events)
+                    else:
+                        move = self.finalize(plan)
+                    self.events[0] = moved = dict(self.book, **move['fields'], etag='R2')
+                    if consent:
+                        checked = self.reply(reply, 'settle', related=self.first, event=moved)
+                    else:
+                        checked = self.run_item('settle', **self.latest, telegram=self.peer,
+                                                related=self.first, event=moved)
+                    back = dict(request='back', item='reading', telegram=self.peer, at=104)
+                    undo = self.run_item('prepare', **back, operation='update', event=moved,
+                                         **self.window('12:00', '13:00'))
+                    self.assertEqual(undo['status'], 'ready')
+                    if outcome != 'unknown':
+                        result = dict(rejected=True) if outcome == 'failed' else dict(event=dict(self.book, etag='R3'))
+                        self.assertEqual(self.run_item('resolve', **back, **result)['status'], outcome)
+                    result = (self.reply(reply, 'advance', at=105, events=self.events) if consent
+                              else self.finalize(checked, at=105))
+                    self.assertEqual(result['status'], 'ready' if outcome == 'failed' else 'stale')
+                    self.assertEqual('fields' in result, outcome == 'failed')
+                    self.assertEqual(self.run_item('status', at=105, telegram=self.peer)['status'], 'verified')
+
+    def test_delayed_staged_source_checked_against_newer_verified_occurrence(self):
+        source = dict(self.book, recurringEventId='series', originalStartTime=self.book['start'], etag='R1')
+        for case in ('moved', 'etag', 'other'):
+            with self.subTest(case=case):
+                self.db = self.root / f'source-{case}.sqlite'
+                self.events = [source]
+                staged = self.run_item('stage', operation='update', event=source, scope='occurrence',
+                                       change='shorten', minutes=30, events=self.events)
+                other = dict(source, recurringEventId='other') if case == 'other' else source
+                window = self.window('12:00', '13:00' if case == 'etag' else '14:00')
+                self.run_item('prepare', request='later', operation='update', scope='occurrence',
+                              event=other, **window)
+                readback = dict(other, **window, etag='R2')
+                self.assertEqual(self.run_item('resolve', request='later', event=readback)['status'], 'verified')
+                self.assertEqual(self.advance(staged)['status'], 'ready' if case == 'other' else 'stale')
+
+    def test_delayed_correction_cannot_reset_the_original_verification_order(self):
+        for issued in (False, True):
+            with self.subTest(issued=issued):
+                self.db = self.root / f'correction-{issued}.sqlite'
+                source = self.book
+                plan = self.run_item('stage', operation='update', event=source, events=[source],
+                                     change='shorten', minutes=30)
+                if issued:
+                    self.events = [source]
+                    move = self.advance(plan)
+                    source = dict(source, **move['fields'])
+                    plan = self.settle(move, event=source)
+                later = self.prepare(request='later', event=source, minutes=60)
+                readback = dict(source, **later['fields'])
+                self.assertEqual(self.run_item('resolve', request='later', event=readback)['status'], 'verified')
+                correction = self.run_item('stage', **self.latest, replaces=self.first, revision=plan['revision'],
+                                           operation='update', event=source, events=[source], change='shorten', minutes=10)
+                self.assertEqual(correction['status'], 'stale')
+
+    def test_delayed_single_reply_cannot_reuse_source_after_separate_verified_move(self):
+        old = self.linked(event=self.book, change='shorten', minutes=30)
+        later = self.prepare(request='later', event=self.book, minutes=60)
+        moved = dict(self.book, **later['fields'])
+        self.assertEqual(self.run_item('resolve', request='later', event=moved)['status'], 'verified')
+        self.assertNotIn('fields', self.reply(old, event=self.book, conflicts=[]))
+        self.assertEqual(self.run_item('status', telegram=self.peer)['status'], 'stale')
+
+    def test_delayed_verified_create_checks_pending_and_verified_moves_by_provider_id(self):
+        write = self.run_item('prepare', operation='create', summary='Чтение', **self.window('12:00', '12:30'))
+        book = dict(write['fields'], id='one')
+        self.assertEqual(self.run_item('resolve', event=book)['status'], 'verified')
+        self.events = [book]
+        pair = self.run_item('stage', **self.lunch, related=self.first, revision=0, events=self.events,
+                             operation='create', summary='Обед', **self.window('12:30', '13:00'))
+        later = self.run_item('prepare', request='later', operation='update', event=book, **self.window('12:00', '13:00'))
+        pending = self.advance(pair)
+        self.assertEqual(pending['status'], 'stale')
+        moved = dict(book, **later['fields'])
+        self.assertEqual(self.run_item('resolve', request='later', event=moved)['status'], 'verified')
+        self.assertEqual(self.advance(pending)['status'], 'stale')
+
     def test_partial_historical_recheck_preserves_the_pending_write_and_its_lookup(self):
         for lunch_first in (False, True):
             with self.subTest(lunch_first=lunch_first):
@@ -2282,6 +2369,38 @@ class CalendarTest(unittest.TestCase):
                 self.assertEqual(self.run_item('stage', **args, revision=0)['status'], 'stale')
                 self.assertEqual(self.run_item('status', telegram=self.peer)['status'], 'stale')
                 self.assertNotIn('fields', self.reply(reply, event=source, conflicts=[]))
+
+    def test_failed_promotion_invalidates_single_only_on_conflict_drift(self):
+        call = dict(self.call, **self.window('12:15', '12:20'), etag='C1')
+        for case, before, after, valid in (
+                ('appeared', [], [call], False), ('gone', [call], [], False),
+                ('changed', [call], [dict(call, etag='C2')], False),
+                ('same', [call], [call], True), ('unrelated', [], [self.call], True)):
+            with self.subTest(case=case):
+                self.db = self.root / f'promotion-{case}.sqlite'
+                reply = self.linked(event=self.book, change='shorten', minutes=30, conflicts=before)
+                args = dict(self.lunch, telegram=self.peer, related=self.first, operation='create',
+                            summary='Обед', events=[self.book, *after], ambiguous=True, **self.window('12:30', '13:00'))
+                self.run_item('stage', **args, revision=1)
+                self.assertEqual(self.reply(reply, 'context')['status'], 'confirm')
+                self.assertNotIn('fields', self.run_item('stage', **args, revision=0))
+                self.assertEqual(self.run_item('status', telegram=self.peer)['status'],
+                                 'confirm' if valid else 'stale')
+                self.assertEqual('fields' in self.reply(reply, event=self.book, conflicts=before), valid)
+
+    def test_promotion_can_ask_about_a_new_conflict_without_reusing_single_consent(self):
+        reply = self.linked(event=self.book, change='shorten', minutes=30)
+        call = dict(self.call, **self.window('12:15', '12:20'))
+        events = [self.book, call]
+        pair = self.run_item('stage', **self.lunch, telegram=self.peer, related=self.first, revision=0,
+                             operation='create', summary='Обед', events=events, **self.window('12:30', '13:00'))
+        self.assertEqual(pair['status'], 'confirm')
+        self.assertEqual(pair['conflicts'], [self.window('12:15', '12:20')])
+        self.assertNotIn('fields', self.reply(reply, event=self.book, conflicts=[]))
+        question = self.run_item('advance', **self.lunch, telegram=self.peer, related=self.lunch,
+                                 revision=pair['revision'], events=events)
+        self.assertIn('12:15–12:20', question['question'])
+        self.assertNotIn('fields', question)
 
     def test_conflict_drift_during_unknown_revokes_consent_but_keeps_reply_readback(self):
         call = dict(self.call, etag='v1')

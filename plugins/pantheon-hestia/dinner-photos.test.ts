@@ -758,6 +758,28 @@ test('case and spacing preserve a built-in name while a different query override
   await f.photos([4],/курица терияки с рисом», «шаурма с грибами/u);
 });
 
+for(const [scenario,format,shawarma,name,call] of [
+  ['skipped photo','messages','домашняя  шаурма','домашняя шаурма',undefined],
+  ['wrong photo','responses','домашняя шаурма ','домашняя шаурма',{op:'photo',args:{subject:'pizza'}}],
+  ['attempted search','messages','Шаурма  с грибами ','Шаурма с грибами',{op:'search',args:{kind:'food',subjects:['tea']}}],
+  ['number','responses','шаурма  с грибами ','шаурма с грибами',undefined],
+] as const){
+  test(`custom dish spacing preserves the selected query (${scenario})`,async()=>{
+    const f=await fixture([],format,false,{shawarma});
+    await f.turn('Что на ужин?',`1. ${name}\n2. пицца\n3. плов\n4. омлет`);
+    const result=await f.turn(bare,'NO_REPLY',{op:'photo',args:{subjects:['shawarma','pizza','pilaf','omelette']}});
+    const question=f.sent[0].body.text;
+    expect(question).toBe(result.data.question);
+    const choice=question.split('\n')[1].slice(3);
+    const selected=await f.turn(scenario==='number'?'1':choice,links,call);
+    if(call)expect(selected.status).toBe('denied');
+    expect(f.queries).toEqual([shawarma+' filetype:bitmap']);
+    expect(f.sent.map(x=>x.body.text)).toEqual(['Не нашла подходящего фото.']);
+    expect(choice).toBe(name);
+    expect(JSON.parse(f.prompt.split('Дополнительно для photo: ')[1]).shawarma).toBe(name);
+  });
+}
+
 test('a polite mixed selection after a repeated clarification blocks search and its citations',async()=>{
   const f=await fixture([],'responses');
   await f.askSix();

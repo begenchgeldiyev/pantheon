@@ -33,7 +33,8 @@ export function imageRequest(args,message,terms){
   if(typeof label!=='string'||!/^\p{L}[\p{L}\p{M}0-9 '-]{0,79}$/u.test(label))return;
   if(terms===undefined)return {label,count,generate};
   // Compare only within this key. Keep the reviewed query verbatim for lookup.
-  const name=dish&&label.trim().replace(/ +/g,' ').toLowerCase()===dish[0]?dish[1]:label;
+  const display=label.trim().replace(/ +/g,' ');
+  const name=dish&&display.toLowerCase()===dish[0]?dish[1]:display;
   return {label,count,generate,name};
 }
 

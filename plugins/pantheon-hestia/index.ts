@@ -163,11 +163,12 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
   // with NO_REPLY or links. Only the immediately preceding turn can qualify.
   const tool=previous.findLast(item=>item.type==='function_call_output'||item.role==='tool');
   const result=historyResult(historyText(tool?.output??tool?.content));
-  const question=result?.status==='clarify'?result.data?.question:assistant;
-  let choices=typeof question==='string'&&question.startsWith(photoQuestion+'\n')?dishList(question,terms):undefined;
+  const fromQuestion=(question:unknown)=>typeof question==='string'&&question.startsWith(photoQuestion+'\n')?
+    dishList(question,terms):undefined;
+  let choices=result?.status==='clarify'?fromQuestion(result.data?.question):undefined;
   if(!choices&&start>=0){
     // A runtime clarification after a skipped/denied call has no tool result
-    // in the transcript. Reconstruct only that request's own suggestion list.
+    // in the transcript. Its original list takes precedence over suppressed prose.
     const prior=historyText(history[start].content);
     const request=historyResult(prior)?.text??prior;
     if(typeof request==='string'&&asksForPhotos(request)){
@@ -176,6 +177,7 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
       choices=dishList(historyText(list?.content),terms);
     }
   }
+  choices??=fromQuestion(assistant);
   if(!choices||choices.length<4)return;
   const selected:string[]=[];
   for(const part of text.replace(/[.!]+$/,'').split(/\s*[,;]\s*|\s+и\s+/u)){
@@ -373,7 +375,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       try{
         const photos:Photo[]=[],missing:string[]=[];
         for(const request of requests){
-          const found=await illustrate(request,current);
+          // A legacy subject/count call can also match a single selected dish.
+          const found=await illustrate(expected?{...request,count:1}:request,current);
           if(!await current())return denied;
           if(found.length)photos.push(...found);
           else missing.push(request.name);

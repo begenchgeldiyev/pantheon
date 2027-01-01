@@ -29,9 +29,12 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
       const query=u.searchParams.get('gsrsearch')!;
       queries.push(query);
       const i=dishes.findIndex(([,,label])=>query===label+' filetype:bitmap');
-      const name='Example_'+i+'.jpg';
-      return Response.json({query:{pages:i<0||missing.includes(i)?[]:[{title:'File:'+name,imageinfo:[{mime:'image/jpeg',
-        thumburl:'https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/'+name+'/1280px-'+name}]}]}});
+      const pages=i<0||missing.includes(i)?[]:[i,i+10,i+20].map((id,index)=>{
+        const name='Example_'+id+'.jpg';
+        return {index,title:'File:'+name,imageinfo:[{mime:'image/jpeg',
+          thumburl:'https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/'+name+'/1280px-'+name}]};
+      });
+      return Response.json({query:{pages}});
     }
     if(u.hostname==='upload.wikimedia.org')return new Response(jpeg(Number(url.match(/Example_(\d+)/)![1])),{headers:{'Content-Type':'image/jpeg'}});
     unexpected.push(url);
@@ -219,11 +222,22 @@ test('a prepared album suppresses a false attachment failure even without links'
   await f.photos([0,4]);
 });
 
-test('a legacy single photo after a numbered choice drops the entire link dump including its intro',async()=>{
+test('a numbered choice gets one photo despite a legacy count and drops the entire link dump',async()=>{
   const f=await fixture();
   await f.askSix();
-  await f.turn('2',links,{op:'photo',args:{subject:'shrimp_pasta'}});
+  await f.turn('2',links,{op:'photo',args:{subject:'shrimp_pasta',count:2}});
   await f.photos([0]);
+});
+
+test('a single suggestion gets one photo unless the participant separately requests an album',async()=>{
+  const f=await fixture();
+  const call={op:'photo',args:{subject:'shrimp_pasta',count:3}};
+  await f.suggest([0]);
+  await f.turn(bare,links,call);
+  await f.photos([0]);
+  await f.turn('Покажи три фото пасты с креветками','NO_REPLY',call);
+  expect(f.sent.map(x=>x.method)).toEqual(['sendMediaGroup']);
+  expect(JSON.parse(f.sent[0].body.get('media'))).toHaveLength(3);
 });
 
 test('«А можно фотографии?» after a short list recovers photos when the model only offers links',async()=>{
@@ -240,6 +254,20 @@ test('skipping photo after six suggestions still asks about the actual numbered 
   await f.turn(bare,links);
   f.expectChoices(six);
 });
+
+for(const format of ['messages','responses'] as const)for(const call of [undefined,{op:'photo',args:{subject:'pizza'}}]){
+  test(`${format} history keeps the displayed order after a ${call?'denied':'skipped'} photo call`,async()=>{
+    const f=await fixture([],format);
+    await f.suggest(six);
+    const hidden='Какие 1–3 блюда показать на фото? Укажите названия или номера.\n'+numbered([0,1,2,3,4,5]);
+    const result=await f.turn(bare,hidden,call);
+    if(call)expect(result.status).toBe('denied');
+    f.expectChoices(six);
+    const selected=await f.turn('2 и 3',links,{op:'photo',args:{subjects:['shrimp_pasta','pilaf']}});
+    await f.photos([0,4]);
+    expect(selected.status).toBe('ok');
+  });
+}
 
 test('a photo question does not capture numbers in another topic or unrelated numeric questions',async()=>{
   const f=await fixture();

@@ -353,8 +353,18 @@ function parseEdit(saved:Fields,text:string,names:PublicNames,previousDay=saved.
   return fields;
 }
 
+function routeOption(text:string,names:PublicNames):Pick<Fields,'from'|'to'>|undefined {
+  const pair=text.trim().match(/^(из|в|до) (.+?) (из|в|до) (.+)$/u);
+  if(!pair||(pair[1]==='из')===(pair[3]==='из'))return;
+  const from=cityName(names,pair[1]==='из'?pair[2]:pair[4]);
+  const to=cityName(names,pair[1]==='из'?pair[4]:pair[2]);
+  if(!from||!to||from[0]===to[0])return {};
+  return {from:{key:from[0],term:from[1]},to:{key:to[0],term:to[1]}};
+}
+
 function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:string):Fields|undefined {
-  const [option,right]=text.split(alternative);
+  const [option,...others]=text.split(alternative);
+  const right=others[0];
   if(right===undefined)return parseOption(saved,text,names,previousDay);
   // "В Сочи на 19 или 20 мая" has the same boundary without a comma.
   const prefix=option.match(/^(.+?) (?:и )?(?=на \d)/u);
@@ -365,13 +375,30 @@ function parseChoice(saved:Fields,text:string,names:PublicNames,previousDay?:str
     text=text.slice(prefix[0].length);
   }
   const left=option.slice(prefix?.[0].length??0).replace(/[, (]+$/u,'');
+  // Full routes replace both old endpoints. Only a city shared by every
+  // recognized pair can survive without a further answer.
+  const routes=[left,...others].map(value=>routeOption(value,names));
+  if(routes.every(route=>route!==undefined)){
+    const fields={...saved};
+    for(const side of ['from','to'] as const){
+      const city=routes[0][side];
+      fields[side]=routes.every(route=>route[side]?.key===city?.key)?city:undefined;
+    }
+    return fields;
+  }
   // A bare list answers the open question, even when only the second
   // city is known or has a preposition. It cannot supply a new route.
   if((!saved.from||!saved.to)&&(cityName(names,left)||
     /^[\p{L}\p{Pd}]+$/u.test(left)&&cityName(names,right.trim().replace(/^(?:из|в|до) /u,''))))return {...saved};
   const field=editField(saved,left,names,right);
   if(!field)return;
-  const fields={...saved};
+  // Keep the new day or opposite endpoint only when the alternatives
+  // vary a single field. A second full route can change both endpoints.
+  const years=field==='year'&&/^(?:на )?#(?: года)?$/u.test(dateShape(left))&&
+    others.every(value=>yearOnly.test(value.trim().replace(/^(?:на|в) /u,'')));
+  const cities=(field==='from'||field==='to')&&choiceField(left)===field&&
+    others.every(value=>cityName(names,value.trim().replace(field==='from'?/^из /u:/^(?:в|до) /u,'')));
+  const fields=(years||cities?parseOption(saved,left,names,previousDay):undefined)??{...saved};
   if(field==='day'&&/^(?:на )?[#~](?: или [#~])+(?: года)?$/u.test(dateShape(text)))details(fields,text);
   else delete fields[field];
   return fields;

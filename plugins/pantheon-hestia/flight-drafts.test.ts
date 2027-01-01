@@ -13,7 +13,7 @@ const expected='авиабилеты Казань Сочи Альфа-Треве
 
 const itinerary='Казань → Сочи, Альфа-Тревел, 2027-05-19, взрослых: 2, эконом, без багажа';
 
-async function fixture(){
+async function fixture(actor=11){
   const access={...settings,epoch:1,verified:true,membershipPaused:false,ownerPaused:false,calendarEnabled:false};
   const calls:string[]=[],queries:string[]=[];
   const bridge=new Bridge(async({action,command,source})=>{
@@ -29,7 +29,7 @@ async function fixture(){
   await bridge.setup(settings);
   let id=100;
   async function admit(text:string,extra:Record<string,unknown>={}){
-    const message={date:Math.floor(Date.now()/1000),message_id:++id,text,from:{id:11,is_bot:false},
+    const message={date:Math.floor(Date.now()/1000),message_id:++id,text,from:{id:actor,is_bot:false},
       chat:{id:-100111,type:'supergroup',is_forum:true},is_topic_message:true,message_thread_id:34,...extra};
     return bridge.admit('test',{update_id:id+10,message});
   }
@@ -204,6 +204,57 @@ test('a combined answer keeps the route and fare while asking only about the dat
     expect(summary).toContain(itinerary.replace('05-19','05-20'));
     approval(summary);
   }
+});
+
+for(const [incomplete,choice,question,answer,summary,query] of [
+  [complete.replace(' на 18 мая 2027',''),'Нет, на 19 мая 2027 или 2028 года',
+    'Казань → Сочи, Альфа-Тревел, 19 мая, взрослых: 2, эконом, без багажа. Год вылета?',
+    '2028',itinerary.replace('2027','2028'),expected.replace('2027','2028')],
+  [start.replace(' из Казани',''),'Из Томска в Сочи или в Коломбо',
+    'Вылет — Томск, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?',
+    'В Коломбо',itinerary.replace('Казань → Сочи','Томск → Коломбо').replace('05-19','05-18'),
+    expected.replace('Казань Сочи','Томск Коломбо').replace('05-19','05-18')],
+]){
+  for(const ready of [true,false]){
+    test(`a choice keeps newly supplied fields in a ${ready?'complete':'partial'} draft: ${choice}`,async()=>{
+      const {bridge,open,reply,response,blocked,search,queries}=await fixture();
+      await reply(ready?start:incomplete);
+      const old=ready?approval(await reply('В Сочи')):undefined;
+      const pending=old&&await open(old);
+      const edit=await open(choice);
+      await blocked(edit);
+      expect(bridge.allowed(edit,'budget.add')).toBeFalse();
+      if(pending&&old){
+        await blocked(pending);
+        await blocked(await open(old));
+      }
+      expect(response(edit)).toBe(question);
+      const resolved=await open(answer);
+      await blocked(resolved);
+      expect(bridge.allowed(resolved,'budget.add')).toBeFalse();
+      expect(response(resolved)).toContain(summary);
+      const current=approval(response(resolved));
+      expect(current).not.toBe(old);
+      expect((await search(await open(current))).status).toBe('ok');
+      expect(queries).toEqual([query]);
+    });
+  }
+}
+
+test('full route alternatives retain only shared endpoints and revoke the old approval',async()=>{
+  const {open,reply,response,blocked}=await fixture();
+  await reply(start);
+  const old=approval(await reply('В Сочи'));
+  const pending=await open(old);
+  const choice=await open('Из Томска в Коломбо или из Казани в Москву');
+  await blocked(choice);
+  await blocked(pending);
+  await blocked(await open(old));
+  expect(response(choice)).toEndWith('Уточните, пожалуйста, откуда летим, куда летим?');
+  expect(await reply('Из Казани')).toEndWith('Куда летим?');
+  const fare='Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. ';
+  expect(await reply('Из Томска в Коломбо или из Томска в Москву')).toBe('Вылет — Томск, '+fare+'Куда летим?');
+  expect(await reply('Из Томска в Коломбо или из Казани в Коломбо')).toBe('Прибытие — Коломбо, '+fare+'Откуда летим?');
 });
 
 test('conflicting years in grouped alternatives cannot supply a year for a short answer',async()=>{
@@ -455,11 +506,14 @@ test('wrong author, topic, epoch, stale timestamps, quotes and malformed confirm
   expect(queries).toEqual(['информация чай']);
 });
 
-for(const text of ['Отмени поиск. Код <code>','Отмени поиск <code>',
+for(const actor of [11,22])for(const text of ['Отмени поиск. Код <code>','Отмени поиск <code>',
+  'Отмени этот поиск. Код <code>','Отмена. Код <code>',
+  'Подтверждаю поиск <code>: трое взрослых','Да, подтверждаю: трое взрослых',
+  'В Коломбо — да, подтверждаю','В Коломбо — подтверждаю поиск <code>',
   'Да, подтверждаю. Трое взрослых','Трое взрослых. Да, подтверждаю',
   'Да, подтверждаю. В Москву','В Москву. Да, подтверждаю','Подтверждаю поиск <code>. Трое взрослых']){
-  test(`cancellation or a correction with assent revokes pending and repeated approval: ${text}`,async()=>{
-    const {bridge,open,reply,response,blocked,calls}=await fixture();
+  test(`cancellation or a correction with assent revokes pending and repeated approval: ${actor} ${text}`,async()=>{
+    const {bridge,open,reply,response,blocked,calls}=await fixture(actor);
     await reply(start);
     const old=approval(await reply('В Сочи'));
     const pending=await open(old);
@@ -469,7 +523,7 @@ for(const text of ['Отмени поиск. Код <code>','Отмени пои
     expect(calls).toEqual([]);
     await blocked(pending);
     await blocked(await open(old));
-    if(text.startsWith('Отмени')){
+    if(text.startsWith('Отмен')){
       expect(response(edit)).toBe('Поиск отменён.');
       expect(await reply('На 19 мая')).toBe('');
     }
@@ -483,9 +537,12 @@ test('stale or untrusted cancellations and corrections preserve the current appr
   const current=approval(await reply('На 19 мая'));
   const pending=await open(current);
   await blocked(await open('Отмени поиск '+old.slice(-8)));
+  await blocked(await open('Отмена. Код '+old.slice(-8)));
+  await blocked(await open(old+': трое взрослых'));
   await blocked(await open(old+'. Трое взрослых'));
   await blocked(await open('Да, подтверждаю'));
-  for(const text of ['Отмени поиск. Код '+current.slice(-8),'Да, подтверждаю. В Москву']){
+  for(const text of ['Отмени поиск. Код '+current.slice(-8),'Да, подтверждаю. В Москву',
+    'Отмени этот поиск. Код '+current.slice(-8),current+': трое взрослых','В Коломбо — да, подтверждаю']){
     await blocked(await open(text,{from:{id:22,is_bot:false}}));
     await blocked(await open(text,{quote:{text}}));
     expect(await admit(text,{forward_origin:{type:'user'}})).toBeNull();

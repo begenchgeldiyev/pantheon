@@ -69,7 +69,10 @@ function isAssent(words:string){
 // Scope weak signals (a qualifier, ticket or time) to the command that
 // owns them. Still check every clause for a mixed flight instruction.
 function independentTask(text:string,words:string,names:PublicNames,fields:Fields){
-  const clauses=text.split(/[!?;…]|[.,](?!\d)| (?:и|а) /u)
+  // Keep numeric ranges (including 17:30 — 18:00) and hyphenated names
+  // together. A colon after an eight-digit version still starts a clause.
+  const grouped=text.replace(/(?<=\b\d{1,4}) ?\p{Pd} ?(?=\d{1,4}\b)/gu,'-');
+  const clauses=grouped.split(/[!?;…–—]|[.,](?!\d)|(?<!\b\d{1,2}):|:(?!\d)| \p{Pd}|\p{Pd} | (?:и|а) /u)
     .map(part=>{
       const body=replyWords(part);
       const financial=payment.test(body)&&amount.test(part)||credited.test(body)||noCredit.test(body)||cashbackReport.test(body);
@@ -120,7 +123,9 @@ function independentTask(text:string,words:string,names:PublicNames,fields:Field
 
 function draftReply(words:string,names:PublicNames){
   const body=words.replace(assent,'').trim();
-  if(cancelReply.test(body))return 'cancel';
+  // Match the same cancellation with or without a code. observe checks
+  // every reference against the initiator's current version before acting.
+  if(cancelReply.test(body.replace(version,'').trim()))return 'cancel';
 
   // Look at the command before scanning its arguments for dates or conditions.
   const request=body.replace(/^(?:нет |я |а |но |однако |только |лучше )+/u,'');

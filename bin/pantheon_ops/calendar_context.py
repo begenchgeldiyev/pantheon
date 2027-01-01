@@ -676,15 +676,18 @@ def linked_request(db, key, item, now, existing):
             if member.status != 'unknown' and not (member.status == 'verified' and 'classification' in member.plan):
                 return group.response(now)
             result = resolve(db, member.key, item, now, member.status, member.plan)
-            if member.status == 'unknown' and result['status'] != 'unknown':
+            status = result.pop('status')
+            if member.status == 'unknown' and status != 'unknown':
+                member.status = status
                 member.touched = now
                 if group.id is not None:
                     group.save(db)
-            # A failed recheck of a historical receipt affects this response only.
-            member.status = result.pop('status')
             if 'summary' in result:
                 result['summaryStatus'] = result.pop('summary')
-            return {**group.response(now), **result}
+            # A failed historical check affects only the evidence for this call.
+            # The group owns the pending write and its corresponding lookup.
+            response = group.response(now, 'unknown' if status == 'unknown' else None)
+            return {**result, **response}
         if type(item.get('revision')) is not int or item['revision'] != group.revision:
             return group.response(now, 'stale')
         if group.expired(now):

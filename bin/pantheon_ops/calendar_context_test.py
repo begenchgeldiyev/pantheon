@@ -439,6 +439,67 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(result['status'], 'stale')
         self.assertNotIn('fields', result)
 
+    def test_partial_historical_recheck_preserves_the_pending_write_and_its_lookup(self):
+        for lunch_first in (False, True):
+            with self.subTest(lunch_first=lunch_first):
+                self.db = self.root / f'historical-{lunch_first}.sqlite'
+                self.events = [self.book]
+                reading = dict(self.first, operation='update', event=self.book, change='shorten',
+                               minutes=30, override=self.work)
+                lunch = dict(self.lunch, operation='create', summary='Обед', override=self.personal,
+                             **self.window('12:30', '13:00'))
+                start, other = (lunch, reading) if lunch_first else (reading, lunch)
+                staged = self.run_item('stage', **start, requireLabel=True, events=self.events)
+                pair = self.run_item('stage', **other, requireLabel=True, events=self.events,
+                                     related=self.lunch if lunch_first else self.first, revision=staged['revision'])
+                first = self.advance(pair)
+                self.assertEqual(first['write'], self.first)
+                moved = {**self.book, **first['fields']}
+                self.events = [moved]
+                self.settle(first, event=moved, readbackToken='reading')
+                checked = self.settle(first, event=moved, readbackToken='reading', verifiedLabel='work')
+                saved = self.run_item('status', **self.first)
+                self.assertEqual(saved['status'], 'verified')
+
+                def recheck():
+                    before = self.run_item('inspect', related=self.lunch)
+                    for change in (dict(colorId='7'), dict(id='wrong'), dict(end=self.book['end'])):
+                        with self.subTest(change=change):
+                            result = self.settle(first, event=dict(moved, **change))
+                            self.assertEqual(result['status'], 'unknown')
+                            self.assertEqual(result.get('write'), before.get('write'))
+                            self.assertEqual(result['lookup'], before.get('lookup', {'eventId': 'one'}))
+                            self.assertEqual(result['summary'], before['summary'])
+                            self.assertEqual(result['revision'], before['revision'])
+                            self.assertNotIn('fields', result)
+                            self.assertNotIn('labelStatus', result)
+                            if 'colorId' in change:
+                                self.assertEqual(result['color'], 'unknown')
+                            else:
+                                self.assertNotIn('color', result)
+                    self.assertEqual(self.run_item('inspect', related=self.lunch), before)
+                    self.assertEqual(self.run_item('status', **self.first), saved)
+
+                recheck()
+                second = self.advance(checked)
+                self.assertEqual(second['write'], self.lunch)
+                meal = dict(second['fields'], id='meal')
+                marker = meal['extendedProperties']['private']
+                self.assertEqual(self.run_item('inspect', related=self.lunch)['lookup'], marker)
+                recheck()
+                partial = self.settle(second, event=dict(meal, colorId='7'))
+                self.assertEqual(partial['lookup'], marker)
+                recheck()
+                pending = self.settle(second, event=meal, readbackToken='lunch')
+                self.assertEqual(pending['lookup'], {'eventId': 'meal'})
+                self.assertEqual(pending['labelStatus'], 'unknown')
+                recheck()
+                self.assertNotIn('fields', self.advance(pending))
+                done = self.settle(second, event=meal, readbackToken='lunch', verifiedLabel='personal')
+                self.assertEqual(done['status'], 'verified')
+                recheck()
+                self.assertNotIn('fields', self.advance(done))
+
     def test_linked_project_create_reserves_rule_key_and_verifies_latest_readback(self):
         self.remember()
         self.events = []

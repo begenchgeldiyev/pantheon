@@ -175,14 +175,24 @@ export class FlightDrafts {
     const now=Date.now();
     for(const [id,draft] of this.drafts)if(draft.expires<=now)this.drafts.delete(id);
     const id=key(turn),saved=this.drafts.get(id),sequence=Number(turn.origin.message);
-    const raw=msg.text??msg.caption??'',text=normalize(raw);
+    // A Telegram address is outside the instruction. Strip it from both
+    // views so the handle supplies no words and every other mask stays put.
+    const source=msg.text??msg.caption??'',entities=Array.isArray(msg.entities)?msg.entities:[];
+    const mention=source.match(/^(@[a-zA-Z0-9_]+),?\s+/u);
+    const start=mention&&entities.some(e=>e?.type==='mention'&&e.offset===0&&e.length===mention[1].length)?mention[0].length:0;
+    const raw=source.slice(start),text=normalize(raw);
+    participant=participant.slice(start);
     const request=withoutTripLabel(participant);
     const words=replyWords(text),versions=words.match(version),attempted=attemptedConfirmation(words,!!versions);
     const initial=attempted?undefined:flightFields(request,names);
-    const formatted=Array.isArray(msg.entities)&&msg.entities.some(e=>e?.type==='code'||e?.type==='pre');
+    // participantText validates mask ranges only. Malformed formatting
+    // alongside a valid mask must not make the turn eligible either.
+    const plainEntities=entities.every(e=>typeof e?.type==='string'&&e.type&&e.type!=='code'&&e.type!=='pre'&&
+      Number.isSafeInteger(e.offset)&&Number.isSafeInteger(e.length)&&e.offset>=0&&e.length>0&&e.offset+e.length<=source.length);
     const quoted=(initial?request:raw).search(quotes)>=0;
-    const clean=!!msg.text&&participant===raw&&!msg.quote&&!msg.reply_to_message&&!msg.caption&&!formatted&&
+    const plain=!!msg.text&&!msg.quote&&!msg.reply_to_message&&!msg.caption&&plainEntities&&
       !msg.photo&&!msg.document&&!msg.video&&!msg.media_group_id&&!quoted;
+    const clean=plain&&participant===raw;
     const original=clean&&!msg.voice;
     const fresh=msg.date*1000>now-lifetime&&msg.date*1000<=now+60000;
     const later=!saved||sequence>saved.after&&msg.date>=Math.floor(saved.issued/1000);
@@ -193,7 +203,7 @@ export class FlightDrafts {
     // Even a malformed attempt in a topic with no draft must stay out of
     // generic tools. Never consult another topic or author for a code.
     if(code){
-      if(original&&fresh&&later&&saved&&code===saved.code)record(flightResult(saved.fields),saved);
+      if(!start&&original&&fresh&&later&&saved&&code===saved.code)record(flightResult(saved.fields),saved);
       else record();
       return;
     }
@@ -217,12 +227,16 @@ export class FlightDrafts {
     if(original&&reply==='independent')return;
     // A verified voice may authorize its own complete one-shot request.
     // Only original text can create, revise or confirm a multi-turn draft.
-    const spokenRequest=verifiedVoice&&clean&&initial&&!initial.revised&&!flightQuestion(initial);
-    if((!original&&!spokenRequest)||(active&&!saved&&!initial)){
-      // A foreign continuation can only veto tool use on that turn.
-      // A masked city can justify a question, never a lookup or an edit.
-      if(initial)record({clarify:!quoted&&flightQuestion(initial)?flightSummary(initial)+'. '+flightQuestion(initial):''});
-      else if(alfa||reply||active&&reviseFlight(active.fields,raw.replace(quotes,' '),names))record();
+    const missing=initial&&flightQuestion(initial);
+    const spokenRequest=verifiedVoice&&clean&&initial&&!initial.revised&&!missing;
+    // participantText masks untrusted spans and returns no text for invalid
+    // ranges. Require an unmasked instruction and seller, and whole words.
+    // A masked request can only start an incomplete draft.
+    const partial=plain&&!msg.voice&&!clean&&missing&&
+      !/[\p{L}\p{M}\d]\||\|[\p{L}\p{M}\d]/u.test(participant);
+    if((!original&&!spokenRequest&&!partial)||(active&&!saved&&!initial)){
+      // Only ask a question once there is a draft to receive the answer.
+      if(initial||alfa||reply||active&&reviseFlight(active.fields,raw.replace(quotes,' '),names))record();
       return;
     }
     const fields=initial??(saved&&!versions?reviseFlight(saved.fields,raw,names):undefined);
@@ -237,8 +251,8 @@ export class FlightDrafts {
       return;
     }
     if(!fresh||!later){record();return}
-    const trip=!!initial&&explicitTrip.test(participant);
-    const question=flightQuestion(fields);
+    const trip=clean&&!!initial&&explicitTrip.test(participant);
+    const question=initial?missing:flightQuestion(fields);
     const flight=flightResult(fields);
     if(initial&&!fields.revised&&!question&&flight.query){
       this.drafts.delete(id);

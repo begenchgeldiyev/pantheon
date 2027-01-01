@@ -1265,7 +1265,8 @@ test('Alfa: explicit tool search uses trusted route and source, not a model fare
 test('Alfa: missing or quoted route needs clarification; quoted intent and negation do not trigger search',async t=>{
   const {begin,sent}=await questions(t,undefined,{...publicNames,'л акуила':['city_qaq','Л’Акуила']});
   const queries=[];
-  for(const [i,quoted] of ['Коломбо','Альфа Травел',tickets,null].entries()){
+  // Check negation before the quoted destination opens a draft.
+  for(const [i,quoted] of ['Альфа Травел',tickets,null,'Коломбо'].entries()){
     const u=update(920+i,quoted?tickets:'Не '+tickets);
     if(quoted)u.message.entities=[{type:'blockquote',offset:tickets.indexOf(quoted),length:quoted.length}];
     const turn=await begin(u,async q=>{queries.push(q);return null});
@@ -1366,6 +1367,29 @@ test('Alfa: collect only the destination, revise the date and search exactly the
   for(const op of ['budget.list','calendar.list','watch.list'])
     assert.deepEqual((await check.call(op,{})).data.items,[],op);
   await check.end('NO_REPLY');
+});
+
+test('Alfa: a quoted destination leaves a guarded draft with only the new request’s public fields',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  const request=kazan.replace('из Казани','из Казани в Сочи');
+  const entities=[{type:'blockquote',offset:request.indexOf('Сочи'),length:'Сочи'.length}];
+  for(const replace of [false,true]){
+    const before=queries.slice();
+    if(replace)await reply(tickets.replace(' в Коломбо',''));
+    const old=replace&&confirmation(await reply('В Коломбо'));
+    const pending=old&&await open(old);
+    await blocked(request,{extra:{entities}});
+    assert.equal(sent.at(-1).part.text,'Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+    if(pending){
+      await pending.end('NO_REPLY');
+      await blocked(old);
+    }
+    await blocked('В Сочи');
+    const current=confirmation(sent.at(-1).part.text);
+    assert.deepEqual(queries,before);
+    await reply(current);
+    assert.deepEqual(queries,[...before,sochiQuery.replace('05-19','05-18')]);
+  }
 });
 
 test('Alfa: a ticket gift, shopping list and dated purchase preserve the pending flight proposal',async t=>{

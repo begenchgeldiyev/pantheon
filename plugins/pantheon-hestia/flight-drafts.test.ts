@@ -4,7 +4,7 @@ import type {TrustedTurn} from './contracts.ts';
 import type {Research} from './research.ts';
 
 const names={'альфа тревел':['alfa_travel','Альфа-Тревел'],'казани':['city_kzn','Казань'],
-  'новосибирска':['city_ovb','Новосибирск'],
+  'новосибирска':['city_ovb','Новосибирск'],'сингапур':['country_sg','Сингапур'],
   'сочи':['city_aer','Сочи'],'москву':['city_mow','Москва'],'москва':['city_mow','Москва'],
   'казань':['city_kzn','Казань'],'томска':['city_tof','Томск'],'коломбо':['city_cmb','Коломбо']} as const;
 const settings:Settings={account:'test',forum:'-100111',pair:['11','22'],bot:'33',topics:{},terms:{tea:'чай'},watchRules:[]};
@@ -13,6 +13,7 @@ const complete=start.replace('из Казани','из Казани в Сочи'
 const expected='авиабилеты Казань Сочи Альфа-Тревел 2027-05-19 взрослых: 2 эконом без багажа';
 
 const itinerary='Казань → Сочи, Альфа-Тревел, 2027-05-19, взрослых: 2, эконом, без багажа';
+const classQuestion='Класс перелёта (ответьте «Эконом»)?';
 
 async function fixture(actor=11){
   const access={...settings,epoch:1,verified:true,membershipPaused:false,ownerPaused:false,calendarEnabled:false};
@@ -86,6 +87,56 @@ test('collection only asks for the missing field and submits the corrected publi
   expect(queries).toEqual([expected]);
 });
 
+test('a Telegram text_link masks the destination and only the confirmed reply is searched',async()=>{
+  const {bridge,open,blocked,response,search,queries,calls}=await fixture();
+  const first=await open(complete,{entities:[
+    {type:'text_link',url:'https://example.org',offset:complete.indexOf('Сочи'),length:'Сочи'.length},
+  ]});
+  expect(response(first)).toBe('Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+  const answer=await open('В Москву');
+  for(const turn of [first,answer]){
+    await blocked(turn);
+    expect((await bridge.invoke(turn,'budget.add',{})).status).toBe('denied');
+  }
+  expect(calls).toEqual([]);
+  expect(response(answer)).toContain(itinerary.replace('Сочи','Москва').replace('05-19','05-18'));
+  const code=approval(response(answer));
+  expect((await search(await open(code))).status).toBe('ok');
+  expect(queries).toEqual([expected.replace('Сочи','Москва').replace('05-19','05-18')]);
+});
+
+const mention='@hestia_bot';
+const addressed={entities:[{type:'mention',offset:0,length:mention.length}]};
+test('a leading Telegram mention preserves a complete one-shot request',async()=>{
+  const {open,search,queries}=await fixture();
+  expect((await search(await open(mention+' '+complete,addressed))).status).toBe('ok');
+  expect(queries).toEqual([expected.replace('05-19','05-18')]);
+});
+
+test('an addressed request starts collection but confirmation must still be exact',async()=>{
+  const {bridge,open,blocked,response,search,queries}=await fixture();
+  await blocked(await open(mention+' '+start,addressed));
+  const city=await open('В Сочи');
+  await blocked(city);
+  expect(bridge.allowed(city,'budget.add')).toBeFalse();
+  const code=approval(response(city));
+  await blocked(await open(mention+' '+code,addressed));
+  expect((await search(await open(code))).status).toBe('ok');
+  expect(queries).toEqual([expected.replace('05-19','05-18')]);
+});
+
+test('an addressed cancellation revokes pending and repeated approval',async()=>{
+  const {open,reply,blocked,response}=await fixture();
+  await reply(start);
+  const code=approval(await reply('В Сочи'));
+  const pending=await open(code);
+  const cancel=await open(mention+' Отмени поиск',addressed);
+  await blocked(cancel);
+  await blocked(pending);
+  await blocked(await open(code));
+  expect(response(cancel)).toBe('Поиск отменён.');
+});
+
 test('ambiguous fields stay unresolved and unrelated known fields survive each reply',async()=>{
   const {reply,open,blocked,queries}=await fixture();
   for(const [ambiguous,question,fix] of [
@@ -97,10 +148,11 @@ test('ambiguous fields stay unresolved and unrelated known fields survive each r
     [complete.replace('18 мая','31 апреля'),'Дата вылета?','На 18 мая'],
     [complete.replace(' 2027',''),'Год вылета?','2027'],
     [complete.replace('двое взрослых','двое взрослых или трое взрослых'),'Сколько взрослых?','Двое взрослых'],
-    [complete.replace('эконом','эконом или бизнес'),'Подходит ли экономкласс?','Эконом'],
+    [complete.replace('эконом','эконом или бизнес'),classQuestion,'Эконом'],
     [complete+' или с багажом','С багажом или без багажа?','Без багажа'],
   ]){
     expect((await reply(ambiguous)).split('. ').at(-1)).toBe(question);
+    if(question===classQuestion)expect(await reply('Да')).not.toContain('Подтверждаю поиск');
     const summary=await reply(fix);
     expect(summary).toContain(itinerary.replace('05-19','05-18'));
     approval(summary);
@@ -157,7 +209,7 @@ for(const [detail,question,fix] of [
   ['18 мая 2027, двое взрослых или трое эконом без багажа','Сколько взрослых?','Двое'],
   ['18 мая 2027, двое взрослых либо четверо, эконом, без багажа','Сколько взрослых?','Двое'],
   ['18 мая 2027 двое взрослых эконом с багажом или без','С багажом или без багажа?','Без багажа'],
-  ['18 мая 2027, двое взрослых, эконом или комфорт, без багажа','Подходит ли экономкласс?','Эконом'],
+  ['18 мая 2027, двое взрослых, эконом или комфорт, без багажа',classQuestion,'Эконом'],
   ['18 мая 2027, двое взрослых, эконом, без багажа, либо с чемоданом','С багажом или без багажа?','Без багажа'],
   ['18 мая 2027, двое взрослых, эконом, без багажа. Или с чемоданом','С багажом или без багажа?','Без багажа'],
 ]){
@@ -209,7 +261,16 @@ test('a combined answer keeps the route and fare while asking only about the dat
 
 const tomskSummary=itinerary.replace('Казань → Сочи','Томск → Коломбо').replace('05-19','05-18');
 const tomskQuery=expected.replace('Казань Сочи','Томск Коломбо').replace('05-19','05-18');
+const revisedFare='Альфа-Тревел, 2027-05-19, взрослых: 2, эконом, с багажом';
+const revisedQuery='Альфа-Тревел 2027-05-19 взрослых: 2 эконом с багажом';
 for(const [incomplete,choice,question,answer,summary,query] of [
+  [start,'В Неизвестноград, на 19 мая, с багажом','Вылет — Казань, '+revisedFare+'. Куда летим?',
+    'В Москву','Казань → Москва, '+revisedFare,'авиабилеты Казань Москва '+revisedQuery],
+  [start,'Из Томска в Сингапур, на 19 мая, с багажом','Вылет — Томск, '+revisedFare+'. Куда летим?',
+    'В Сочи','Томск → Сочи, '+revisedFare,'авиабилеты Томск Сочи '+revisedQuery],
+  [start.replace('из Казани','в Сочи'),'Из Неизвестнограда в Коломбо, на 19 мая, с багажом',
+    'Прибытие — Коломбо, '+revisedFare+'. Откуда летим?',
+    'Из Томска','Томск → Коломбо, '+revisedFare,'авиабилеты Томск Коломбо '+revisedQuery],
   [complete.replace(' на 18 мая 2027',''),'Нет, на 19 мая 2027 или 2028 года',
     'Казань → Сочи, Альфа-Тревел, 19 мая, взрослых: 2, эконом, без багажа. Год вылета?',
     '2028',itinerary.replace('2027','2028'),expected.replace('2027','2028')],
@@ -458,7 +519,7 @@ test('a trailing option only questions the named field, including conflicting ex
     [', или трое взрослых','Сколько взрослых?','Трое взрослых'],
     [' либо трое','Сколько взрослых?','Трое взрослых'],
     [' либо на двоих','Сколько взрослых?','Двое'],
-    [' или бизнес','Подходит ли экономкласс?','Эконом'],
+    [' или бизнес',classQuestion,'Эконом'],
     [' или 2028 года','Год вылета?','2027'],
     ['. Или в Москву','Куда летим?','В Сочи'],
     [', либо на 19 мая 2028','Дата вылета с годом?','На 18 мая 2027'],

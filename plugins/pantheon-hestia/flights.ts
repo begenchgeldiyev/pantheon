@@ -441,25 +441,29 @@ function parseOption(saved:Fields,text:string,names:PublicNames,previousDay=save
   const remaining=stripped.replace(/(?<![\p{L}\d])(?:на|для|вылет|года?|и)(?![\p{L}\d])/gu,' ')
     .replace(/[,;\s]+/gu,' ').trim();
   const cities:City[]=[];
+  const unresolved=new Set<'from'|'to'>();
+  const endpoint=(prefix:string)=>prefix==='из'?'from':'to';
   for(const part of remaining.split(/(?<!\p{L})(?=(?:из|в|до) )/u)){
     if(!part.trim())continue;
     const match=part.trim().match(/^(?:(из|в|до) )?(.+)$/u)!;
     const city=cityName(names,match[2]);
     if(!city){
-      // An unknown explicit route correction must revoke the previous code.
-      if(match[1]&&/^[\p{L}\p{Pd}]+$/u.test(match[2])){
-        if(match[1]==='из')delete fields.from;
-        else delete fields.to;
-        return fields;
-      }
-      return;
+      // An unknown explicit endpoint vetoes that side only. If the rest
+      // is unrelated, keep the veto without applying any other changes.
+      if(!match[1]||!/^[\p{L}\p{Pd}]+$/u.test(match[2]))return unresolved.size?fields:undefined;
+      const side=endpoint(match[1]);
+      unresolved.add(side);
+      delete fields[side];
+      continue;
     }
     const [key,term]=city;
     cities.push({key,term,previous:match[1]});
   }
-  if(!cities.length&&stripped===text)return;
+  if(!cities.length&&!unresolved.size&&stripped===text)return;
   if(cities.length===1&&!cities[0].previous&&fields.from&&fields.to)return;
-  route(fields,cities);
+  // Do not infer a side for a bare name beside an unresolved endpoint.
+  if(unresolved.size&&cities.some(city=>!city.previous))return fields;
+  route(fields,cities.filter(city=>!city.previous||!unresolved.has(endpoint(city.previous))));
   details(fields,text);
   if(text.includes('в одну сторону'))fields.returnTrip=false;
   if(text.includes('только взрослые'))fields.children=false;
@@ -482,7 +486,7 @@ export function flightQuestion(fields:Fields){
   if(!fields.to)missing.push('куда летим');
   if(!departure(fields))missing.push(fields.day&&!fields.year?'год вылета':fields.year?'дата вылета':'дата вылета с годом');
   if(!fields.count)missing.push('сколько взрослых');
-  if(!fields.economy)missing.push('подходит ли экономкласс');
+  if(!fields.economy)missing.push('класс перелёта (ответьте «Эконом»)');
   if(!fields.baggage)missing.push('с багажом или без багажа');
   if(fields.children)missing.push('только взрослые');
   if(fields.returnTrip)missing.push('в одну сторону');

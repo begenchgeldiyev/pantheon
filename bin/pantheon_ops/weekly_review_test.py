@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from weekly_review import Approval, DENIED, LIMIT, Request, ZONE, pages, review
+from weekly_review import Approval, DENIED, LIMIT, OVERSIZED, Request, ZONE, pages, review
 
 DUE = datetime(2026, 12, 28, 9, tzinfo=ZONE)
 WEEK = Request('session', 'activity', DUE - timedelta(days=7, hours=9), DUE - timedelta(hours=9))
@@ -202,8 +202,54 @@ class ReviewTest(unittest.TestCase):
                 facts = self.render(activity=producer([*pair, PLAN])).splitlines()[1]
                 self.assertIn('Факты: 1 — Бассейн.', facts)
                 self.assertIn('слишком длинная запись', facts)
+                self.assertIn('противоречивые записи', facts)
                 self.assertIn('подтверждено записей 1 из 2', facts)
                 self.assertNotIn('Прогулка', facts)
+
+    def test_producer_excludes_conflicts_even_if_only_one_page_survives(self):
+        rows = [dict(FACT, id='x', text='Ложный факт'), dict(FACT, id='z', text='Гамма'),
+                dict(FACT, id='x', text='Б' * 3850)]
+        for extra in ([], [dict(FACT, text='А' * 2200), dict(PLAN, text='В' * 2200)]):
+            replies = list(producer(rows + extra)(WEEK))
+            self.assertEqual(len(replies), 2 if extra else 1)
+            for reply in replies:
+                self.claimed.clear()
+                page = json.loads(reply['reply'])
+                self.assertNotIn('x', [row['id'] for row in page['records']])
+                facts = self.render(activity=lambda request: [reply]).splitlines()[1]
+                self.assertIn('противоречивые записи', facts)
+                self.assertNotIn('Ложный факт', facts)
+                if page['part'] == 1:
+                    self.assertIn('Гамма', facts)
+                if extra:
+                    self.assertIn('получено частей 1 из 2', facts)
+                else:
+                    self.assertIn('подтверждено записей 1 из 2', facts)
+
+    def test_oversized_conflict_does_not_displace_a_borderline_page(self):
+        short = dict(FACT, id='x', text='А' * 2200)
+        long = dict(FACT, id='x', text='Б' * 5000)
+        valid = [dict(FACT, id=str(i), text='В' * 2200) for i in range(8)]
+        last = dict(FACT, id='z', text='я' * 3858)
+        for rows in ([short, *valid, long, last], [*valid, long, last, short]):
+            self.claimed.clear()
+            replies = list(producer(rows)(WEEK))
+            self.assertTrue(all(units(reply['reply']) < LIMIT for reply in replies))
+            self.assertEqual([r for reply in replies for r in json.loads(reply['reply'])['records']],
+                             [*valid, last])
+            facts = self.render(activity=lambda request: replies).splitlines()[1]
+            self.assertIn('подтверждено записей 9 из 10', facts)
+            self.assertIn('противоречивые записи', facts)
+            self.assertIn('слишком длинная запись', facts)
+
+    def test_oversized_row_does_not_displace_a_row_that_fits_with_the_gap(self):
+        long = dict(FACT, text='А' * 5000)
+        raw, = pages(WEEK, [long, PLAN], complete=True)
+        exact = dict(PLAN, text=PLAN['text'] + 'я' * (4095 - units(raw)))
+        for rows in ([long, exact], [exact, long]):
+            reply, = pages(WEEK, rows, complete=True)
+            self.assertEqual(units(reply), 4095)
+            self.assertEqual(json.loads(reply)['records'], [exact])
 
     def test_malformed_truncated_or_wrong_binding_is_a_gap(self):
         def broken(request):
@@ -216,7 +262,8 @@ class ReviewTest(unittest.TestCase):
                     *[change(reply, **fields) for fields in [
                         dict(source='activity'), dict(run='old'), dict(start='wrong'),
                         dict(end='wrong'), dict(part=0), dict(part=True), dict(count=-1),
-                        dict(parts=0), dict(records=None), dict(complete=1)]]]
+                        dict(parts=0), dict(records=None), dict(complete=1),
+                        dict(record_flags=True), dict(record_flags=4), dict(record_flags=-1)]]]
 
         result = self.render(calendar=broken)
         self.assertIn('Факты: 1 — Прогулка', result)
@@ -306,28 +353,28 @@ class ReviewTest(unittest.TestCase):
                         for i in range(max(10, total))]
                 row = rows[index - 1]
                 envelope = dict(WEEK.binding(), part=index, parts=total, count=len(rows),
-                                complete=True, oversized=False, records=[row])
+                                complete=True, record_flags=0, records=[row])
                 row['text'] += 'я' * (size - units(compact(envelope)))
                 replies = list(pages(WEEK, rows, complete=True))
                 self.assertEqual(len(replies), total)
                 self.assertEqual(units(replies[index - 1]), size)
                 self.assertTrue(all(units(raw) < LIMIT for raw in replies))
                 decoded = [json.loads(raw) for raw in replies]
-                self.assertTrue(all(p['parts'] == total and not p['oversized'] for p in decoded))
+                self.assertTrue(all(p['parts'] == total and not p['record_flags'] for p in decoded))
                 self.assertEqual([r for p in decoded for r in p['records']], rows)
 
     def test_wider_total_cannot_discard_all_borderline_records(self):
         # Ten parts need an extra digit, but omitting just one row restores nine.
         row = dict(FACT, id='0')
         envelope = dict(WEEK.binding(), part=1, parts=9, count=10,
-                        complete=True, oversized=False, records=[row])
+                        complete=True, record_flags=0, records=[row])
         row['text'] += 'я' * (4095 - units(compact(envelope)))
         rows = [dict(row, id=str(i)) for i in range(9)] + [PLAN]
         replies = list(pages(WEEK, rows, complete=True))
         self.assertEqual(len(replies), 9)
         self.assertTrue(all(units(raw) < LIMIT for raw in replies))
         decoded = [json.loads(raw) for raw in replies]
-        self.assertTrue(all(p['parts'] == 9 and p['oversized'] for p in decoded))
+        self.assertTrue(all(p['parts'] == 9 and p['record_flags'] == OVERSIZED for p in decoded))
         self.assertEqual(decoded[-1]['records'], [PLAN])
 
     def test_serialized_size_boundary_and_oversized_record(self):
@@ -340,7 +387,7 @@ class ReviewTest(unittest.TestCase):
         self.assertLess(len(exact), 4095)
         too_big = dict(row, text=row['text'] + 'я')
         rejected, = pages(request, [too_big], complete=True)
-        self.assertTrue(json.loads(rejected)['oversized'])
+        self.assertEqual(json.loads(rejected)['record_flags'], OVERSIZED)
         self.assertEqual(json.loads(rejected)['records'], [])
         with self.assertRaises(ValueError):
             list(pages(Request('x' * LIMIT, 'activity', request.start, request.end), [], complete=True))

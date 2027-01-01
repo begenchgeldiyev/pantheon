@@ -7,6 +7,9 @@ from zoneinfo import ZoneInfo
 
 ZONE = ZoneInfo('Asia/Tomsk')
 LIMIT = 4096  # Exclusive, in JavaScript UTF-16 code units.
+# A single digit on every page, so reporting a gap never changes capacity.
+OVERSIZED = 1
+CONFLICT = 2
 DENIED = 'Обзор пропущен: запуск по расписанию не подтверждён.'
 
 
@@ -76,18 +79,15 @@ def _record(request, row):
     return _units(_json(row))
 
 
-def _pack(header, rows, total):
-    overhead = _units(_json(dict(header, part=1, parts=total, records=[])))
-    if overhead >= LIMIT:
-        raise ValueError('binding too large')
-    groups, oversized = [], []
+def _pack(rows, overhead):
+    groups, first_oversized = [], None
     remaining = 0
     for row, size in rows:
         if size + 1 >= remaining:  # Comma between records.
             index = len(groups) + 1
             capacity = LIMIT - overhead - (len(str(index)) - 1)
             if size >= capacity:
-                oversized.append(row['id'])
+                first_oversized = first_oversized or row['id']
                 continue
             groups.append([])
             remaining = capacity
@@ -95,7 +95,7 @@ def _pack(header, rows, total):
             remaining -= 1
         groups[-1].append(row)
         remaining -= size
-    return groups or [[]], oversized
+    return groups or [[]], first_oversized
 
 
 def pages(request, records, *, complete):
@@ -103,39 +103,47 @@ def pages(request, records, *, complete):
 
     Transport each yielded string separately. Never pass a pre-truncated reply here.
     """
-    rows, identities = [], {}
+    identities = {}
+    largest = 0
     for row in records:
         try:
             size = _record(request, row)
         except (ValueError, OverflowError):
             complete = False
             continue
-        row = row.copy()
-        if identities.get(row['id']) == row:
-            continue
-        identities[row['id']] = row
-        rows.append((row, size))
+        largest = max(largest, size)
+        key, entry = row['id'], (row.copy(), size)
+        if identities.setdefault(key, entry) != entry:
+            identities[key] = None  # No variant is safe even if a later page is lost.
 
-    header = dict(request.binding(), count=len(identities),
-                  complete=complete is True, oversized=False)
-    # Each retry either widens the total by a digit or removes at least one ID.
-    min_parts = 1
+    header = dict(request.binding(), count=len(identities), complete=complete is True, record_flags=0)
+    overhead = _units(_json(dict(header, part=1, parts=1, records=[])))
+    if overhead >= LIMIT:
+        raise ValueError('binding too large')
+    rows = {}
+    for key, entry in identities.items():
+        if entry is None:
+            header['record_flags'] |= CONFLICT
+        elif entry[1] + overhead < LIMIT:
+            rows[key] = entry
+
+    digits = 1
     while True:
-        groups, oversized = _pack(header, rows, min_parts)
-        if len(groups) >= 10 * min_parts:
-            min_parts *= 10
+        groups, first_oversized = _pack(rows.values(), overhead + digits - 1)
+        width = len(str(len(groups)))
+        if width > digits:
+            digits += 1
             continue
-        if not oversized:
+        if first_oversized is None:
             break
-        # If dropping rows shrinks the total's width, retry after just one
-        # omission. The shorter envelope may fit the other borderline rows.
-        if len(groups) < min_parts:
-            oversized = oversized[:1]
-        # Omit every variant of an oversized ID so a conflict cannot look verified.
-        omitted = set(oversized)
-        rows = [(row, size) for row, size in rows if row['id'] not in omitted]
-        header['oversized'] = True
-        min_parts = 1
+        header['record_flags'] |= OVERSIZED
+        if width == digits:
+            break
+        # A narrower total may fit the other borderline records.
+        del rows[first_oversized]
+        digits = 1
+    if largest + overhead + width - 1 >= LIMIT:  # Includes variants suppressed for conflicts.
+        header['record_flags'] |= OVERSIZED
     for index, group in enumerate(groups, 1):
         yield _json(dict(header, part=index, parts=len(groups), records=group))
 
@@ -157,11 +165,11 @@ def _decode(request, response):
     page = json.loads(raw, object_pairs_hook=_object)
     binding = request.binding()
     if (not isinstance(page, dict) or not binding.items() <= page.items()
-            or page.keys() - binding.keys() != {'part', 'parts', 'count', 'complete', 'oversized', 'records'}):
+            or page.keys() - binding.keys() != {'part', 'parts', 'count', 'complete', 'record_flags', 'records'}):
         raise ValueError
-    if (any(type(page[k]) is not int for k in ('part', 'parts', 'count'))
+    if (any(type(page[k]) is not int for k in ('part', 'parts', 'count', 'record_flags'))
             or not 1 <= page['part'] <= page['parts'] or page['count'] < 0
-            or type(page['complete']) is not bool or type(page['oversized']) is not bool
+            or type(page['complete']) is not bool or page['record_flags'] & ~(OVERSIZED | CONFLICT)
             or not isinstance(page['records'], list)):
         raise ValueError
     return page
@@ -184,8 +192,10 @@ def _collect(request, read):
                 gaps.add('расходятся итоги частей')
             if not page['complete']:
                 gaps.add('неполный охват недели')
-            if page['oversized']:
+            if page['record_flags'] & OVERSIZED:
                 gaps.add('слишком длинная запись')
+            if page['record_flags'] & CONFLICT:
+                gaps.add('противоречивые записи')
             # Even a disputed part can contradict an identity on a usable part.
             ids = []
             for row in page['records']:

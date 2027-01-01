@@ -263,6 +263,27 @@ test('skipping photo after six suggestions still asks about the actual numbered 
 });
 
 for(const format of ['messages','responses'] as const)for(const call of [undefined,{op:'photo',args:{subject:'pizza'}}]){
+  for(const size of [6,3]){
+    test(`${format} uses the ${size} suggestions after a numeric count with a ${call?'wrong':'skipped'} photo call`,async()=>{
+      const f=await fixture([],format);
+      const choices=six.slice(0,size);
+      await f.turn('Что на ужин?','Сколько вариантов предложить?');
+      await f.turn(String(size),numbered(choices));
+      expect(f.sent.map(x=>x.body.text)).toEqual([numbered(choices)]);
+      const result=await f.turn(bare,links,call);
+      if(call)expect(result.status).toBe('denied');
+      if(size===6){
+        f.expectChoices(choices);
+        await f.turn('2 и 3',links);
+        await f.photos([0,4]);
+        expect(f.queries).toHaveLength(2);
+      }else{
+        await f.photos(choices);
+        expect(f.queries).toHaveLength(3);
+      }
+    });
+  }
+
   test(`${format} history keeps the displayed order after a ${call?'denied':'skipped'} photo call`,async()=>{
     const f=await fixture([],format);
     await f.suggest(six);

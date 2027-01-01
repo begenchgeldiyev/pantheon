@@ -153,20 +153,10 @@ function dishList(text:string,terms:Record<string,string>){
 }
 
 function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>){
-  let cursor=history.length;
-  function previousTurn(){
-    if(!cursor)return;
-    const end=cursor;
-    while(cursor>0&&history[cursor-1].role!=='user')cursor--;
-    const items=history.slice(cursor,end);
-    const prior=cursor>0?historyText(history[--cursor].content):'';
-    const assistant=historyText(items.findLast(item=>item.role==='assistant')?.content);
-    const tool=items.findLast(item=>item.type==='function_call_output'||item.role==='tool');
-    return {request:historyResult(prior)?.text??prior,assistant,tool};
-  }
   const labels=new Set(Object.values(terms).map(name=>name.toLowerCase()));
-  function selection(value:unknown){
+  function intent(value:unknown):'ask'|string[]|undefined{
     if(typeof value!=='string')return;
+    if(asksForPhotos(value))return 'ask';
     const clean=value.trim().toLowerCase().replace(/[.!?…]+$/u,'').trim()
       .replace(/^пожалуйста[,\s]+/u,'').replace(/[,\s]+пожалуйста$/u,'').replace(/\s+и\s+/gu,' и ');
     const whole=clean.replace(/\s+/gu,' ');
@@ -177,50 +167,59 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
     }))];
     if(parts.every(part=>/^[1-6]$/.test(part)||labels.has(part)))return parts;
   }
-  const text=msg.text??msg.caption??'';
-  const bare=asksForPhotos(text);
-  const current=bare?undefined:selection(text);
-  if(!bare&&!current)return;
-  const unresolved=bare?{subjects:undefined}:undefined;
-  const selections=current?[current]:[];
-  const fromQuestion=(question:unknown)=>typeof question==='string'&&question.startsWith(photoQuestion+'\n')?
-    dishList(question,terms):undefined;
-  // Only a bare request can turn an ordinary suggestion list into choices.
-  // Replay consecutive clarifications from their source, ignoring hidden reordering.
-  let afterAsk=bare;
-  let fallbackQuestion:string|undefined;
-  let choices:string[]|undefined;
-  for(let turn=previousTurn();turn;turn=previousTurn()){
-    const result=historyResult(historyText(turn.tool?.output??turn.tool?.content));
-    if(result?.status==='clarify')choices=fromQuestion(result.data?.question);
-    if(choices)break;
-    if(typeof turn.request==='string'&&asksForPhotos(turn.request)){
-      afterAsk=true;
-      fallbackQuestion=turn.assistant;
-      continue;
-    }
-    const parts=selection(turn.request);
-    if(!parts){
-      choices=afterAsk?dishList(turn.assistant,terms):fromQuestion(turn.assistant);
-      break;
-    }
-    if(parts.length<4)return unresolved;
-    afterAsk=false;
-    fallbackQuestion=undefined;
-    selections.push(parts);
+  function priorIntent(item:Message){
+    const text=historyText(item.content);
+    return intent(historyResult(text)?.text??text);
   }
-  choices??=fromQuestion(fallbackQuestion);
-  for(const parts of selections.reverse()){
-    if(!choices||choices.length<4)return unresolved;
+  function select(parts:string[],choices:string[]){
     const selected:string[]=[];
     for(const part of parts){
       const key=/^[1-6]$/.test(part)?choices[Number(part)-1]:choices.find(k=>terms[k].toLowerCase()===part);
-      if(!key)return unresolved;
+      if(!key)return;
       if(!selected.includes(key))selected.push(key);
     }
-    choices=selected;
+    return selected;
   }
-  return {subjects:choices};
+  const current=intent(msg.text??msg.caption);
+  if(!current)return;
+  const fromQuestion=(question:unknown)=>typeof question==='string'&&question.startsWith(photoQuestion+'\n')?
+    dishList(question,terms):undefined;
+
+  // Replay consecutive follow-ups in order. Without a pending photo question,
+  // a number can be a count and the assistant's reply can be a fresh list.
+  const start=history.findLastIndex(item=>item.role==='user'&&!priorIntent(item));
+  let choices:string[]|undefined;
+  let pending=false;
+  for(let i=Math.max(start,0);i<history.length;){
+    const request=history[i].role==='user'?priorIntent(history[i++]):undefined;
+    let assistant:Message|undefined,tool:Message|undefined;
+    while(i<history.length&&history[i].role!=='user'){
+      const item=history[i++];
+      if(item.role==='assistant')assistant=item;
+      if(item.type==='function_call_output'||item.role==='tool')tool=item;
+    }
+    const result=historyResult(historyText(tool?.output??tool?.content));
+    const question=result?.status==='clarify'?fromQuestion(result.data?.question):undefined;
+    if(question){
+      choices=question;
+    }else if(request==='ask'){
+      choices??=fromQuestion(historyText(assistant?.content));
+    }else if(request&&pending&&choices){
+      // A completed choice hides the model's prose. Only another oversized
+      // choice leaves a new question, in the order the participant selected.
+      const selected=select(request,choices);
+      choices=selected&&selected.length>3?selected:undefined;
+    }else{
+      const reply=historyText(assistant?.content);
+      choices=dishList(reply,terms);
+      pending=reply.startsWith(photoQuestion+'\n')&&!!choices&&choices.length>3;
+      continue;
+    }
+    pending=!!choices&&choices.length>3;
+  }
+  if(current==='ask')return {subjects:choices};
+  const subjects=pending&&choices?select(current,choices):undefined;
+  if(subjects)return {subjects};
 }
 
 function validate(settings:Settings,cfg:any) {

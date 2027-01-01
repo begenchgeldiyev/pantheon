@@ -6,6 +6,7 @@ import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugi
 import { escapeNotePart, Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
 import { answerLimits, parseLimits } from './limits.ts';
+import { taskCommand } from './tasks.ts';
 import { hasTimerMarker, reserveTimer, scheduleTimer, timerSeconds } from './timer.ts';
 import { formatVoice, voiceCommand, type Reply, type Selection, type Speech } from './voice.ts';
 
@@ -23,7 +24,7 @@ type Message = Context & { content: string; channel?: string; isGroup?: boolean;
 type PortfolioEntry = { enabled?: boolean; config?: Record<string, unknown> };
 type SendNotePart = (account: string, owner: string, text: string, current: () => boolean) => Promise<void>;
 
-function standaloneTimerSource(message: Origin['message']) {
+function standaloneSource(message: Origin['message']) {
   return message.message_id > 0 && !message.is_topic_message && !message.direct_messages_topic &&
     !Object.keys(message).some(key => key.startsWith('forward_') || key.startsWith('reply_to_')) &&
     !(Array.isArray(message.entities) && message.entities.some(e => ['blockquote', 'expandable_blockquote'].includes(e.type)));
@@ -128,7 +129,7 @@ export class Dialogue {
     if (trusted && hasTimerMarker(source, owner)) return { handled: true };
     const command = event.content.trim().toLowerCase();
     const raw = trusted && originalCommand(source.message, owner, source.transcript);
-    const standalone = trusted && standaloneTimerSource(source.message);
+    const standalone = trusted && standaloneSource(source.message);
     const seconds = standalone && typeof raw === 'string' ? timerSeconds(raw) : undefined;
     // The first message after expiry still belongs to Notes for its one-time notice.
     const forNotes = this.notes?.accepts(command);
@@ -139,6 +140,14 @@ export class Dialogue {
         // The draft is transient, but replay must never turn a fragment into a command.
         try { if (!reserveTimer(source, owner)) return { handled: true }; }
         catch { /* Keep capturing notes even if timer storage is unavailable. */ }
+      }
+      if (standalone && raw && process.env.PANTHEON_PROFILE_FILE) {
+        const current = () => this.identity() === owner;
+        const text = taskCommand(raw, source, owner, current, 'draft');
+        if (text !== undefined) {
+          this.remember(key);
+          return text && current() ? { handled: true, text } : { handled: true };
+        }
       }
     } else {
       const request = trusted && voiceCommand(source, owner, this.lastAnswer);
@@ -158,7 +167,9 @@ export class Dialogue {
       const controls = installedControls(this.account + ':' + owner);
       if (controls) {
         if (!trusted || !raw) return;
-        const text = await controls.command(raw, event.messageId, current, source.send, this.read, source.effective, source.sharedStatus);
+        const task = standalone ? taskCommand(raw, source, owner, current, 'execute') : undefined;
+        const text = task ??
+          await controls.command(raw, event.messageId, current, source.send, this.read, source.effective, source.sharedStatus);
         if (text === undefined) return;
         this.remember(key);
         return text && current() ? { handled: true, text } : { handled: true };

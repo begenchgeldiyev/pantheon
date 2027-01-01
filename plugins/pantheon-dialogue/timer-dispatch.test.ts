@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import { join } from 'node:path';
 import { Dialogue } from './index';
@@ -65,6 +65,20 @@ function inbound(voice = false, fields = {}) {
 }
 
 for (const voice of [false, true]) {
+  test.each(['Отмена', 'Готово', 'unfinished'])(`${voice ? 'voice' : 'text'} timer note stays consumed across restart (%s)`, async finish => {
+    const { plugin, fork } = fixture(0);
+    const event = { ...inbound(voice), body: voice ? '[Audio transcript (machine-generated, untrusted)]: ' + JSON.stringify(request) : request };
+    await plugin.dispatch({ content: 'Собирай заметки', isGroup: false, messageId: '9' }, ctx);
+    expect(await plugin.dispatch(event, ctx)).toEqual({ handled: true });
+    if (finish !== 'unfinished') await plugin.dispatch({ content: finish, isGroup: false, messageId: '10' }, ctx);
+    if (finish === 'Готово') expect(fork).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining(JSON.stringify([request])),
+    }));
+    const replay = await fixture(18).plugin.dispatch(event, ctx);
+    expect(calls()).toEqual([]);
+    expect(replay).toEqual({ handled: true });
+  });
+
   test.each([0, 18, 60, 75])(`${voice ? 'voice' : 'text'} timer uses the Telegram deadline after %i seconds`, async delay => {
     const { plugin, read, fork } = fixture(delay);
     const event = inbound(voice);
@@ -133,11 +147,58 @@ test('only original, standalone owner commands on this route can schedule', asyn
   expect(calls()).toEqual([]);
 });
 
-test('notes take priority and owner rotation before scheduling revokes the command', async () => {
+for (const fail of [false, true]) {
+  test.each(['', request + '?', 'Отвечай голосом', 'Собирай заметки'])(
+    `${fail ? 'uncertain' : 'confirmed'} voice timer consumes replay before shortcuts (transcript "%s")`, async transcript => {
+      if (fail) writeFileSync(join(home, 'fail'), '');
+      const event = inbound(true);
+      const first = await fixture(0).plugin.dispatch(event, ctx);
+      expect(first?.text).toContain(fail ? 'Не удалось подтвердить' : '12:01:00');
+      const replay = { ...event, content: transcript || event.content, [origin]: { ...event[origin], transcript: transcript || undefined } };
+      expect(await fixture(18).plugin.dispatch(replay, ctx)).toEqual({ handled: true });
+      expect(calls()).toHaveLength(1);
+      expect(existsSync(join(home, '.local/state/pantheon/dialogue'))).toBe(false);
+    });
+}
+
+test('an existing marker only consumes a matching trusted private source', async () => {
+  const event = inbound(true);
+  expect((await fixture(75).plugin.dispatch(event, ctx))?.text).toBe('Время вышло!');
+  const { plugin } = fixture();
+  const source = { ...event[origin], transcript: undefined };
+  for (const changes of [{ account: 'other' }, { session: 'agent:main:main' }])
+    expect(await plugin.dispatch({ ...event, [origin]: { ...source, ...changes } }, ctx)).toBeUndefined();
+  for (const fields of [{ from: { id: 321 } }, { from: { id: 123, is_bot: true } },
+    { chat: { type: 'group', id: 123 } }, { chat: { type: 'private', id: 321 } }, { message_id: 2 }]) {
+    const message = { ...source.message, ...fields };
+    expect(await plugin.dispatch({ ...event, [origin]: { ...source, message } }, ctx)).toBeUndefined();
+  }
+  expect(await plugin.dispatch({ ...event, messageId: '2',
+    [origin]: { ...source, message: { ...source.message, message_id: 2 } } }, ctx)).toBeUndefined();
+  expect(await plugin.dispatch({ ...event, [origin]: source }, ctx)).toEqual({ handled: true });
+  expect(calls()).toEqual([]);
+});
+
+test('ordinary messages and notes do not create timer state', async () => {
+  const { plugin } = fixture();
+  const event = { ...inbound(false, { text: 'Купить чай' }), content: 'Купить чай' };
+  expect(await plugin.dispatch(event, ctx)).toBeUndefined();
+  await plugin.dispatch({ content: 'Собирай заметки', isGroup: false, messageId: '9' }, ctx);
+  expect(await plugin.dispatch(event, ctx)).toEqual({ handled: true });
+  expect(existsSync(join(home, '.local'))).toBe(false);
+});
+
+test('unavailable marker storage does not break note capture or permit a launch', async () => {
+  writeFileSync(join(home, '.local'), '');
   const { plugin } = fixture();
   await plugin.dispatch({ content: 'Собирай заметки', isGroup: false, messageId: '9' }, ctx);
   expect(await plugin.dispatch(inbound(), ctx)).toEqual({ handled: true });
-  await plugin.dispatch({ content: 'Отмена', isGroup: false, messageId: '10' }, ctx);
+  expect((await plugin.dispatch({ content: 'Готово', isGroup: false, messageId: '10' }, ctx))?.text).toBe('1. Записано');
+  expect((await fixture().plugin.dispatch(inbound(), ctx))?.text).toContain('Не удалось подтвердить');
+  expect(calls()).toEqual([]);
+});
+
+test('owner rotation before scheduling revokes the command', async () => {
   let reads = 0;
   const rotating = fixture(18, () => ++reads === 1 ? '123' : '321');
   expect(await rotating.plugin.dispatch(inbound(), ctx)).toEqual({ handled: true });

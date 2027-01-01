@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import type { Origin } from './controls.ts';
 
@@ -51,23 +51,44 @@ function checkMarker(stat: Stats) {
       stat.nlink !== 1 || stat.size !== 0) throw Error();
 }
 
-// Never release a claim, even on timeout. The wrapper might already have added the job.
-function reserve(home: string, key: string) {
+function markerPath(home: string, source: Origin, owner: string, create: boolean) {
+  const id = source.message.message_id;
+  if (!isAbsolute(home) || !/^[a-zA-Z0-9_-]{1,64}$/.test(source.account) || !/^[1-9]\d{0,18}$/.test(owner) ||
+      !Number.isSafeInteger(id) || id <= 0) throw Error();
   let dir = home;
   for (const part of ['.local', 'state', 'pantheon', 'timers']) {
     const parent = dir;
     dir = join(parent, part);
-    try {
-      mkdirSync(dir, { mode: 0o700 });
-      syncDirectory(parent);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    if (create) {
+      try {
+        mkdirSync(dir, { mode: 0o700 });
+        syncDirectory(parent);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
     }
     const stat = lstatSync(dir);
     if (!stat.isDirectory() || (stat.uid !== process.getuid?.() && stat.uid !== 0) || stat.mode & 0o022) throw Error();
     if (part === 'timers' && (stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o700)) throw Error();
   }
-  const path = join(dir, key);
+  return join(dir, `${source.account}.${owner}.${id}`);
+}
+
+export function hasTimerMarker(source: Origin, owner: string) {
+  const { chat, from } = source.message;
+  if (chat?.type !== 'private' || String(chat.id) !== owner || String(from?.id) !== owner || from?.is_bot) return false;
+  try {
+    checkMarker(lstatSync(markerPath(homedir(), source, owner, false)));
+    return true;
+  } catch {
+    // Only a valid marker suppresses unrelated input. New timers still require an exclusive write.
+    return false;
+  }
+}
+
+// Never release a claim, even on timeout. The wrapper might already have added the job.
+export function reserveTimer(source: Origin, owner: string, home = homedir()) {
+  const path = markerPath(home, source, owner, true);
   let fd;
   try { fd = openSync(path, 'wx', 0o600); }
   catch (error) {
@@ -76,7 +97,7 @@ function reserve(home: string, key: string) {
     return false;
   }
   try { checkMarker(fstatSync(fd)); fsyncSync(fd); } finally { closeSync(fd); }
-  syncDirectory(dir);
+  syncDirectory(dirname(path));
   return true;
 }
 
@@ -109,11 +130,9 @@ export async function scheduleTimer(source: Origin, owner: string, seconds: numb
   try {
     if (!current()) return;
     const home = homedir();
-    const { message_id: id, date } = source.message;
+    const { date } = source.message;
     const received = now();
-    if (!isAbsolute(home) || !/^[a-zA-Z0-9_-]{1,64}$/.test(source.account) || !/^[1-9]\d{0,18}$/.test(owner) ||
-        !Number.isSafeInteger(id) || id <= 0) return uncertain;
-    if (!reserve(home, `${source.account}.${owner}.${id}`)) return;
+    if (!reserveTimer(source, owner, home)) return;
     if (typeof date !== 'number' || !Number.isSafeInteger(date) || date <= 0 ||
         !Number.isSafeInteger(seconds) || seconds <= 0 || seconds > 3600 ||
         !Number.isSafeInteger(received) || date * 1000 > received) return uncertain;

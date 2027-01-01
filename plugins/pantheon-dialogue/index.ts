@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugin-sdk/plugin-entry';
 import { Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
-import { scheduleTimer, timerSeconds } from './timer.ts';
+import { hasTimerMarker, reserveTimer, scheduleTimer, timerSeconds } from './timer.ts';
 import { formatVoice, voiceCommand, type Reply, type Selection, type Speech } from './voice.ts';
 
 const replyFormat = Symbol.for('pantheon.telegram.reply-format');
@@ -144,28 +144,34 @@ export class Dialogue {
         (event.senderId && event.senderId !== owner)) return;
     const key = owner + ':' + event.messageId;
     if (this.recent.has(key)) return { handled: true };
+    const source = event[origin];
+    const trusted = source && source.account === this.account && source.session === route &&
+      source.message && String(source.message.message_id) === event.messageId;
+    // The same voice update can arrive with a different transcript or none at all.
+    if (trusted && hasTimerMarker(source, owner)) return { handled: true };
     const command = event.content.trim().toLowerCase();
-    if (!this.notes?.accepts(command)) {
-      const source = event[origin];
-      const trusted = source && source.account === this.account && source.session === route &&
-        String(source.message?.message_id) === event.messageId;
+    const raw = trusted && originalCommand(source.message, owner, source.transcript);
+    const seconds = trusted && typeof raw === 'string' ? timerRequest(source.message, raw) : undefined;
+    if (this.notes?.accepts(command)) {
+      if (trusted && seconds !== undefined) {
+        // The draft is transient, but replay must never turn a fragment into a command.
+        try { if (!reserveTimer(source, owner)) return { handled: true }; }
+        catch { /* Keep capturing notes even if timer storage is unavailable. */ }
+      }
+    } else {
       const request = trusted && voiceCommand(source, owner, this.lastAnswer);
       if (request) {
         this.remember(key, request.selection);
         const text = request.selection ? formatUnavailable : request.text;
         return text ? { handled: true, text } : { handled: true };
       }
-      const raw = trusted && originalCommand(source.message, owner, source.transcript);
       const current = () => this.identity() === owner && !this.notes?.collecting();
-      if (trusted && typeof raw === 'string') {
-        const seconds = timerRequest(source.message, raw);
-        if (seconds !== undefined) {
-          this.remember(key);
-          let text: string | undefined;
-          try { text = await scheduleTimer(source, owner, seconds, this.now, current); }
-          catch { text = 'Не удалось подтвердить таймер. Проверь напоминания.'; }
-          return text && current() ? { handled: true, text } : { handled: true };
-        }
+      if (trusted && seconds !== undefined) {
+        this.remember(key);
+        let text: string | undefined;
+        try { text = await scheduleTimer(source, owner, seconds, this.now, current); }
+        catch { text = 'Не удалось подтвердить таймер. Проверь напоминания.'; }
+        return text && current() ? { handled: true, text } : { handled: true };
       }
       const controls = installedControls(this.account + ':' + owner);
       if (controls) {

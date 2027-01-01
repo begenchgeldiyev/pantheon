@@ -29,7 +29,7 @@ type Entry={turn:TrustedTurn;msg:Message;research?:Research};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
   lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;photoOnly?:{subjects?:string[]};
-  photoQuestionPending?:boolean;timedOut?:boolean;ending?:boolean;tripResult?:string};
+  pendingDishes?:string[];timedOut?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
@@ -167,6 +167,12 @@ function dishList(text:string,terms:Record<string,string>){
   return keys;
 }
 
+// A legacy illustration is a selection only when it answers the pending menu.
+function selectedSubjects(args:Message|undefined,menu?:string[]):string[]|undefined{
+  if(Array.isArray(args?.subjects))return args.subjects;
+  if(args&&!args.generate&&menu?.includes(args.subject))return [args.subject];
+}
+
 function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>,
     resolveSubjects:(args:unknown)=>{name:string}[]|undefined){
   const labels=new Set(Object.values(terms).map(name=>name.toLowerCase()));
@@ -202,9 +208,17 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
 
   // Replay consecutive follow-ups in order. Without a pending photo question,
   // a number can be a count and the assistant's reply can be a fresh list.
-  const start=history.findLastIndex(item=>item.role==='user'&&!priorIntent(item));
+  // A tool can resolve a free-form reply. Replay its preceding menu too.
+  let hasTool=false;
+  const start=history.findLastIndex(item=>{
+    if(item.role==='tool'||item.type==='function_call_output')hasTool=true;
+    if(item.role!=='user')return false;
+    const stop=!hasTool&&!priorIntent(item);
+    hasTool=false;
+    return stop;
+  });
   let choices:string[]|undefined;
-  let pending=false;
+  let pending:string[]|undefined;
   for(let i=Math.max(start,0);i<history.length;){
     const request=history[i].role==='user'?priorIntent(history[i++]):undefined;
     let assistant:Message|undefined,recorded:string[]|undefined;
@@ -218,8 +232,8 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
       if(!recorded&&(item.type==='function_call_output'||item.role==='tool')){
         const result=historyResult(historyText(item.output??item.content));
         const call=item.role==='tool'?item.call:calls.get(item.call_id);
-        const keys=call?.args?.subjects;
-        const requests=call?.op==='photo'&&Array.isArray(keys)?resolveSubjects(call.args):undefined;
+        const keys=selectedSubjects(call?.args,pending);
+        const requests=call?.op==='photo'&&keys?resolveSubjects(call.args):undefined;
         if(result?.status==='clarify'){
           // Different keys can share a label. Only reverse the names when the call is absent.
           const question=result.data?.question;
@@ -235,20 +249,20 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
       choices=recorded;
     }else if(request==='ask'){
       choices??=fromQuestion(historyText(assistant?.content));
-    }else if(request&&pending&&choices){
+    }else if(request&&pending){
       // Keep the selection for a bare repeat, even after a miss. Only an
       // oversized selection leaves a question pending for another number.
-      choices=select(request,choices);
+      choices=select(request,pending);
     }else{
       const reply=historyText(assistant?.content);
       choices=dishList(reply,terms);
-      pending=reply.startsWith(photoQuestion+'\n')&&!!choices&&choices.length>3;
+      pending=reply.startsWith(photoQuestion+'\n')&&choices&&choices.length>3?choices:undefined;
       continue;
     }
-    pending=!!choices&&choices.length>3;
+    pending=choices&&choices.length>3?choices:undefined;
   }
   if(current==='ask')return {pending,photoOnly:{subjects:choices}};
-  const subjects=current&&pending&&choices?select(current,choices):undefined;
+  const subjects=current&&pending?select(current,pending):undefined;
   return {pending,photoOnly:subjects?{subjects}:undefined};
 }
 
@@ -407,7 +421,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         item.role!=='user'||body.input[i-1]?.role!=='user');
       history.pop();
       const {pending,photoOnly}=photoFollowup(entry.msg,history,photoTerms,resolveSubjects);
-      run.photoQuestionPending=pending;
+      run.pendingDishes=pending;
       run.photoOnly=photoOnly;
     }
     user.content.push(...blocks);run.ready=true;void run.status.setThinking();
@@ -429,7 +443,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     if(op==='reaction'){
       // The model may resolve a free-form choice later in this turn. Leave
       // the first output available without forcing an unrelated reply into photo mode.
-      if(run.photoQuestionPending||bridge.blocksReaction(turn))return denied;
+      if(run.pendingDishes||bridge.blocksReaction(turn))return denied;
       await run.status.idle();
       if(find(ctx)!==run||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return denied;
       const result=await deliver(turn.origin,[{kind:'reaction',emoji:args.emoji}],io);
@@ -439,7 +453,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     void run.status.setTool();
     if(op==='shopping.list')return shoppingList(args);
     if(requests){
-      if(Object.hasOwn(args,'subjects'))run.photoOnly??={};
+      const selected=selectedSubjects(args,run.pendingDishes);
+      if(selected)run.photoOnly??={};
       if(requests.length>3){
         const question=renderPhotoQuestion(requests);
         run.photos=[];
@@ -452,7 +467,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         const photos:Photo[]=[],missing:string[]=[];
         for(const request of requests){
           // A legacy subject/count call can also match a single selected dish.
-          const found=await illustrate(expected?{...request,count:1}:request,current);
+          const found=await illustrate(expected||selected?{...request,count:1}:request,current);
           if(!await current())return denied;
           if(found.length)photos.push(...found);
           else missing.push(request.name);

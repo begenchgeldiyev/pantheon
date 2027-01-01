@@ -12,7 +12,8 @@ const dishes=[
   ['shawarma','домашняя шаурма','shawarma'],['pizza','пицца','pizza'],['pilaf','плов','pilaf'],['omelette','омлет','omelette'],
 ];
 const jpeg=(index:number)=>Buffer.from([255,216,255,224,index,255,217]);
-const links='Сами фотографии прикрепить не получилось. Нажмите на название блюда.\nПаста с креветками\n'+
+const failure='Сами фотографии прикрепить не получилось.';
+const links=failure+' Нажмите на название блюда.\nПаста с креветками\n'+
   'https://yandex.ru/images/search?text=pasta\nhttps://yandex.ru/images/search?text=rice';
 const bare='Дай фотографии';
 const six=[3,0,4,2,1,5];
@@ -25,6 +26,7 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
   const settings={...defaults,terms:{...defaults.terms,...terms}};
   const queries:string[]=[],unexpected:string[]=[];
   async function commons(url:string){
+    if(url==='https://api.openai.com/v1/images/generations')return Response.json({data:[{b64_json:jpeg(99).toString('base64')}]});
     const u=new URL(url);
     if(u.hostname==='commons.wikimedia.org'){
       const query=u.searchParams.get('gsrsearch')!;
@@ -243,7 +245,7 @@ test('a line break inside one exact dish name keeps the whole choice',async()=>{
 test('a prepared album suppresses a false attachment failure even without links',async()=>{
   const f=await fixture();
   await f.askSix();
-  await f.turn('2 и 3','Сами фотографии прикрепить не получилось.',{op:'photo',args:{subjects:['shrimp_pasta','pilaf']}});
+  await f.turn('2 и 3',failure,{op:'photo',args:{subjects:['shrimp_pasta','pilaf']}});
   await f.photos([0,4]);
 });
 
@@ -379,16 +381,20 @@ for(const format of ['messages','responses'] as const){
     expect(JSON.parse(photos)).not.toHaveProperty('spaghetti');
   });
 
-  for(const [scenario,choices,missing,hidden] of [
+  for(const [scenario,choices,missing,hidden,legacy] of [
     ['hit',[2],[],undefined],
     ['hit with a different hidden list',[2],[],numbered([0,1])],
     ['partial miss',[2,4],[4],undefined],
     ['total miss',[2],[2],undefined],
+    ['legacy hit with links',[2],[],links,{subject:'shawarma'}],
+    ['legacy hit without links',[2],[],failure,{subject:'shawarma'}],
+    ['legacy hit with count',[2],[],undefined,{subject:'shawarma',count:3}],
+    ['legacy miss',[2],[2],undefined,{subject:'shawarma'}],
   ] as const){
     test(`${format} repeats a free-form selection despite suppressed text after a ${scenario}`,async()=>{
       const f=await fixture([...missing],format);
       const question=await f.askSix();
-      const call={op:'photo',args:{subjects:choices.map(i=>dishes[i][0])}};
+      const call={op:'photo',args:legacy??{subjects:choices.map(i=>dishes[i][0])}};
       const request=choices.length===1?'домашнюю шаурму':'домашнюю шаурму и плов';
       const wrong={op:'photo',args:{subjects:['pizza']}};
       const [photo,later]=await f.turn(request,hidden??question,missing.length?[call,wrong]:[call]);
@@ -401,7 +407,8 @@ for(const format of ['messages','responses'] as const){
         else await f.photos([2],missing.length?/плов/iu:undefined);
       }
       await checkOutput();
-      expect(await f.turn(bare,links,call)).toEqual(photo);
+      if(legacy)await f.turn(bare,links);
+      else expect(await f.turn(bare,links,call)).toEqual(photo);
       await checkOutput();
       const queries=choices.map(i=>dishes[i][2]+' filetype:bitmap');
       expect(f.queries).toEqual([...queries,...queries]);
@@ -409,6 +416,28 @@ for(const format of ['messages','responses'] as const){
       await checkOutput();
     });
   }
+
+  test(`${format} keeps legacy advice for an off-menu album and an explicit drawing`,async()=>{
+    const f=await fixture([],format);
+    const advice='Добавьте соус перед подачей.';
+    await f.askSix();
+    await f.turn('Нарисуй шаурму и дай совет',advice,{op:'photo',args:{subject:'shawarma',generate:true}});
+    expect(f.sent[0].body.get('caption')).toBe('Создано ИИ');
+    expect(f.sent[1].body.text).toBe(advice);
+    await f.turn(bare,links);
+    expect(f.sent[0].body.text).toContain('?');
+
+    await f.suggest([0,1,3,4]);
+    await f.turn(bare);
+    f.expectChoices([0,1,3,4]);
+    await f.turn('Покажи три фото шаурмы и дай совет',advice,{op:'photo',args:{subject:'shawarma',count:3}});
+    expect(f.sent.map(x=>x.method)).toEqual(['sendMediaGroup','sendMessage']);
+    expect(JSON.parse(f.sent[0].body.get('media'))).toHaveLength(3);
+    expect(f.sent[1].body.text).toBe(advice);
+    await f.turn(bare,links);
+    expect(f.sent[0].body.text).toContain('?');
+    expect(f.queries).toHaveLength(1);
+  });
 
   test(`${format} allows a reaction immediately after a free-form selection suppresses the old question`,async()=>{
     const f=await fixture([],format);

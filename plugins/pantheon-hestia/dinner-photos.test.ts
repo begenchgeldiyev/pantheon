@@ -417,6 +417,27 @@ for(const format of ['messages','responses'] as const){
     });
   }
 
+  for(const [request,count,reply] of [
+    ['Покажи три фото шаурмы и дай совет',3,'Добавьте соус перед подачей.'],
+    ['Дай 3 фотографии домашней шаурмы',3,'NO_REPLY'],
+    ['Передумал, как приготовить шаурму?',1,'Заверните начинку в лаваш.'],
+    ['Передумал, лучше дай рецепт шаурмы с фото',1,'Заверните начинку в лаваш.'],
+  ] as const){
+    test(`${format} keeps «${request}» independent of a pending menu containing shawarma`,async()=>{
+      const f=await fixture([],format);
+      await f.askSix();
+      const args=count===1?{subject:'shawarma'}:{subject:'shawarma',count};
+      await f.turn(request,reply,{op:'photo',args});
+      const media=count===1?'sendPhoto':'sendMediaGroup';
+      expect(f.sent.map(x=>x.method)).toEqual(reply==='NO_REPLY'?[media]:[media,'sendMessage']);
+      if(count===3)expect(JSON.parse(f.sent[0].body.get('media'))).toHaveLength(3);
+      if(reply!=='NO_REPLY')expect(f.sent[1].body.text).toBe(reply);
+      await f.turn(bare,links);
+      expect(f.sent[0].body.text).toContain('?');
+      expect(f.queries).toHaveLength(1);
+    });
+  }
+
   test(`${format} keeps legacy advice for an off-menu album and an explicit drawing`,async()=>{
     const f=await fixture([],format);
     const advice='Добавьте соус перед подачей.';
@@ -668,7 +689,7 @@ for(const format of ['messages','responses'] as const){
     await f.photos([0,4]);
   });
 
-  for(const choice of ['2 и 3?','2 и 3, пожалуйста','2 и\n3']){
+  for(const choice of ['2 и 3?','2 и 3, пожалуйста','2 и\n3','пасту с креветками и плов']){
     test(`${format} recognizes ${JSON.stringify(choice)} after a skipped photo call`,async()=>{
       const f=await fixture([],format);
       await f.suggest(six);

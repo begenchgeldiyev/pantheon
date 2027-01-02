@@ -739,6 +739,8 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
     const body=JSON.parse(data);
     requests.push(body);
     let text=ownerOutput??(silent?'NO_REPLY':JSON.stringify(body.input).includes(pixels)?'fixture green':'missing pixels');
+    if(JSON.stringify(body.input).includes('Поле task — только данные')||body.instructions?.includes('Поле task — только данные'))
+      text=JSON.stringify({title:'Редактирование покупок',body:'Разрешить менять плательщика после записи покупки.'});
     if(admission && !action) {
       const output=body.input.findLast(m=>m.type==='function_call_output')?.output;
       const receipt=december?JSON.parse(output):JSON.parse(JSON.parse(output).result.content[0].text);
@@ -977,8 +979,13 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
     (await (await load('dispatch-from-config.runtime.js')).r()).getReplyFromConfig;
   const {n:readTerminalOutcome}=await load('agent-run-terminal-outcome-BOQC0T2X.mjs');
   if(december){
+    const issuePosts=[];
     const originalFetch=globalThis.fetch;
     const fetch=t.mock.method(globalThis,'fetch',async(url,...args)=>{
+      if(String(url)==='https://api.github.com/repos/begenchgeldiyev/pantheon/issues'){
+        issuePosts.push(JSON.parse(args[0].body));
+        return Response.json({number:75,html_url:'https://github.com/begenchgeldiyev/pantheon/issues/75'},{status:201});
+      }
       if(String(url).startsWith('https://commons.wikimedia.org/'))return Response.json({query:{pages:[{
         title:'File:Rice.jpg',imageinfo:[{mime:'image/jpeg',thumburl:'https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Rice.jpg/1280px-Rice.jpg'}]}]}});
       if(String(url).startsWith('https://upload.wikimedia.org/'))return new Response(Buffer.from([255,216,255,1,255,217]),{headers:{'content-type':'image/jpeg'}});
@@ -1005,10 +1012,37 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       provider:'stale',model:'other',thinkLevel:'low',senderIsOwner:true,terminalReplyExpectation:'required',
       toolsAllow:['message','image_reply'],preparedRunAdmission:admit(cfg,runId,agentId,'fixture'),timeoutMs:30000,
       prompt,messageProvider:'telegram',inputProvenance,userTurnTranscriptRecorder:recorder});
-    fetch.mock.restore();
     assert.equal(pictures.length,2,JSON.stringify(requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')));
     assert.equal(result.meta.terminalReplyKind,'silent-empty',JSON.stringify(result.payloads));
     assert.equal((await repliesFor(result,undefined,{agentId,inputProvenance})).completion.outcome,'silent');
+
+    process.env.CLIPROXY_API_KEY='fixture';
+    process.env.PANTHEON_GITHUB_TOKEN_FILE=join(dir,'github-token');
+    writeFileSync(process.env.PANTHEON_GITHUB_TOKEN_FILE,'fixture-github',{mode:0o600});
+    t.after(()=>{delete process.env.PANTHEON_GITHUB_TOKEN_FILE;delete process.env.CLIPROXY_API_KEY});
+    const {issueTool}=await load('pantheon-image-reply.mjs');
+    const command={...message,message_id:1411,text:'Создай issue: разрешить исправление плательщика после покупки'};
+    const issueSource=await ingress(command);
+    const sourceKey=Symbol.for('pantheon.image.reply');
+    assert.equal((await ingress({...command,forward_origin:{type:'hidden_user'}}))[sourceKey]?.issue,undefined);
+    assert.equal((await ingress(command,[],{bufferedMessages:[message,command]}))[sourceKey],undefined);
+    assert.ok(issueSource[sourceKey]?.issue);
+    action={id:'request_issue',args:{}};
+    ownerOutput='Issue #75';
+    const finals=[];
+    await dispatch({ctx:issueSource,cfg,dispatcher:{getQueuedCounts:counts,getFailedCounts:counts,
+      waitForIdle:async()=>{},sendFinalReply(payload){finals.push(payload.text);return true;}}});
+    assert.equal(issuePosts.length,1,JSON.stringify(requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')));
+    assert.deepEqual(finals,['Issue #75']);
+    const handoff=sender({senderIsOwner:true,pantheonImageReply:issueSource[sourceKey]});
+    for(const recipient of ['main','seneca']){
+      const {calls}=await handoff(recipient,'подменённый текст');
+      const tool=issueTool(calls[0]);
+      assert.ok(tool);
+      assert.equal((await tool.execute('fixture',{})).details.number,75);
+    }
+    assert.equal(issuePosts.length,1);
+    fetch.mock.restore();
   }
   for(const [index,{output,reply,handoff,throwsAfterAcceptance,photo,text}] of ownerCases.entries()) {
     ownerOutput=output;

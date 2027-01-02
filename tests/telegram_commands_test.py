@@ -26,6 +26,7 @@ class TelegramCommandsTest(unittest.TestCase):
             (root / 'account-selection-UmyVcX3v.mjs').write_text('export const n=null;')
             (root / 'reply-payload-ZGNrJSsP.mjs').write_text('export const c=null,j=null,m=null,o=null,x=null;')
             (root / 'pantheon-zeus-research.mjs').write_text('export const researchAuthority=null,zeusResearch=null;')
+            (root / 'pantheon-github-issue.mjs').write_text('export const issueRequest=()=>{throw Error("unexpected issue request")};')
             (root / 'pantheon-agent-profiles.mjs').write_text('export const sharedQuotaSource=null;')
             (root / 'command-source-DRJinArP.mjs').write_text('export const r=source=>source.text;')
             subprocess.run(['bun', '--no-install', '-e', r"""

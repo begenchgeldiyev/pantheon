@@ -52,6 +52,60 @@ On upgrade, recheck the SDK, command and runner chunks, result shapes, the
 Unreadable photos call for missing details in text. No caption-only action,
 path selection or new vision provider is required.
 
+## GitHub issues through Zeus
+
+The owner can write «Гестия, заведи issue, чтобы можно было исправить
+плательщика после покупки» in a forum topic or «Сенека, создай GitHub Issue
+для улучшения отчёта» in the private chat. A clear command authorizes
+immediate publication in `begenchgeldiyev/pantheon`. Put all necessary public
+details in that text message. A reply containing only «Создай issue про это»
+requires clarification. Voice, media captions, forwarded messages, edits
+and batched private turns cannot authorize a write.
+
+Only the original owner's text following the command goes to an isolated
+Zeus run. The gateway checks for common credentials, contacts and long
+numbers in the task and in the generated title and description. These checks
+cannot identify every private detail. Leave names and sensitive information
+out of the command. A successful result includes the GitHub issue number
+and link in the original conversation. A separate message is a new request.
+
+### Stage and activate separately
+
+1. Stage the December runtime and, for the forum, the matching Hestia
+   plugin. Keep the existing owner binding, numeric Telegram owner in
+   `commands.ownerAllowFrom` and [model profiles](vision-profiles.md).
+   The gateway needs the Zeus profile, its loopback Responses provider,
+   `CLIPROXY_API_KEY`, and a writable private directory containing
+   `PANTHEON_PROFILE_FILE` and `connections.json`.
+2. At approved activation, provide a separate fine-grained GitHub token
+   limited to this repository with [Issues write permission](https://docs.github.com/en/rest/issues/issues#create-an-issue).
+   Set `PANTHEON_GITHUB_TOKEN_FILE` to the absolute path of a private
+   gateway-owned file (0600) outside all workspaces and recovery captures.
+   Keep its parent private. For a container, supply that file read-only in
+   the private integrations mount and use its in-container path. Allow HTTPS
+   to `api.github.com`. No agent needs shell access or a GitHub CLI.
+3. Manually incorporate the issue guidance in the Zeus and Seneca tool
+   templates and the Hestia instructions. For Hermes, which has no template
+   here, add the following to the operator-maintained instructions.
+
+> On a trusted Zeus hand-off of the owner's explicit Pantheon issue command,
+> call `request_issue {}` once. Zeus prepares and creates the issue. Reply
+> directly to the owner with the verified number and URL for `created`.
+> For `clarify`, ask for «Создай issue» and a public description in one
+> message. Explain rejection or unavailability. For `unknown`, say creation
+> could not be verified. Never retry automatically or forward personal data.
+
+Keep the private `github-issues/` directory beside the profile file across
+upgrades, recovery and rollback. Each file records an attempt for one
+Telegram instruction across all agents. An interrupted write or ambiguous
+response stays unknown. Check GitHub before making another request.
+Disable new writes by revoking the token and removing its file setting.
+Roll back the runtime and plugin together. Existing issues remain on GitHub.
+
+Run `bin/check-fixtures` and the disconnected `telegram-dispatch.mjs` and
+`hestia-flow.mjs` [replays](hestia-runtime.md#reproduce-offline) with
+synthetic accounts. Neither needs a GitHub credential or live Telegram.
+
 ## Offline owner routing scenarios
 
 Walk through [Zeus's routing](../gods/zeus/AGENTS.md#routing) and

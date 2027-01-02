@@ -12,17 +12,20 @@ import sys
 import time
 import unicodedata
 import uuid
-from zoneinfo import ZoneInfo
 
-ZONE = ZoneInfo('Asia/Tomsk')
-TTL = 15 * 60
-UNKNOWN = {'status': 'unknown'}
-KEY = 'owner=? AND calendar=? AND request=? AND item=?'
+if __package__:
+    from . import calendar_schedule as schedules
+    from .calendar_series import TIMESTAMP, ZONE
+else:
+    import calendar_schedule as schedules
+    from calendar_series import TIMESTAMP, ZONE
+
+TTL = schedules.TTL
+UNKNOWN = schedules.UNKNOWN
+KEY = schedules.KEY
+ORDINARY = "json_extract(plan, '$.receiptRef') IS NULL"
 WITH_QUESTIONS = 'operations LEFT JOIN questions USING (owner, calendar, request, item)'
 RECEIPT_ACCOUNT = "coalesce(account, json_extract(plan, '$.telegramAccount'))"
-TIMESTAMP = re.compile(
-    r'\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?'
-    r'(?:Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)', re.ASCII)
 
 
 def identifier(value):
@@ -109,7 +112,7 @@ def plan_marker(plan):
 
 def verified_identity(db, scope, plan):
     """Recover identity independently of whether the event has a category."""
-    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
+    rows = db.execute(f"""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified' AND {ORDINARY}
                          AND json_extract(plan, '$.fields.eventId')=?
                          AND json_extract(plan, '$.series') IS ? ORDER BY rowid DESC""",
                       (*scope, plan['fields']['eventId'], plan.get('series')))
@@ -192,10 +195,12 @@ def pending_change(db, scope, plan, item, *, granting, linked=False, vacated=Non
     if not target and not immediate:
         return None
     event = item.get('event')
+    if schedules.protected(db, scope, target, plan.get('series'), plan_marker(plan)):
+        return {'ask': 'scope'}
     blocked = None
     rows = db.execute(f"""SELECT plan, {RECEIPT_ACCOUNT}, group_id FROM {WITH_QUESTIONS}
                           LEFT JOIN calendar_links USING(owner,calendar,request,item)
-                          WHERE owner=? AND calendar=? AND status='unknown'""", scope)
+                          WHERE owner=? AND calendar=? AND status='unknown' AND {ORDINARY}""", scope)
     for encoded, previous, group_id in rows:
         other = json.loads(encoded)
         if other['operation'] == 'update' and other['fields']['eventId'] != target:
@@ -272,7 +277,7 @@ def compatible_occurrence(plan, series, original):
 def repeated_target(db, key, account, plan):
     """Changing the item cannot reopen a Telegram request, even after expiry."""
     rows = db.execute(f'''SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
-                          WHERE owner=? AND calendar=? AND request=?''', key[:3])
+                          WHERE owner=? AND calendar=? AND request=? AND {ORDINARY}''', key[:3])
     for encoded, previous in rows:
         # Older immediate receipts have no account. Check them on Telegram
         # replay, but keep the historical item rules for legacy-only batches.
@@ -297,7 +302,7 @@ def pending_question(db, key, account, plan, now):
     """A new message cannot replace a pending Reply with a direct write."""
     rows = db.execute(f'''SELECT plan FROM {WITH_QUESTIONS}
                          WHERE owner=? AND calendar=? AND request<>? AND {RECEIPT_ACCOUNT}=?
-                           AND status IN ('confirm','staged') AND touched>? AND touched<=?''',
+                           AND {ORDINARY} AND status IN ('confirm','staged') AND touched>? AND touched<=?''',
                       (*key[:3], account, now - TTL, now))
     return any(same_target(plan, json.loads(encoded)) for encoded, in rows)
 
@@ -496,12 +501,12 @@ def partial_evidence(plan, event):
 def verification_count(db, scope):
     # Verified receipts are permanent. Their order can differ from staging
     # order, and several writes can settle in the same second.
-    return db.execute("""SELECT count(*) FROM operations
-                         WHERE owner=? AND calendar=? AND status='verified'""", scope).fetchone()[0]
+    return db.execute(f"""SELECT count(*) FROM operations
+                          WHERE owner=? AND calendar=? AND status='verified' AND {ORDINARY}""", scope).fetchone()[0]
 
 
 def latest_verified(db, scope, plan):
-    rows = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified'
+    rows = db.execute(f"""SELECT plan FROM operations WHERE owner=? AND calendar=? AND status='verified' AND {ORDINARY}
                          AND json_extract(plan, '$.fields.eventId')=?
                          ORDER BY json_extract(plan, '$.verifiedOrder') DESC, rowid DESC""",
                       (*scope, plan['fields']['eventId']))
@@ -575,6 +580,15 @@ def receipt(status, plan):
 
 def resolve(db, key, item, now, status, plan):
     event = item.get('event')
+    if isinstance(event, dict) and schedules.protected(
+            db, key[:2], event.get('id'), event.get('recurringEventId'),
+            private_properties(event).get('pantheonRequest')):
+        # A parent can become known after an ordinary occurrence write was
+        # granted. Reconcile only the identity frozen at that grant.
+        if not (plan.get('originalStartTime') and matches_identity(plan, event)
+                and schedules.valid_event(event, key[1])
+                and schedules.matches_parent(db, key[:2], plan['series'], private_properties(event))):
+            return UNKNOWN
     # A newer matching readback replaces the token under the same lock as its evidence.
     # A late verifier must neither overwrite that readback nor repeat its own stale checks.
     pending_token = plan.pop('readbackToken', None)
@@ -654,7 +668,8 @@ def reserve_intent(db, key, relation, target, item):
     seen = set()
     while cursor not in seen:
         seen.add(cursor)
-        row = db.execute(f'SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS} WHERE {KEY}', cursor).fetchone()
+        row = db.execute(f'''SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
+                             WHERE {KEY} AND {ORDINARY}''', cursor).fetchone()
         if row:
             plan, account = json.loads(row[0]), row[1]
             if relation == 'dependsOn':
@@ -692,7 +707,8 @@ def dependency_error(db, key, item, *, reserve=False):
         return 'invalid_dependency'
     if reserve:
         reserve_intent(db, key, 'dependsOn', dependency, item)
-    verified = db.execute(f"SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS} WHERE {KEY} AND status='verified'",
+    verified = db.execute(f"""SELECT plan, {RECEIPT_ACCOUNT} FROM {WITH_QUESTIONS}
+                             WHERE {KEY} AND {ORDINARY} AND status='verified'""",
                           dependency).fetchone()
     if not verified or db.execute(f'SELECT 1 FROM calendar_links WHERE {KEY}', dependency).fetchone():
         return 'unverified_dependency'
@@ -724,8 +740,8 @@ def proposal_dependencies(db, key, plan):
         return
     # Older proposals omitted dependsOn. Only a verified move in the same
     # request freeing this exact slot could have authorized the create.
-    rows = db.execute("""SELECT item, plan FROM operations WHERE owner=? AND calendar=? AND request=?
-                         AND status='verified' AND json_extract(plan, '$.operation')='update'""", key[:3])
+    rows = db.execute(f"""SELECT item, plan FROM operations WHERE owner=? AND calendar=? AND request=?
+                          AND {ORDINARY} AND status='verified' AND json_extract(plan, '$.operation')='update'""", key[:3])
     slot = interval(plan['fields'])
     for part, encoded in rows:
         move = json.loads(encoded)
@@ -945,7 +961,7 @@ def external_evidence_error(db, members, busy):
     if not pending:
         return None
     oldest = min(observation_order(m.plan) for m in pending)
-    rows = db.execute("""SELECT status, plan FROM operations WHERE owner=? AND calendar=?
+    rows = db.execute(f"""SELECT status, plan FROM operations WHERE owner=? AND calendar=? AND {ORDINARY}
                          AND (status='unknown' OR (status='verified'
                               AND coalesce(json_extract(plan, '$.verifiedOrder'), 0)>?))
                          ORDER BY json_extract(plan, '$.verifiedOrder') DESC, rowid DESC""",
@@ -1067,9 +1083,9 @@ def find_group(db, key, *, inspect=False, observing=False):
         group_id, position = link
         revision, conflicts, approved = db.execute(
             'SELECT revision, conflicts, approved FROM calendar_groups WHERE id=?', (group_id,)).fetchone()
-        rows = db.execute("""SELECT request, item, status, plan, touched FROM operations
+        rows = db.execute(f"""SELECT request, item, status, plan, touched FROM operations
                              JOIN calendar_links USING(owner,calendar,request,item)
-                             WHERE owner=? AND calendar=? AND group_id=? AND position IS NOT NULL
+                             WHERE owner=? AND calendar=? AND group_id=? AND position IS NOT NULL AND {ORDINARY}
                              ORDER BY position""", (*key[:2], group_id))
         members = [Member((*key[:2], req, part), state, json.loads(plan), touched)
                    for req, part, state, plan, touched in rows]
@@ -1077,7 +1093,7 @@ def find_group(db, key, *, inspect=False, observing=False):
 
     # An immediate single can already be in flight when the next turn arrives.
     row = db.execute(f'''SELECT status, plan, touched, {RECEIPT_ACCOUNT}, evidence, revision
-                         FROM {WITH_QUESTIONS} WHERE {KEY}''', key).fetchone()
+                         FROM {WITH_QUESTIONS} WHERE {KEY} AND {ORDINARY}''', key).fetchone()
     if not row or row[0] not in ('verified', 'unknown', 'failed', 'confirm'):
         return None, None
     status, encoded, touched, account, snapshot, revision = row
@@ -1170,7 +1186,7 @@ def linked_request(db, key, item, now, existing):
             if member.status != 'unknown' and not (member.status == 'verified' and 'classification' in member.plan):
                 return group.response(now)
             result = resolve(db, member.key, item, now, member.status, member.plan)
-            status = result.pop('status')
+            status = result['status']
             if member.status == 'unknown' and status != 'unknown':
                 member.status = status
                 member.touched = now
@@ -1193,8 +1209,8 @@ def linked_request(db, key, item, now, existing):
         if action == 'advance' and account:
             # Issuance and readback change status and touched, but the latest
             # active edit remains the anchor until another edit is staged.
-            latest = db.execute('''SELECT request, item FROM operations JOIN calendar_links
-                                   USING(owner,calendar,request,item) WHERE group_id=? AND position IS NOT NULL
+            latest = db.execute(f'''SELECT request, item FROM operations JOIN calendar_links
+                                   USING(owner,calendar,request,item) WHERE group_id=? AND position IS NOT NULL AND {ORDINARY}
                                    ORDER BY operations.rowid DESC LIMIT 1''', (group.id,)).fetchone()
             if (key != target or latest != key[2:]
                     or member.plan.get('scheduleHint') != item.get('scheduleHint')):
@@ -1434,11 +1450,30 @@ def evidence_for_target(event):
         return None
 
 
-def evidence(item, *, target):
+def schedule_conflict(event, calendar):
+    if (not schedules.valid_event(event, calendar)
+            or event.get('status', 'confirmed') not in ('confirmed', 'tentative')
+            or event.get('endTimeUnspecified') or 'recurrence' in event):
+        raise ValueError('invalid schedule conflict')
+    # Managed questions retain their input limit. Ordinary readbacks can
+    # include a category prefix beyond the original 256-character title.
+    identifier(event['summary'])
+    snapshot = event_evidence(event)
+    # A fresh read cannot silently drop a previously supplied calendar identifier.
+    for field in ('calendar', 'calendarId'):
+        if field in event:
+            snapshot[field] = event[field]
+    return snapshot
+
+
+def evidence(item, *, target=False, series=False):
     try:
         if not isinstance(item.get('conflicts'), list) or item.get('error') or item.get('rejected'):
             return None
-        conflicts = [event_evidence(event) for event in item['conflicts']]
+        if series:
+            conflicts = [schedule_conflict(event, item['calendar']) for event in item['conflicts']]
+        else:
+            conflicts = [event_evidence(event) for event in item['conflicts']]
         snapshot = {'conflicts': sorted(conflicts, key=lambda event: event['id'])}
         if target:
             snapshot['event'] = event_evidence(item['event'])
@@ -1489,7 +1524,7 @@ def question(plan, snapshot):
 def context(db, scope, now, account):
     rows = db.execute(f'''SELECT request, item, status, plan, evidence FROM {WITH_QUESTIONS}
                         WHERE owner=? AND calendar=? AND touched>? AND touched<=?
-                          AND status NOT IN ('cancelled', 'stale')
+                          AND {ORDINARY} AND status NOT IN ('cancelled', 'stale')
                           AND (account IS NULL OR (question_id IS NOT NULL
                                AND revision=coalesce(json_extract(plan, '$.revision'), 0)))
                           AND coalesce({RECEIPT_ACCOUNT}, ?) IS ?
@@ -1523,7 +1558,35 @@ def context(db, scope, now, account):
             'revision': plan.get('revision', 0)}
 
 
-def request(db, item, now):
+def group_question_bound(db, owner, account, question_id):
+    # Telegram message IDs share one namespace across calendars and question types.
+    return db.execute('''SELECT 1 FROM calendar_group_questions
+                         WHERE account=? AND owner=? AND question_id=?''', (account, owner, question_id)).fetchone()
+
+
+def staged_occurrence(db, scope, event, now):
+    # A proposal can predate identification of the managed parent. A linked
+    # proposal reserves its target until expiry just like a single question.
+    try:
+        target, parent = identifier(event['id']), identifier(event['recurringEventId'])
+        start = original_start(event)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return False  # The managed occurrence validator handles malformed reads.
+    rows = db.execute(f"""SELECT request, item FROM operations WHERE owner=? AND calendar=?
+                          AND {ORDINARY} AND status='staged' AND touched>? AND touched<=?
+                          AND (json_extract(plan,'$.fields.eventId')=? OR
+                               (json_extract(plan,'$.series')=? AND
+                                coalesce(json_extract(plan,'$.originalStartTime'),
+                                         json_extract(plan,'$.original.start'))=?))""",
+                      (*scope, now - TTL, now, target, parent, start))
+    for source, part in rows:
+        group, _ = find_group(db, (*scope, source, part))
+        if group and not group.expired(now) and not any(m.status == 'failed' for m in group.members):
+            return True
+    return False
+
+
+def request(db, item, now=None):
     scope = identifier(item['owner']), identifier(item['calendar'])
     action = item['action']
     telegram = item.get('telegram')
@@ -1539,6 +1602,9 @@ def request(db, item, now):
         identifier(item['request'])
     with db:
         db.execute('BEGIN IMMEDIATE')
+        # A proposal can expire while waiting for the write lock.
+        if now is None:
+            now = int(time.time())
         db.execute('''CREATE TABLE IF NOT EXISTS operations (
             owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
             PRIMARY KEY(owner, calendar, request, item))''')
@@ -1572,6 +1638,20 @@ def request(db, item, now):
             PRIMARY KEY(group_id, revision), UNIQUE(group_id, request), UNIQUE(account, owner, question_id))''')
         # In the private DM the chat is exactly the owner. An explicit Reply
         # never falls back to recency, a caller-selected item or a new operation.
+        managed = action in ('schedule', 'bind_schedule', 'prepare_occurrence', 'confirm_rule') or 'receiptRef' in item
+        if 'events' in item and not (action in ('stage', 'advance') or (action == 'resolve' and 'receiptRef' in item)):
+            return {'ask': 'target'}
+        if action != 'schedule' and any(field in item for field in ('rules', 'years', 'timeZone', 'startDate', 'through')):
+            return {'ask': 'target'}
+        if action != 'prepare_occurrence' and any(field in item for field in ('seriesRef', 'asOf', 'weekday')):
+            return {'ask': 'target'}
+        if action != 'prepare' and 'weekdayCancellation' in item:
+            return {'ask': 'target'}
+        if managed and any(field in item for field in (
+                'photoReceipt', 'related', 'replaces', 'dependsOn', 'approved', 'scheduleHint', 'weekdayCancellation')):
+            return {'ask': 'target'}
+        if 'receiptRef' in item and action not in ('confirm_rule', 'status', 'resolve'):
+            return {'ask': 'target'}
         if telegram and 'replyTo' in telegram:
             question_key = (*scope, account, identifier(telegram['replyTo']))
             group = db.execute('''SELECT request, item, group_id, progress, ref_request, ref_item, question
@@ -1579,16 +1659,46 @@ def request(db, item, now):
                                   WHERE owner=? AND calendar=? AND account=? AND question_id=?''',
                                question_key).fetchone()
             if group:
+                if managed:
+                    return {'ask': 'target'}
                 return group_reply(db, scope, item, now, group)
-            if 'item' in item or action not in ('context', 'confirm', 'cancel', 'status', 'resolve'):
-                return {'ask': 'target'}
-            bound = db.execute('''SELECT request, item FROM questions
+            bound = db.execute('''SELECT request, item, json_extract(plan, '$.operation'), evidence
+                                  FROM questions JOIN operations USING (owner, calendar, request, item)
                                   WHERE owner=? AND calendar=? AND account=? AND question_id=?''',
                                question_key).fetchone()
-            if not bound or db.execute(f'SELECT 1 FROM calendar_links WHERE {KEY}', (*scope, *bound)).fetchone():
+            if not bound or db.execute(f'SELECT 1 FROM calendar_links WHERE {KEY}', (*scope, *bound[:2])).fetchone():
                 return {'ask': 'target'}
-            result = handle_operation(db, (*scope, *bound), item, now)
+            if bound[2] == 'series':
+                result = schedules.reply(db, (*scope, bound[0]), item, now, json.loads(bound[3]),
+                                         evidence(item, series=True))
+                return result if 'ask' in result else {**result, 'request': bound[0]}
+            if managed or 'item' in item or action not in ('context', 'confirm', 'cancel', 'status', 'resolve'):
+                return {'ask': 'target'}
+            result = handle_operation(db, (*scope, *bound[:2]), item, now)
             return result if 'ask' in result else {**result, 'request': bound[0], 'item': bound[1]}
+        if managed:
+            source = (*scope, identifier(item['request']))
+            # Even a refused linked edit can already have reserved this instruction.
+            if action in ('schedule', 'prepare_occurrence') and db.execute(
+                    f'SELECT 1 FROM calendar_intents WHERE {schedules.SOURCE}', source).fetchone():
+                return {'ask': 'target'}
+            if action in ('schedule', 'bind_schedule'):
+                if 'item' in item or 'receiptRef' in item:
+                    return {'ask': 'target'}
+                if action == 'bind_schedule':
+                    question_id = identifier(item['questionId'])
+                    if group_question_bound(db, scope[0], account, question_id):
+                        return {'ask': 'confirmation'}
+                    return schedules.bind(db, source, item, now, account, question_id)
+                return schedules.propose(db, source, item, now, account, evidence(item, series=True), times)
+            key = (*source, identifier(item['item']))
+            if action == 'prepare_occurrence' and 'receiptRef' not in item:
+                if not schedules.reserved(db, source) and staged_occurrence(db, scope, item.get('event'), now):
+                    return UNKNOWN
+                return schedules.prepare_occurrence(db, key, item, now, account)
+            if action not in ('confirm_rule', 'status', 'resolve') or (telegram and action == 'confirm_rule'):
+                return {'ask': 'confirmation'}
+            return schedules.referenced_action(db, key, item, now, account)
         if action == 'context' or (telegram and action == 'confirm' and 'item' not in item):
             return context(db, scope, now, account)
         return handle_operation(db, (*scope, identifier(item['request']), identifier(item['item'])), item, now)
@@ -1601,7 +1711,9 @@ def handle_operation(db, key, item, now):
     account = telegram['account'] if telegram else None
     reply = telegram and 'replyTo' in telegram
     row = db.execute(f'''SELECT status, plan, touched, {RECEIPT_ACCOUNT}, revision, evidence, question_id
-                         FROM {WITH_QUESTIONS} WHERE {KEY}''', key).fetchone()
+                         FROM {WITH_QUESTIONS} WHERE {KEY} AND {ORDINARY}''', key).fetchone()
+    if row is None and schedules.reserved(db, key[:3]):
+        return {'ask': 'target'}
     if row is None and db.execute(f'SELECT 1 FROM project_rules WHERE {KEY}', key).fetchone():
         return {'status': 'remembered'}
     if row is None and action in ('stage', 'prepare', 'remember'):
@@ -1631,6 +1743,8 @@ def handle_operation(db, key, item, now):
             return {'status': 'remembered'}
         if action != 'prepare':
             return UNKNOWN
+        if item.get('weekdayCancellation') is True and schedules.telegram_reserved(db, key[:3], account):
+            return {'ask': 'target'}
         if 'dependsOn' in item:
             reason = dependency_error(db, key, item, reserve=True)
             if reason:
@@ -1707,9 +1821,7 @@ def handle_operation(db, key, item, now):
             if (status != 'confirm' or not fresh or question_id is not None or 'revision' not in item
                     or not revision_matches or item.get('question') != shown):
                 return {'ask': 'confirmation'}
-            if db.execute('''SELECT 1 FROM calendar_group_questions
-                             WHERE account=? AND owner=? AND question_id=?''',
-                          (account, key[0], identifier(item['questionId']))).fetchone():
+            if group_question_bound(db, key[0], account, identifier(item['questionId'])):
                 return {'ask': 'confirmation'}
             bound = db.execute(f'UPDATE OR IGNORE questions SET question_id=? WHERE {KEY}',
                                (identifier(item['questionId']), *key))
@@ -1784,6 +1896,24 @@ def handle_operation(db, key, item, now):
     return receipt(status, plan)
 
 
+def open_database(root, item):
+    # Only an original Telegram schedule requires conflicts before it can
+    # persist a proposal. Local schedules without conflicts still need state.
+    if (item.get('action') == 'schedule' and 'conflicts' not in item
+            and isinstance(item.get('telegram'), dict) and set(item['telegram']) == {'account', 'chat'}):
+        return sqlite3.connect(':memory:')
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root / 'calendar.sqlite'
+    for entry, kind in [(root, stat.S_ISDIR), (path, stat.S_ISREG)]:
+        if entry == path and not os.path.lexists(entry):
+            continue
+        info = entry.lstat()
+        if (not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or (entry == path and info.st_nlink != 1)):
+            raise ValueError('private state required')
+    return sqlite3.connect(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, required=True)
@@ -1792,18 +1922,10 @@ def main():
         os.umask(0o077)
         if not root.is_absolute():
             raise ValueError('absolute state directory required')
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = root / 'calendar.sqlite'
-        for entry, kind in [(root, stat.S_ISDIR), (path, stat.S_ISREG)]:
-            if entry == path and not os.path.lexists(entry):
-                continue
-            info = entry.lstat()
-            if (not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-                    or (entry == path and info.st_nlink != 1)):
-                raise ValueError('private state required')
-        db = sqlite3.connect(path)
+        item = json.load(sys.stdin)
+        db = open_database(root, item)
         try:
-            result = request(db, json.load(sys.stdin), int(time.time()))
+            result = request(db, item)
         finally:
             db.close()
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, AttributeError, OverflowError):

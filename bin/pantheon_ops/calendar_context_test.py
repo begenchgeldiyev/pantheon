@@ -2177,6 +2177,86 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.bind_plan(proposal), {'status': 'bound'})
         return dict(self.peer, replyTo='90', question=proposal['question'])
 
+    def series_question(self, request='10'):
+        return self.reply(self.peer, 'schedule', request=request, at=100, summary='Планёрка',
+                          startDate='2026-12-01', through='2026-12-31', timeZone='Asia/Tomsk', conflicts=[],
+                          rules=[dict(item='weekly', days=['MO'], start='11:00', end='11:30')],
+                          years={'2026': dict(source='fixture', verified=True, daysOff=[], workingDays=[])})
+
+    def test_group_and_series_cannot_share_question_ids_or_consume_each_others_replies(self):
+        for group_first in (True, False):
+            with self.subTest(group_first=group_first):
+                self.db = self.root / f'questions-{group_first}.sqlite'
+                series = self.series_question()
+                plan = self.finalize(self.telegram_plan(self.call))
+
+                def bind_series(message):
+                    return self.reply(self.peer, 'bind_schedule', request='10', questionId=message,
+                                      question=series['question'])
+
+                if group_first:
+                    self.assertEqual(self.bind_plan(plan, '11'), {'status': 'bound'})
+                    self.assertEqual(bind_series('11'), {'ask': 'confirmation'})
+                    self.assertEqual(bind_series('12'), {'status': 'bound'})
+                else:
+                    self.assertEqual(bind_series('12'), {'status': 'bound'})
+                    self.assertEqual(self.bind_plan(plan, '12'), {'ask': 'confirmation'})
+                    self.assertEqual(self.bind_plan(plan, '11'), {'status': 'bound'})
+                linked = dict(self.peer, replyTo='11', question=plan['question'])
+                managed = dict(self.peer, replyTo='12', question=series['question'])
+                ref = dict(item='weekly', receiptRef=series['preview']['rules'][0]['receiptRef'])
+                self.assertNotIn('fields', self.reply(linked, 'confirm_rule', conflicts=[], **ref))
+                self.assertNotIn('fields', self.reply(managed, 'advance', events=self.events))
+                self.assertNotIn('fields', self.reply(linked, 'advance', events=self.events, **ref))
+                rule = self.reply(managed, 'confirm_rule', conflicts=[], **ref)
+                self.assertEqual(rule['status'], 'ready')
+                move = self.reply(linked, 'advance', events=self.events)
+                self.assertEqual(move['write'], self.first)
+                master = dict(rule['fields'], id='master')
+                for _ in range(2):
+                    wrong = self.reply(linked, 'settle', related=self.first, event=master)
+                    self.assertEqual(wrong['lookup'], {'eventId': self.book['id']})
+                self.events[0] = dict(self.book, **move['fields'])
+                self.reply(linked, 'settle', related=self.first, event=self.events[0])
+                self.assertEqual(self.reply(managed, 'resolve', events=[master], **ref)['status'], 'verified')
+                self.assertEqual(self.reply(linked, 'advance', events=self.events)['write'], self.latest)
+
+    def test_managed_series_and_linked_edits_reserve_distinct_keys_and_targets(self):
+        series = self.series_question()
+        self.assertEqual(self.reply(self.peer, 'bind_schedule', request='10', questionId='11',
+                                    question=series['question']), {'status': 'bound'})
+        reply = dict(self.peer, replyTo='11', question=series['question'])
+        ref = dict(item='weekly', receiptRef=series['preview']['rules'][0]['receiptRef'])
+        rule = self.reply(reply, 'confirm_rule', conflicts=[], **ref)
+        master = dict(rule['fields'], id='master')
+        anchor = dict(request='10', item='weekly')
+        cut = dict(telegram=self.peer, operation='update', event=self.book, change='shorten', minutes=30,
+                   events=[self.book])
+        for part in ('weekly', 'renamed'):
+            self.assertEqual(self.run_item('stage', request='10', item=part, **cut), {'ask': 'target'})
+        self.assertNotIn('summary', self.run_item('inspect', telegram=self.peer, related=anchor))
+        self.assertNotIn('revision', self.run_item('stage', related=anchor, revision=0, **cut))
+        self.assertNotIn('revision', self.run_item('stage', **cut, **ref))
+        occurrence = dict(id='instance', recurringEventId='master', originalStartTime=master['start'],
+                          start=master['start'], end=master['end'], summary=master['summary'])
+        marked = dict(occurrence, extendedProperties=master['extendedProperties'])
+        edit = dict(cut, scope='occurrence', event=marked, events=[marked], minutes=10)
+        self.assertEqual(self.run_item('stage', **edit), {'ask': 'scope'})
+        edit.update(event=occurrence, events=[occurrence])
+        staged = self.run_item('stage', **edit)
+        self.assertEqual(staged['status'], 'staged')
+        self.assertEqual(self.reply(reply, 'resolve', events=[master], **ref)['status'], 'verified')
+        blocked = self.run_item('advance', telegram=self.peer, related=self.first, revision=staged['revision'],
+                                events=[occurrence], at=104)
+        self.assertEqual(blocked['status'], 'stale')
+        self.assertEqual(self.run_item('stage', request='other', **edit), {'ask': 'scope'})
+        self.run_item('stage', request='20', related=self.first, revision=0, **cut)
+        self.assertNotIn('preview', self.series_question('20'))
+        cancel = dict(telegram=self.peer, request='40', item='cancel', operation='delete', scope='occurrence',
+                      seriesRef=ref['receiptRef'], weekday='MO', asOf='2026-12-01T10:00:00+07:00', event=occurrence)
+        self.assertEqual(self.run_item('prepare_occurrence', at=105, **cancel), {'status': 'unknown'})
+        self.assertEqual(self.run_item('prepare_occurrence', at=1000, **cancel)['fields'], {'eventId': 'instance'})
+
     def test_telegram_advance_requires_latest_item_and_matching_reference_before_claim_or_write(self):
         for others in ([], [self.call]):
             with self.subTest(conflict=bool(others)):

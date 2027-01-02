@@ -896,10 +896,11 @@ class Group:
         conflicts = item['conflicts']
         if not isinstance(conflicts, list):
             return True
-        external = [(ref, other[1]) for ref, other, _ in json.loads(self.conflicts)
-                    if isinstance(other, list) and any(m.ref == ref for m in pending)]
-        expected = {snapshot['id']: snapshot for _, snapshot in external}
-        required = {snapshot['id'] for ref, snapshot in external if ref == member.ref}
+        expected = {other[0]: other[1] for ref, other, _ in json.loads(self.conflicts)
+                    if isinstance(other, list) and any(m.ref == ref for m in pending)}
+        # A conflict still affecting pending work must also appear in a
+        # complete read of any issued member whose final interval it overlaps.
+        required = {key for key, snapshot in expected.items() if overlap(member.fields, snapshot)}
         seen = set()
         for event in conflicts:
             if not isinstance(event, dict) or not isinstance(event.get('id'), str) or event['id'] in seen:

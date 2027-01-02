@@ -819,11 +819,17 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                     checked = self.call(source, **original, action='resolve', event=moved)
                     self.assertEqual(checked['status'], 'verified')
 
-    def stage_conflicting_correction(self, *, first=1, calendar='primary', promoted=False):
+    def stage_conflicting_correction(self, *, first=1, calendar='primary', promoted=False, shared_call=False):
         noon = CREATE['end']
         half, one, ten = [f'2026-12-24T{time}:00+07:00' for time in ('12:30', '13:00', '13:10')]
         book = dict(id='book', summary='Чтение', start=noon, end=one, etag='book-v1')
         meeting = dict(id='call', summary='Звонок', start=one, end='2026-12-24T14:00:00+07:00', etag='v1')
+        pair_conflicts, final_conflicts = [], [dict(start=one, end=ten)]
+        if shared_call:
+            meeting.update(start='2026-12-24T12:15:00+07:00', end='2026-12-24T13:05:00+07:00')
+            reading_conflict = dict(start=meeting['start'], end=half)
+            pair_conflicts = [reading_conflict, dict(start=half, end=one)]
+            final_conflicts = [reading_conflict, dict(start=half, end=meeting['end'])]
         events = [book, meeting]
         reading = dict(request=str(first), item='cut')
         update = dict(calendar=calendar, body='Чтение до 1230', item='cut', operation='update',
@@ -838,12 +844,12 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
             cut = self.call(first, **update, action='stage', events=events)
         pair = self.call(first + 1, **lunch, action='stage', operation='create', summary='Обед',
                          start=half, end=one, events=events, revision=cut['revision'])
-        self.assertEqual(pair['conflicts'], [])
+        self.assertEqual(pair['conflicts'], pair_conflicts)
         body = 'нет, обед до 1310'
         plan = self.call(first + 2, calendar=calendar, body=body, action='stage', item='extend',
                          operation='create', summary='Обед', start=half, end=ten, events=events,
                          replaces=dict(request=str(first + 1), item='lunch'), revision=pair['revision'])
-        self.assertEqual(plan['conflicts'], [dict(start=one, end=ten)])
+        self.assertEqual(plan['conflicts'], final_conflicts)
         for result in (cut, pair, plan):
             self.assertNotIn('fields', result)
             self.assertNotIn('question', result)
@@ -1014,8 +1020,9 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertIn('12:30–13:10', done['summary'])
         self.assertNotIn('fields', self.call(4, **answer, action='advance', events=[moved, meeting, meal]))
 
-    def issue_reading_before_lunch(self, first, calendar, *, promoted=False):
-        plan = self.stage_conflicting_correction(first=first, calendar=calendar, promoted=promoted)
+    def issue_reading_before_lunch(self, first, calendar, *, promoted=False, shared_call=False):
+        plan = self.stage_conflicting_correction(first=first, calendar=calendar, promoted=promoted,
+                                                 shared_call=shared_call)
         question = self.call(first + 2, **plan)['question']
         reply = dict(body='Да', reply=question, calendar=calendar)
         write = self.call(first + 3, **reply, action='advance', events=plan['events'])
@@ -1140,13 +1147,15 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                     self.assertEqual(lunch['status'], 'staged')
 
     def test_reading_retry_rechecks_supplied_conflicts_for_pending_lunch(self):
-        cases = ('moved', 'new', 'gone', 'boundary', 'empty', 'foreign', 'old')
+        cases = ('moved', 'new', 'gone', 'boundary', 'empty', 'foreign', 'old',
+                 'shared-missing', 'shared-same', 'shared-partial')
         for index, case in enumerate(cases):
             for pending in (False, True):
                 with self.subTest(case=case, pending=pending):
                     first = 1 + 8 * index + 4 * pending
                     calendar = f'{case}-{first}'
-                    plan, question, settle = self.issue_reading_before_lunch(first, calendar)
+                    plan, question, settle = self.issue_reading_before_lunch(
+                        first, calendar, shared_call=case.startswith('shared-'))
                     book, meeting = plan['events']
                     moved = settle['event']
                     if not pending:
@@ -1169,9 +1178,13 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                         # Only linked actions accept an explicit revision through the Telegram tool.
                         retry = self.call(first + 2, **dict(plan, events=[observed, conflict]))
                     else:
+                        # A missing list says nothing. An empty list covers the whole reading interval.
+                        conflicts = [] if case in ('empty', 'shared-missing') else [conflict]
+                        if case == 'shared-same':
+                            conflicts = [meeting]
+                        evidence = {} if case == 'shared-partial' else dict(ask=True, conflicts=conflicts)
                         retry = self.call(first, **reading, action='prepare', operation='update', event=observed,
-                                          start=moved['start'], end=moved['end'], ask=True,
-                                          conflicts=[] if case == 'empty' else [conflict],
+                                          start=moved['start'], end=moved['end'], **evidence,
                                           route_account='other' if case == 'foreign' else 'default')
                     self.assertNotIn('denied', retry)
                     self.assertNotIn('fields', retry)
@@ -1189,7 +1202,7 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                         self.assertIn('Проверено — Чтение 12:00–12:30', settled['summary'])
                         self.assertEqual(self.call(first, **reading, action='status')['status'], 'verified')
 
-                    allowed = case in ('boundary', 'empty', 'foreign', 'old')
+                    allowed = case in ('boundary', 'empty', 'foreign', 'old', 'shared-same', 'shared-partial')
                     self.assert_lunch_permission(first + 2, question, [moved, meeting], calendar=calendar,
                                                  allowed=allowed, item='extend')
                     if not allowed:

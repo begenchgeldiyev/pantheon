@@ -9,7 +9,8 @@ import {calendarIntent,Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
-import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
+import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,matchedNames,questionTerms,type Guard,type PublicCriteria,type Research,type Source as ResearchSource} from './research.ts';
+import {filmEvidence} from './films.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
 import {FlightDrafts} from './flight-drafts.ts';
 import type {Providers,Rule} from './providers.ts';
@@ -294,9 +295,12 @@ export class Bridge {
       write:originalAt=>this.execute(turn,op,args,undefined,originalAt),
     });
   }
-  searchTerms(turn:TrustedTurn){
+  participantText(turn:TrustedTurn){
     const msg=this.turns.get(turn);
-    return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
+    return msg?participantText(msg):'';
+  }
+  searchTerms(turn:TrustedTurn){
+    return questionTerms(this.settings.terms,this.names,this.participantText(turn));
   }
   allowed(turn:TrustedTurn,op:string,args?:Data){
     if(this.flights.allows(turn,op))return true;
@@ -316,11 +320,22 @@ export class Bridge {
     if(ending)this.flights.deferReply(turn);
     return this.flights.flight(turn);
   }
+  private filmCity(turn:TrustedTurn,term:string){
+    // Catalogue keys can also name genres and rejected films. Apart from
+    // the local city, require a verified place in the participant's question.
+    if(term==='Томск')return true;
+    for(const city of matchedNames(this.names,this.participantText(turn)))
+      if(/^city_[a-z]{3}$/.test(city.key)&&city.term===term&&['в','во'].includes(city.previous))return true;
+    return false;
+  }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
     const flight=this.flights.flight(turn,!signal.aborted);
-    const query=flight?flight.query:publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
+    const terms=new Map(Object.entries(this.searchTerms(turn)));
+    const query=flight?flight.query:publicQuery(criteria,terms);
     if(!query)return {status:'clarify',data:{}};
+    if(!flight&&criteria.kind==='film'&&(criteria.subjects.length!==1||criteria.month!==undefined||
+      !this.filmCity(turn,terms.get(criteria.subjects[0])!)))return {status:'clarify',data:{}};
     if(signal.aborted)return {status:'failed',data:{}};
     const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted&&this.flights.current(turn);
     let evidence=null;
@@ -328,7 +343,24 @@ export class Bridge {
       const deadline=Promise.withResolvers<null>();
       const cancel=()=>deadline.resolve(null);
       signal.addEventListener('abort',cancel,{once:true});
-      try {evidence=await Promise.race([research(query,{current,signal,citedAnswer,sourcesFor}),deadline.promise]);}
+      // Link ranking and search snippets also use sourcesFor. Only the page
+      // readers mark opened sources, and citations retain their object identity.
+      const guard:Guard={current,signal,citedAnswer,sourcesFor};
+      const opened=!flight&&criteria.kind==='film'?new Set<ResearchSource>():undefined;
+      if(opened)guard.sourcesFor=(rows,provenance)=>{
+        const sources=sourcesFor(rows);
+        // Deduplication or source limits can hide a cancellation. Skip holes
+        // left by unreachable DuckDuckGo results when counting opened pages.
+        if(provenance==='opened'&&Array.isArray(rows)&&rows.filter(Boolean).length===sources.length)
+          for(const source of sources)opened.add(source);
+        return sources;
+      };
+      try {
+        const found=await Promise.race([research(query,guard),deadline.promise]);
+        if(!opened)evidence=found;
+        else if(found?.sources.length&&found.sources.every(source=>opened.has(source)))
+          evidence=filmEvidence(found,opened);
+      }
       catch { /* No fallback, even for a transient provider failure. */ }
       finally {signal.removeEventListener('abort',cancel)}
     }

@@ -15,6 +15,7 @@ import {priceOffer} from './offers.ts';
 import {flightReply} from './flights.ts';
 import {shoppingList} from './context.ts';
 import {formatLimits,isLimitsQuestion,limitsUnavailable,readLimits} from './limits.ts';
+import {FilmDialogues,filmReply,type Selection} from './films.ts';
 
 const admission=Symbol.for('pantheon.telegram.admission');
 const outbound=Symbol.for('pantheon.telegram.outbound');
@@ -30,7 +31,7 @@ type IssueRequest=(current:()=>Promise<boolean>,signal:AbortSignal)=>Promise<
 type Entry={turn:TrustedTurn;msg:Message;research?:Research;issue?:IssueRequest};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
-  lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;photoOnly?:{subjects?:string[]};
+  films?:Selection;lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;photoOnly?:{subjects?:string[]};
   issueReply?:string;photoQuestionPending?:boolean;timedOut?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
@@ -60,6 +61,7 @@ budget.cashback {ref,revision,recipient:ID,expected?,received?,expectedDate?,rec
 search {kind:flights/concert/hotel/series/film/food/travel/general,subjects:ключи каталога[],month?:YYYY-MM}. watch.start {criteria:как search,threshold:число или null,once:boolean,deadline,cadence?}, change {ref,revision,cadence}, stop {ref,revision}.
 На «Дай фотографии» возьми предыдущий список блюд из переписки в этой теме. Вызови photo {subjects:[ключи]} один раз, без search, ссылок, count и generate. Передай 1–6 разных ключей в исходном порядке. Для 1–3 будет по одному фото, для 4–6 инструмент сам задаст вопрос из data.question (clarify), заверши NO_REPLY. На ответ «2 и 5» или названия возьми именно выбранные блюда из этого вопроса в истории текущей темы, вызови photo с их ключами в порядке выбора. Если блюд больше шести или не все есть в каталоге, перечисли варианты из переписки и спроси, какие 1–3 показать по названию или номеру. Не подменяй блюда похожими.
 photo {subject:ключ каталога,count?:1–3,generate?:true} — приложить к ответу фото из интернета, в том числе по своей инициативе, если полезно. Для «Скинь фотографию ужина» выбери предложенное в этой теме блюдо, например fried_rice. Это пример, а не снимок вашего ужина. Если неясно, уточни. generate:true — только по прямой просьбе нарисовать, один рисунок. Подпись и источник добавятся автоматически. Если нужен только снимок, заверши NO_REPLY. Не заявляй о доставке.
+Для подбора фильмов предложи несколько названий с краткими причинами. Уточнения и отказы действуют только в этой теме, не записывай их в память. Для афиши вызови search с kind:film и ключом города из каталога, если город известен. Не передавай вкусы и отклонённые варианты.
 Для разовой проверки вызови search. В ответе опирайся только на полученные факты. Ссылки добавятся автоматически. После получения источников не вызывай инструменты.
 Каталог включает распознанные в этом вопросе страны, города и компании только для разового поиска. Выбирай по смыслу до шести ключей, не передавай личные данные. Если названия нет или оно неоднозначно, уточни город, страну или написание. Для билетов через конкретный сервис проверь открытые источники через search с направлением и ключом сервиса, даже без доступа к его форме. Не выдавай общие цены за доступный тариф сервиса. Если тариф не подтверждён, предложи сравнить на сайте авиакомпании или через Авиасейлс.
 Наблюдения — только по просьбе участника. Порог в целых рублях за перелёт, билет, ночь или всё проживание согласно каталогу. Для вышедшей серии threshold:null. При неоднозначности уточни условия.
@@ -307,7 +309,8 @@ function validate(settings:Settings,cfg:any) {
   return profile.shared;
 }
 
-export async function start(agent:Agent,provider:Providers,provided?:Bridge,config?:unknown){
+export async function start(agent:Agent,provider:Providers,provided?:Bridge,config?:unknown,
+    native:(id:string)=>any=createRequire(boundary)){
   const settings=provider.settings;
   if(typeof agent?.run!=='function'||!settings||Reflect.has(globalThis,runtime)||await provider.ready()!==true)
     throw Error('Shared dependencies unavailable');
@@ -315,8 +318,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   const prices=settings.watchRules.filter(row=>row.criteria.kind!=='series');
   // OpenClaw rewrites plugin imports through its TS loader. Use Node's native
   // module cache so scheduled checks see the gateway's live config and revocations.
-  const {scheduledResearch,scheduledCurrent,scheduledAuthority,forumQuotaSource}=createRequire(boundary)(boundary);
-  const {photoRequests,illustrate,meals}=createRequire(boundary)('./pantheon-image-reply.mjs');
+  const {scheduledResearch,scheduledCurrent,scheduledAuthority,forumQuotaSource}=native(boundary);
+  const {photoRequests,illustrate,meals}=native('./pantheon-image-reply.mjs');
   const resolveSubjects=(args:unknown)=>photoRequests(args,{},settings.terms);
   const photoTerms=Object.fromEntries(Object.keys({...meals,...settings.terms}).flatMap(key=>{
     const request=resolveSubjects({subjects:[key]})?.[0];
@@ -326,7 +329,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   // The catalogue can flag a possible numbered answer, including a mix
   // of names and numbers. Only the actual pending menu can resolve it.
   const numberedChoice=(text:string)=>/(?:^|[\s,;])[1-6](?!\d)/u.test(text)&&Array.isArray(intent(text));
-  const {processingReaction}=createRequire(boundary)('./pantheon-telegram-reactions.mjs');
+  const {processingReaction}=native('./pantheon-telegram-reactions.mjs');
   if(typeof scheduledCurrent!=='function'||typeof scheduledAuthority!=='function')throw Error('Shared scheduler unavailable');
   if(prices.length&&(!prices.every(row=>priceOffer(row,settings.terms))||typeof scheduledResearch!=='function'||
       !provided&&(process.env.PANTHEON_RESEARCH_PROVIDER!=='groq'||!process.env.PANTHEON_RESEARCH_KEY||!process.env.CLIPROXY_API_KEY)))
@@ -340,6 +343,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   if(!(await check()).verified)throw Error('Unverified forum');
   let stopped=false;
   const runs=new Map<string,Run>();
+  const films=new FilmDialogues();
   const albums=new Map<string,{entries:Entry[];timer:ReturnType<typeof setTimeout>}>();
   const pending=new Set<Promise<void>>();
   const io=bridge.delivery((target,part)=>stopped?Promise.resolve('failed'):provider.send(target,part));
@@ -351,12 +355,19 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     const run=ctx.runId && runs.get(ctx.runId);
     return run && !run.ending && !stopped && ctx.agentId==='hestia' && ctx.sessionKey===run.entry.turn.sessionKey?run:undefined;
   }
-  function runDelivery(ctx:Context,run:Run,audio?:Buffer,summary?:string){
+  function runDelivery(ctx:Context,run:Run,audio?:Buffer,summary?:string,pendingTitles?:string[]){
     return bridge.delivery(async(target,part)=>{
       if(find(ctx)!==run||!await bridge.current(run.entry.turn,run.entry.research)||find(ctx)!==run)return 'failed';
       // Another edit can arrive during the delivery checks or the photo upload.
       if(summary&&part.kind!=='photo'&&bridge.flight(run.entry.turn,true)?.clarify!==summary)return 'failed';
-      return provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
+      const result=await provider.send(target,part,part.kind==='voice'?audio:undefined,part.kind==='photo'?run.photos:undefined);
+      // A refusal can arrive before settlement. Voice and its text copy share one list.
+      if(pendingTitles&&(part.kind==='text'||part.kind==='voice')&&
+          (result==='sent'||typeof result==='object'&&Number.isSafeInteger(result.sent)&&result.sent>0)){
+        run.films?.shown.push(...pendingTitles);
+        pendingTitles=undefined;
+      }
+      return result;
     });
   }
   async function replyLimits({turn,research}:Entry){
@@ -397,7 +408,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         const run=runs.get(id);
         if(run){run.ending=true;run.lookup?.abort();void status.finish('cancelled').finally(()=>finish(id))}
       },600000);timer.unref();
-      runs.set(id,{entry,media,timer,ready:false,status});
+      const text=media&&!originalVoice?'':bridge.participantText(turn);
+      runs.set(id,{entry,media,timer,ready:false,status,films:films.begin(turn,text,msg.date)});
       const input={actor:turn.origin.actor,date:msg.date,text:msg.text??msg.caption??'',attachment:!!media,originalVoice};
       const result=await agent.run({sessionKey:turn.sessionKey,message:JSON.stringify(input),deliver:false,idempotencyKey:id,
         extraSystemPrompt:guidance+`\nУчастники: ${settings.pair.join(', ')}. Каталог: ${JSON.stringify(bridge.searchTerms(turn))}. Дополнительно для photo: ${JSON.stringify(photoTerms)}`});
@@ -479,6 +491,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     if(op==='photo'&&!requests||(op==='search'||op==='reaction')&&run.photoOnly||!await bridge.current(turn,run.entry.research)||
         find(ctx)!==run||run.lookup||run.issueReply||run.evidence||run.failed||run.photos)return denied;
     if(!bridge.allowed(turn,op))return denied;
+    if(run.films&&op!=='context'&&op!=='clock'&&!(op==='search'&&args.kind==='film'))return denied;
     if(op==='reaction'){
       // The model may resolve a free-form choice later in this turn. Leave
       // the first output available without forcing an unrelated reply into photo mode.
@@ -610,8 +623,10 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         if(result.status!=='ok'&&result.status!=='failed')return;
         if(result.status==='failed')outcome=run.timedOut?'cancelled':'failed';
       }
-      let text=flight?flightReply(flight,run.evidence?.answer):run.failed??answer(event.messages);
-      if(!flight&&run.evidence && (containsLink(text)||text.length>3000))
+      if(run.films&&(aborted||event.pantheonInterrupted))return;
+      const film=run.films&&filmReply(run.films,run.evidence,!!run.failed);
+      let text=film?.text??(flight?flightReply(flight,run.evidence?.answer):run.failed??answer(event.messages));
+      if(!film&&!flight&&run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
       if(run.tripResult&&(flight||run.failed))text=run.tripResult+'\n\n'+text;
       // Only a legacy illustration can accompany independent model advice.
@@ -638,12 +653,12 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         audio=await provider.synthesize(value);return randomUUID();
       }):[];
       if(run.photos?.length)parts.unshift({kind:'photo',ref:randomUUID()});
-      for(const {url} of run.photoOnly||run.photos?[]:run.evidence?.sources??[]){
+      for(const {url} of run.photoOnly||run.photos?[]:film?.sources??run.evidence?.sources??[]){
         const last=parts.at(-1);
         if(last?.kind==='text'&&last.text.length+url.length+1<=4096)last.text+='\n'+url;
         else parts.push({kind:'text',text:url});
       }
-      const receipt=await deliver(turn.origin,parts,runDelivery(ctx,run,audio,reply?.clarify));
+      const receipt=await deliver(turn.origin,parts,runDelivery(ctx,run,audio,reply?.clarify,film?.titles));
       if(receipt.status==='failed')outcome='failed';
     } finally {run.ending=true;await run.status.finish(outcome);finish(ctx.runId!)}
   }

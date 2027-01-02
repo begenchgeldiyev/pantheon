@@ -828,25 +828,51 @@ class Group:
         return self.approved or db.execute('''SELECT 1 FROM calendar_group_questions
                                                WHERE group_id=? AND progress=?''', (self.id, self.revision)).fetchone()
 
-    def observe_verified(self, db, member, item, now):
-        # A retry cannot undo a verified write. Its new provider read can
-        # invalidate the consent still needed by another member.
+    def observe_retry(self, db, member, item, now):
+        # A retry can revoke permission for remaining writes, never settle
+        # an issued write or undo a verified receipt.
+        pending = [m for m in self.members if m.status == 'staged']
+        if (not pending or not item.get('telegram') or self.expired(now) or not self.has_question(db)
+                or ('revision' in item and (type(item['revision']) is not int or item['revision'] != self.revision))):
+            return
         event = item.get('event')
-        if (member.status == 'verified' and item.get('telegram') and isinstance(event, dict)
-                and event.get('id') == member.fields['eventId']
-                and ('revision' not in item or type(item['revision']) is int and item['revision'] == self.revision)
-                and any(m.status == 'staged' for m in self.members) and not self.expired(now)
-                and self.has_question(db) and not matches_verified(member.plan, event)):
+        if (member.status == 'verified' and isinstance(event, dict)
+                and event.get('id') == member.fields['eventId'] and not matches_verified(member.plan, event)):
+            return self.stale_target(db, now)
+        if item['action'] != 'prepare':
+            return
+        external = [(ref, other[1]) for ref, other, _ in json.loads(self.conflicts) if isinstance(other, list)]
+        if member.status == 'staged':
+            shown = {'conflicts': [snapshot for ref, snapshot in external if ref == member.ref]}
+            if 'sourceEvidence' in member.plan:
+                shown['event'] = member.plan['sourceEvidence']
+            if question_evidence_changed(member.plan, shown, item):
+                return self.stale_target(db, now)
+        elif 'conflicts' in item and self.partial_conflicts_changed(pending, external, item['conflicts']):
             return self.stale_target(db, now)
 
-    def member_evidence(self, position):
-        # A prepare retry describes just this member and its external conflicts.
-        member = self.members[position]
-        shown = {'conflicts': [other[1] for ref, other, _ in json.loads(self.conflicts)
-                               if ref == member.ref and isinstance(other, list)]}
-        if 'sourceEvidence' in member.plan:
-            shown['event'] = member.plan['sourceEvidence']
-        return shown
+    def partial_conflicts_changed(self, pending, external, conflicts):
+        # A retry of an issued write only describes conflicts for that item.
+        # Check each observed event, without inferring the absence of others.
+        if not isinstance(conflicts, list):
+            return True
+        expected = {snapshot['id']: snapshot for ref, snapshot in external if any(m.ref == ref for m in pending)}
+        # Another group target may itself be listed as busy at its original time.
+        for m in self.members:
+            snapshot = m.plan.get('verifiedEvidence' if m.status == 'verified' else 'sourceEvidence')
+            if m.status != 'unknown' and snapshot:
+                expected[snapshot['id']] = snapshot
+        for event in conflicts:
+            if not isinstance(event, dict) or not isinstance(event.get('id'), str):
+                return True
+            if event['id'] in expected:
+                if evidence_for_target(event) != expected[event['id']]:
+                    return True
+            elif event.get('status') != 'cancelled':
+                observed = evidence_for_target(event)
+                if observed is None or any(overlap(m.fields, observed) for m in pending):
+                    return True
+        return False
 
     def checked_snapshot(self, db, item, now, *, promoting=False):
         """Check consent even when this observation cannot itself grant a write."""
@@ -1182,7 +1208,7 @@ def linked_request(db, key, item, now, existing):
             # active member of this group can reconcile it on Telegram.
             if account and 'replyTo' not in item['telegram'] and not any(m.key == key for m in group.members):
                 return {'ask': 'target'}
-            group.observe_verified(db, member, item, now)
+            group.observe_retry(db, member, item, now)
             if member.status != 'unknown' and not (member.status == 'verified' and 'classification' in member.plan):
                 return group.response(now)
             result = resolve(db, member.key, item, now, member.status, member.plan)
@@ -1794,24 +1820,18 @@ def handle_operation(db, key, item, now):
     linked = shown_revision is not None
     preparing = action == 'prepare' and item.get('operation') == plan['operation']
     same_hint = plan.get('scheduleHint') == item.get('scheduleHint')
-    if (status == 'verified' and telegram and account == stored_account and 'event' in item
-            and (action == 'resolve' or (preparing and same_hint))):
-        group, pos = find_group(db, key)
-        if group and group.id is not None:
-            stale = group.observe_verified(db, group.members[pos], item, now)
-            if stale and action == 'prepare':
-                return stale
-    if preparing and fresh and telegram and account == stored_account:
-        if (status == 'confirm' and linked and revision_matches and shown_revision == revision
+    if fresh and telegram and account == stored_account:
+        if (preparing and status == 'confirm' and linked and revision_matches and shown_revision == revision
                 and question_evidence_changed(plan, json.loads(snapshot_json), item)):
             db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
             return {'status': 'stale'}
-        if status == 'staged' and same_hint:
+        if ((preparing and same_hint and status in ('staged', 'unknown', 'verified'))
+                or (action == 'resolve' and status == 'verified' and 'event' in item)):
             group, pos = find_group(db, key)
-            if (group and not group.expired(now) and group.has_question(db)
-                    and ('revision' not in item or type(revision) is int and revision == group.revision)
-                    and question_evidence_changed(plan, group.member_evidence(pos), item)):
-                return group.stale_target(db, now)
+            if group and group.id is not None:
+                stale = group.observe_retry(db, group.members[pos], item, now)
+                if stale and preparing and status != 'unknown':
+                    return stale
     if action == 'bind' or reply:
         if not linked or not telegram or shown_revision != plan.get('revision', 0):
             return {'ask': 'confirmation'}

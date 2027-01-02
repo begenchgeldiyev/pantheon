@@ -2948,6 +2948,73 @@ class CalendarTest(unittest.TestCase):
                                          'staged')
                     self.assertNotIn('fields', self.reply(reply, 'advance', events=self.events, at=105))
 
+    def test_reading_retry_observes_partial_conflicts_for_remaining_lunch(self):
+        call = dict(self.call, etag='c1')
+        changed = dict(call, etag='c2', **self.window('12:10', '13:20'))
+        new = dict(changed, id='new', **self.window('12:20', '12:50'))
+        for pending in (False, True):
+            for case, conflicts, allowed in (
+                    ('moved', [changed], False), ('new', [new], False),
+                    ('gone', [dict(changed, **self.window('12:10', '12:25'))], False),
+                    ('etag', [dict(call, etag='c2')], False), ('cancelled', [dict(call, status='cancelled')], False),
+                    ('promoted', [changed], False), ('omitted', [], True), ('same', [call], True),
+                    ('boundary', [dict(new, **self.window('12:20', '12:30'))], True),
+                    ('old', [changed], True), ('foreign', [changed], True)):
+                with self.subTest(pending=pending, case=case):
+                    self.db = self.root / f'partial-conflict-{pending}-{case}.sqlite'
+                    plan = self.telegram_plan(call, promoted=case == 'promoted')
+                    reply = self.plan_reply(plan)
+                    move = self.reply(reply, 'advance', events=self.events)
+                    moved = dict(self.book, **move['fields'], etag='r2')
+                    if not pending:
+                        self.reply(reply, 'settle', related=self.first, event=moved)
+                    before = self.run_item('status', telegram=self.peer, at=104)
+                    args = dict(telegram=self.peer, operation='update', event=self.book if pending else moved,
+                                change='shorten', minutes=30, scheduleHint=dict(title='Чтение', end='12:30'),
+                                ask=True, conflicts=conflicts)
+                    if case == 'old':
+                        args['revision'] = plan['revision']
+                    if case == 'foreign':
+                        args['telegram'] = dict(self.peer, account='foreign')
+                    retry = self.run_item('prepare', at=104, **args)
+                    self.assertNotIn('fields', retry)
+                    self.assertNotIn('question', retry)
+                    self.assertEqual(self.run_item('status', telegram=self.peer, at=104), before)
+                    if pending:
+                        lookup = self.reply(reply, 'advance', events=self.events, at=105)
+                        self.assertEqual(lookup['lookup'], before['lookup'])
+                        self.assertNotIn('fields', lookup)
+                        self.reply(reply, 'settle', related=self.first, event=moved, at=106)
+                    self.assertEqual(self.run_item('status', telegram=self.peer, at=107)['status'], 'verified')
+                    result = self.reply(reply, 'advance', events=[moved, call], at=108)
+                    self.assertEqual('fields' in result, allowed)
+                    if allowed:
+                        self.assertEqual(result['write'], self.latest)
+                    else:
+                        self.assertEqual(self.run_item('status', telegram=self.peer, at=109, **self.latest)['status'],
+                                         'staged')
+                    self.assertNotIn('fields', self.reply(reply, 'advance', events=[moved, call], at=110))
+
+    def test_retry_distinguishes_a_pending_target_from_a_new_external_overlap(self):
+        meal = dict(self.call, summary='Обед', etag='m1', **self.window('12:20', '13:00'))
+        self.events = [self.book, meal]
+        self.anchor = dict(self.lunch, telegram=self.peer, related=self.lunch)
+        cut = dict(telegram=self.peer, operation='update', **self.window('12:00', '12:30'))
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                self.db = self.root / f'pending-target-{changed}.sqlite'
+                first = self.run_item('stage', **cut, event=self.book, events=self.events)
+                plan = self.run_item('stage', **self.lunch, related=self.first, revision=first['revision'],
+                                     telegram=self.peer, operation='update', event=meal, events=self.events,
+                                     **self.window('12:20', '13:10'))
+                reply = self.plan_reply(plan)
+                write = self.reply(reply, 'advance', events=self.events)
+                moved = dict(self.book, **write['fields'], etag='r2')
+                self.reply(reply, 'settle', related=self.first, event=moved)
+                observed = dict(meal, etag='m2') if changed else meal
+                self.run_item('prepare', at=104, **cut, event=moved, ask=True, conflicts=[observed])
+                self.assertEqual('fields' in self.reply(reply, 'advance', at=105, events=[moved, meal]), not changed)
+
     def test_verified_retry_preserves_issued_lunch_lookup_and_completed_receipts(self):
         reply = self.plan_reply(self.telegram_plan(self.call))
         move = self.reply(reply, 'advance', events=self.events)

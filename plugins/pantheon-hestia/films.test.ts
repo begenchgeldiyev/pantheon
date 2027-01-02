@@ -329,7 +329,7 @@ test('only a matching cited page can establish a screening and unrelated cancell
   }
 });
 
-test('Groq cannot verify screenings across missing lines or discarded pages',async()=>{
+test('Groq preserves cancellation evidence across title splits and rejects incomplete pages',async()=>{
   // Expose the deployed parser in a disposable copy without calling a provider.
   const dir=mkdtempSync(join(tmpdir(),'film-pages-'));
   try{
@@ -354,8 +354,23 @@ test('Groq cannot verify screenings across missing lines or discarded pages',asy
       expect(await turn.end()).toBe(line===4?'По афише\n'+citedRow+'\n'+url:
         'Не удалось проверить афишу. Не могу подтвердить сеансы после 20:00.');
     }
-    const page=(link:string,text:string)=>({...search,name:'browser.open',
-      output:['L0: page','L1: URL: '+link,'L2: Афиша','L3: '+text].join('\n')});
+    const page=(link:string,text:string,title='Афиша')=>({...search,name:'browser.open',
+      output:['L0: page','L1: URL: '+link,'L2: '+title,'L3: '+text].join('\n')});
+    const row=screening('Амели','21:01','03.01.2027'),listingPage=page(url,row);
+    const blocked='Не могу подтвердить сеансы после 20:00.';
+    for(const [notice,expected] of [
+      [page(url+'/changes','Сеанс отменён',row),blocked],
+      [page(url+'/changes','в 21:01\nL4: Сеанс отменён',row.replace(' в 21:01','')),blocked],
+      [page(url+'/changes','Сеанс отменён',row.replace('21:01','21:05')),'По афише\n'+row+'\n'+url],
+    ] as const){
+      for(const pages of [[listingPage,notice],[notice,listingPage]]){
+        const reply={model:'openai/gpt-oss-120b',status:'completed',output:[search,...pages,done]};
+        const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:row,citations:[pages.indexOf(listingPage)]},
+          openedPages(reply,guard,false)));
+        expect(await turn.call()).toBe('ok');
+        expect(await turn.end()).toBe(expected);
+      }
+    }
     const listed=page(url,citedRow),cancelled=page(url,citedRow+'\nL4: Сеанс отменён');
     for(const pages of [[listed,cancelled],[cancelled,listed],
       [page('https://EXAMPLE.org/./listings',citedRow),cancelled],

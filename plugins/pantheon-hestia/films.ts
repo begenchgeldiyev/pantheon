@@ -115,7 +115,8 @@ function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evid
     // could have lost a cancellation for any screening in this batch.
     if(source.title.length>=200||source.snippet.length>=800)return;
     const lines=heading.test(normalize(source.title))?rows(source.snippet):[];
-    if(!lines.length)uncertain.push(...Array.from(normalize(source.snippet).matchAll(possibleScreening),identity));
+    // Groq can put all or part of the first row in the page title.
+    if(!lines.length)uncertain.push(...Array.from(normalize(source.title+' '+source.snippet).matchAll(possibleScreening),identity));
     else if(evidence.sources.includes(source))pages.push({source,lines:lines.map(normalize)});
   }
   // Require the same complete cinema listing in the answer and a cited page.

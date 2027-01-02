@@ -21,7 +21,7 @@ function fixture() {
   return {grant,route,calls,receipts,io};
 }
 
-async function telegramReplies(...texts:string[]) {
+async function telegramRequests(...texts:string[]) {
   const {grant,io} = fixture();
   const requests:{method:string;body:{text:string}}[] = [];
   const provider = new Providers({
@@ -44,11 +44,55 @@ async function telegramReplies(...texts:string[]) {
   expect(parts.map(part=>part.text)).toEqual(texts);
   const replies = requests.map(({body})=>body.text);
   expect(replies).toHaveLength(texts.length);
-  expect(requests).toEqual(replies.map(text=>({method:'sendMessage',body:{chat_id:origin.forum,message_thread_id:34,text}})));
   expect(claimed).toEqual(replies.map(text=>({kind:'text',text})));
   expect(submitted).toEqual(claimed);
+  return requests;
+}
+
+async function telegramReplies(...texts:string[]) {
+  const requests=await telegramRequests(...texts);
+  const replies=requests.map(({body})=>body.text);
+  expect(requests).toEqual(replies.map(text=>({method:'sendMessage',body:{chat_id:origin.forum,message_thread_id:34,text}})));
   return replies;
 }
+
+test('Telegram gets bold spans in the final trip summary, including emoji and table cells',async()=>{
+  const reply = [
+    '😊 Курс **85 ₽**.', '', '🇱🇰 **Шри-Ланка — апрель**', '',
+    '|Расход|Стоимость|','|---|---|','|**Итого**|**97 608,55 ₽**|',
+    '', '**Вклад каждого:**', '- Анна < 5 & Иван > 3',
+  ].join('\n');
+  const text = [
+    '😊 Курс 85 ₽.', '', '🇱🇰 Шри-Ланка — апрель', '',
+    'Расход — Стоимость','Итого — 97 608,55 ₽', '', 'Вклад каждого:', '- Анна < 5 & Иван > 3',
+  ].join('\n');
+  const entities=['85 ₽','Шри-Ланка — апрель','Итого','97 608,55 ₽','Вклад каждого:'].map(label=>({
+    type:'bold',offset:text.indexOf(label),length:label.length,
+  }));
+  expect(await telegramRequests(reply,'**✈️ Билеты**')).toEqual([
+    {method:'sendMessage',body:{chat_id:origin.forum,message_thread_id:34,text,entities}},
+    {method:'sendMessage',body:{chat_id:origin.forum,message_thread_id:34,text:'✈️ Билеты',
+      entities:[{type:'bold',offset:0,length:'✈️ Билеты'.length}]}},
+  ]);
+});
+
+test('literal asterisks, URLs, code and unfinished emphasis stay intact',async()=>{
+  const literal=['2 ** 3 = 8, 3 ** 2 = 9','\\**пример**','**не закрыто','***','****','`**пример**`',
+    'https://example.org/a**b**','```md\n**пример**\n```','~~~\n**пример**\n~~~'];
+  expect(await telegramReplies(...literal)).toEqual(literal);
+});
+
+test('code stays literal alongside emphasis and after a closing fence',async()=>{
+  const prefix='```md\n**код**\n```\n`**пример**` → ';
+  const [request]=await telegramRequests(prefix+'**ответ**');
+  expect(request.body).toMatchObject({text:prefix+'ответ',entities:[{type:'bold',offset:prefix.length,length:5}]});
+});
+
+test('formatting cannot expose a silence token or partially send the batch',async()=>{
+  const {io,calls}=fixture();
+  expect((await deliver(origin,[text,{kind:'text',text:'**NO_REPLY**'}],io)).status).toBe('denied');
+  expect(calls).toHaveLength(0);
+});
 
 test.each(['|---|---:|','---|---:'])('Telegram trip summary with %s keeps every contribution and separates the surrounding paragraphs',async separator=>{
   const reply = [
@@ -192,7 +236,7 @@ test('repeated labels that would overflow Telegram compact into one intact part 
 });
 
 test('table formatting cannot bypass input limits or alter jobs and questions',async()=>{
-  const table:Part = {kind:'text',text:'A|B\n---|---\n1|2'};
+  const table:Part = {kind:'text',text:'A|B\n---|---\n**1**|2'};
   const job = {scope:{account:origin.account,forum:origin.forum},job:'digest',revision:2,occurrence:1234,epoch:7};
   for (const [source,slot] of [[job,'part'],[origin,'question']] as const) {
     const {io,calls} = fixture();
@@ -227,7 +271,7 @@ test('destination substitution and hidden transport fields never reach Telegram'
     await deliver(origin,[text],io);
     expect(calls).toHaveLength(0);
   }
-  for (const extra of [{to:'123'},{replyTo:'9'},{threadId:44},{mediaUrl:'file:///private'}]) {
+  for (const extra of [{entities:[{type:'bold',offset:0,length:1}]},{to:'123'},{replyTo:'9'},{threadId:44},{mediaUrl:'file:///private'}]) {
     const {io,calls} = fixture();
     await deliver(origin,[text,{...text,...extra}],io);
     expect(calls).toHaveLength(0);

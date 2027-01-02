@@ -12,6 +12,7 @@ import {startScheduler,tick} from './scheduler.ts';
 import type {Data,Result,TrustedTurn} from './contracts.ts';
 import {containsLink,type Evidence,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer} from './offers.ts';
+import {acknowledgement} from './availability.ts';
 import {flightReply} from './flights.ts';
 import {shoppingList} from './context.ts';
 import {formatLimits,isLimitsQuestion,limitsUnavailable,readLimits} from './limits.ts';
@@ -43,7 +44,10 @@ issue.request {} — попроси Зевса создать GitHub Issue в Pa
 Вызывай hestia с op и args. При изменении укажи ref и revision из результата. context {} — общие факты.
 calendar.list, budget.list и watch.list {offset?:число} — общие записи, next — следующая страница. Для подтверждения повтори точные op и args из proposal.
 memory.add {subject: ID участника или both,kind: preference/date/place/film/plan/expense/joke,value}, correct {ref,revision,value}, forget {ref,revision}.
-calendar.busy {start,end}, create {start,end,zone,title,kind:cinema/restaurant/birthday/flight/task/other}, move {ref,revision,start,end,zone}, cancel {ref,revision}. Для создания и переноса с напоминанием добавь в args reminder:{offset:секунды до события} для «за час» или reminder:{at:момент Unix} для «в 17:00». Не вызывай отдельно reminder.create.
+calendar.busy {start,end,duration?:длительность в секундах}, create {start,end,zone,title,kind:cinema/restaurant/birthday/flight/task/other}, move {ref,revision,start,end,zone}, cancel {ref,revision}. Для создания и переноса с напоминанием добавь в args reminder:{offset:секунды до события} для «за час» или reminder:{at:момент Unix} для «в 17:00». Не вызывай отдельно reminder.create.
+Отдельного общего календаря нет. calendar.cancel — только для общих планов с подтверждением. Владелец может попросить напрямую: «Удали встречу завтра в 19:00». Такие команды обрабатываются до тебя. Не выбирай личное событие по занятости, не проси личные подробности и не утверждай, что оно удалено.
+При планировании всегда заново вызови calendar.busy. Используй свежие данные вместо прежних ответов. Проверен только один календарь: назови calendarOwner для интервалов ownerCalendar. Второй календарь не подключён. Для reported назови name и скажи, что участник сам сообщил это время. shared — подтверждённые общие планы. Не приписывай событию причину, название или участников по одному совпадению времени. Не показывай ID. Не сохраняй занятость в memory, не создавай из неё события или напоминания, не отправляй имена и расписание в поиск.
+busy — объединение для поиска окон. Для альтернативы проверь весь подходящий период с duration: firstGap — начало первого полного окна, null — такого окна нет. Если длительность неизвестна, уточни. Отсутствие пересечений означает только «нет известных конфликтов». При ошибке сообщи, что проверить не удалось. При конфликте предложи согласовать другое время, не переноси и не записывай его самостоятельно.
 При полной просьбе сразу вызывай calendar.create или calendar.move, даже если уже проверила calendar.busy и время занято. Проверка занятости сама ничего не планирует. Не предлагай наложение. При согласии повтори точные op и args из proposal. При отказе ничего не меняй. Вопрос и результат календаря сообщит инструмент, заверши NO_REPLY.
 reminder.create {at,text}, list {}, change {ref,revision,at,text}, cancel {ref,revision}, rules {ref,revision,offsets:секунды до события[]}. Не ставь напоминание по брони до подтверждения.
 По просьбе любого участника о списке покупок к выбранному ужину вызови shopping.list {ingredients:[{name,quantity?:строка,optional?:boolean}],updates?:[{name,quantity?,replaceWith?,covered?,conflict?}]}. Каждый раз бери рецепт этого ужина и уточнения обоих из переписки в текущей теме. Не переноси прошлые блюда и запасы. Объедини одинаковые продукты. После «возьми только» оставь лишь указанные продукты. Пересчитай известные количества на согласованные порции. Сохрани «маленькая упаковка», неизвестный вес не придумывай.
@@ -404,6 +408,14 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       }
       if(!await bridge.current(turn,entry.research)||stopped)return;
       const originalVoice=!!msg.voice && !!media && bridge.bindVoice(turn,media);
+      const cancellation=await bridge.ownerCancellation(turn);
+      const report=cancellation?undefined:await bridge.observeAvailability(turn);
+      if(cancellation||report){
+        if(!stopped&&await bridge.current(turn,entry.research)&&!stopped)
+          await deliver(turn.origin,[{kind:'text',text:cancellation??acknowledgement(report!)}],io);
+        await status.finish('done');
+        return;
+      }
       const timer=setTimeout(()=>{
         const run=runs.get(id);
         if(run){run.ending=true;run.lookup?.abort();void status.finish('cancelled').finally(()=>finish(id))}

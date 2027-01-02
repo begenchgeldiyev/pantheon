@@ -144,11 +144,11 @@ print(json.dumps(value))
     install('dialogue-plugin', root/'dialogue-plugin')
     assert sorted(p.name for p in (root/'dialogue-plugin').iterdir()) == sorted(dialogue_files)
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o644 for p in (root/'dialogue-plugin').iterdir())
-    shared = ['__init__.py', 'hestia_access.py', 'hestia_calendar.py', 'hestia_memory.py', 'hestia_state.py']
+    shared = ['__init__.py', 'hestia_access.py', 'hestia_availability.py', 'hestia_calendar.py', 'hestia_memory.py', 'hestia_state.py']
     hestia = shared + ['hestia_bridge.py','hestia_budget.py','hestia_jobs.py','hestia_media.py','hestia_watches.py']
     package = ['package.json','openclaw.plugin.json'] + [name+'.ts' for name in
-        'index bridge plans providers admission agreements context contracts media outbound tables rates research flights flight-drafts films offers scheduler limits'.split()]
-    providers=[n for n in shared if n!='hestia_calendar.py']+['hestia_service.py','hestia_sources.py','hestia_jobs.py','hestia_watches.py']
+        'index bridge availability plans providers admission agreements context contracts media outbound tables rates research flights flight-drafts films offers scheduler limits'.split()]
+    providers=[n for n in shared if n not in ('hestia_calendar.py','hestia_availability.py')]+['hestia_service.py','hestia_sources.py','hestia_jobs.py','hestia_watches.py']
     for mode, names in [('hestia',hestia), ('hermes-calendar',shared+['hermes_calendar.py']), ('hestia-plugin',package),
                         ('hestia-service',providers)]:
         dest=root/mode

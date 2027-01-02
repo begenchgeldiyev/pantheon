@@ -143,6 +143,7 @@ async function duckDuckGoSources(query,check,guard){
   const ranked=guard.sourcesFor(links).slice(0,3);
   const hosts=Map.groupBy(ranked.entries(),([,{url}])=>new URL(url).hostname);
   const pages=[];
+  let complete=true;
   const stop=new AbortController();
   const signal=AbortSignal.any([guard.signal,stop.signal]);
   async function current(){
@@ -161,12 +162,15 @@ async function duckDuckGoSources(query,check,guard){
         continue; // An unreachable result is not evidence. Never retry its URL.
       }
       if(!page)continue;
-      const content=await extract({html:page,extractMode:'text'});
-      if(content?.title&&content.text!==content.title)
-        pages[rank]={url,title:content.title,snippet:content.text.replace(/\s+/g,' ').trim()};
+      const {title,text}=await extract({html:page,extractMode:'text'})??{};
+      // A discarded title or body could hide a cancellation. Keep usable
+      // sources for ordinary searches, but don't verify films from this batch.
+      if(title&&typeof text==='string'&&text!==title)
+        pages[rank]={url,title,snippet:text.replace(/\s+/g,' ').trim()};
+      else if(title||text)complete=false;
     }
   })).finally(()=>stop.abort());
-  return guard.sourcesFor(pages,'opened');
+  return guard.sourcesFor(pages,complete?'opened':undefined);
 }
 
 async function ollamaSources(query,key,check,guard,assertCurrent){

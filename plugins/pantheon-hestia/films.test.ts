@@ -1,12 +1,12 @@
 import {afterEach,expect,test} from 'bun:test';
-import {copyFileSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {copyFileSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {meals,photoRequests} from '../../deploy/image-reply.mjs';
 import {Bridge,type Settings} from './bridge.ts';
 import {start} from './index.ts';
 import type {Providers} from './providers.ts';
-import {sourcesFor,type Research} from './research.ts';
+import {sourcesFor,type Research,type Source} from './research.ts';
 
 const scope={account:'test',forum:'-100111'};
 const settings:Settings={...scope,pair:['11','22'],bot:'33',topics:{general:'General',34:'Кино'},
@@ -329,15 +329,19 @@ test('only a matching cited page can establish a screening and unrelated cancell
   }
 });
 
+// Expose the deployed readers in a disposable copy without calling a provider.
+function researchModule(dir:string){
+  const deploy=new URL('../../deploy/',import.meta.url);
+  copyFileSync(new URL('agent-profiles.mjs',deploy),join(dir,'pantheon-agent-profiles.mjs'));
+  const module=join(dir,'zeus-research.mjs');
+  writeFileSync(module,readFileSync(new URL('zeus-research.mjs',deploy),'utf8')+'\nexport {openedPages,duckDuckGoSources};');
+  return module;
+}
+
 test('Groq preserves cancellation evidence across title splits and rejects incomplete pages',async()=>{
-  // Expose the deployed parser in a disposable copy without calling a provider.
   const dir=mkdtempSync(join(tmpdir(),'film-pages-'));
   try{
-    const deploy=new URL('../../deploy/',import.meta.url);
-    copyFileSync(new URL('agent-profiles.mjs',deploy),join(dir,'pantheon-agent-profiles.mjs'));
-    const module=join(dir,'zeus-research.mjs');
-    writeFileSync(module,readFileSync(new URL('zeus-research.mjs',deploy),'utf8')+'\nexport {openedPages};');
-    const {openedPages}=await import(module);
+    const {openedPages}=await import(researchModule(dir));
     const {begin}=await fixture();
     const search={type:'mcp_call',status:'completed',name:'browser.search',output:'snippet'};
     const done={type:'message',role:'assistant',status:'completed'};
@@ -385,12 +389,47 @@ test('Groq preserves cancellation evidence across title splits and rejects incom
   }finally{rmSync(dir,{recursive:true,force:true})}
 });
 
-test('an unreachable DuckDuckGo result leaves a hole before a valid opened page',async()=>{
-  const {begin}=await fixture();
-  const turn=await begin(strict,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[0]},
-    guard.sourcesFor([,{title:'Афиша',url,snippet:citedRow}],'opened')));
-  expect(await turn.call()).toBe('ok');
-  expect(await turn.end()).toBe('По афише\n'+citedRow+'\n'+url);
+const ddgRow=screening('Амели','21:02','03.01.2027'),cancelled=ddgRow+' Сеанс отменён';
+const unavailable='Не могу подтвердить сеансы после 20:00.';
+const incomplete='Не удалось проверить афишу. '+unavailable;
+test.each([
+  ['missing title',{text:cancelled},incomplete],
+  ['identical title and text',{title:cancelled,text:cancelled},incomplete],
+  ['empty title',{title:'',text:cancelled},incomplete],
+  ['title only',{title:cancelled},incomplete],
+  ['normal cancellation',{title:'Афиша',text:cancelled},unavailable],
+  ['unreachable first result',null,'По афише\n'+ddgRow+'\n'+url],
+] as const)('DuckDuckGo screening with %s',async(_,notice,expected)=>{
+  const dir=mkdtempSync(join(tmpdir(),'film-ddg-'));
+  try{
+    // Stand in for the pinned transport, link parser and HTML extractor.
+    const parser=join(dir,'node_modules/htmlparser2');
+    mkdirSync(parser,{recursive:true});
+    writeFileSync(join(parser,'index.js'),`export class Parser {
+      constructor(handlers){this.handlers=handlers}
+      end(html){for(const href of JSON.parse(html))this.handlers.onopentag('a',{class:'result-link',href})}
+    }`);
+    writeFileSync(join(dir,'web-fetch-utils-BCel-QjF.mjs'),'export const t=({html})=>JSON.parse(html);');
+    writeFileSync(join(dir,'fetch-guard-DeMi-KsD.mjs'),`
+      import {researchTransport} from './zeus-research.mjs';
+      const pages=${JSON.stringify({[url+'/changes']:notice,[url]:{title:'Афиша',text:ddgRow}})};
+      export const i=({url,init})=>researchTransport(url,init,()=>{
+        const body=url.startsWith('https://lite.duckduckgo.com/')?Object.keys(pages):pages[url];
+        if(!body)throw Error('unreachable');
+        return {response:new Response(JSON.stringify(body),{headers:{'content-type':'text/html'}}),release(){}};
+      });`);
+    const {duckDuckGoSources}=await import(researchModule(dir));
+    const research:Research=async(query,guard)=>{
+      const sources:Source[]=await duckDuckGoSources(query,guard.current,guard);
+      return guard.citedAnswer({answer:ddgRow,citations:[sources.findIndex(s=>s.url===url)]},sources);
+    };
+    const {begin}=await fixture();
+    const ordinary=await begin('Что такое комедии?',research);
+    expect(await ordinary.call('search',{kind:'general',subjects:['comedy']})).toBe('ok');
+    await ordinary.end();
+    const turn=await begin(strict,research);
+    expect([await turn.call(),await turn.end()]).toEqual([expected===incomplete?'failed':'ok',expected]);
+  }finally{rmSync(dir,{recursive:true,force:true})}
 });
 
 test('a matching search snippet and cited answer cannot verify a screening',async()=>{

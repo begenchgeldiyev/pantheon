@@ -1,11 +1,15 @@
 """Shared side of the calendar: only approved commands from the trusted adapter."""
 import json
 import secrets
+import time
+from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if __package__:
+    from . import hestia_availability as availability
     from . import hestia_access as access, hestia_memory as memory, hestia_state as state
 else:
+    import hestia_availability as availability
     import hestia_access as access
     import hestia_memory as memory
     import hestia_state as state
@@ -43,6 +47,7 @@ def _checked(args,data,*,conflict):
 
 
 def init(db):
+    availability.init(db)
     db.execute('''CREATE TABLE IF NOT EXISTS shared_events(
         account TEXT,forum TEXT,ref TEXT,revision INTEGER NOT NULL,detail TEXT NOT NULL,
         fence TEXT,PRIMARY KEY(account,forum,ref)) WITHOUT ROWID''')
@@ -61,6 +66,10 @@ def event(db, scope, ref):
 def permitted(db, cmd, epoch=None):
     src = cmd['source']
     grant = access.current(db,src)
+    if cmd['op']=='calendar.remove':
+        admission=dict(v=1,source=src,op='ingress',item='turn',revision=0,args={})
+        if src['actor']!=grant['pair'][0] or state.receipt(db,admission)!=result('ok'):
+            return False
     return (grant['verified'] and grant['calendarEnabled'] and not grant['ownerPaused'] and
             not grant['membershipPaused'] and (src['epoch'] if epoch is None else epoch)==grant['epoch'] and
             src['actor'] in grant['pair'] and
@@ -72,6 +81,7 @@ def validate(cmd):
     op = cmd['op'].removeprefix('calendar.')
     args = cmd['args']
     fields = {'busy':'start end','create':'start end title zone kind','move':'start end ref zone','cancel':'ref'}
+    fields['remove']='date start end zone allDay'
     if 'actor' not in cmd['source'] or cmd['op'] != 'calendar.'+op or op not in fields:
         raise ValueError('unsupported calendar action')
     required = fields[op]
@@ -98,8 +108,19 @@ def validate(cmd):
                 not 0 <= args['originalAt'] < args['start']-rule.get('offset',0)):
             raise ValueError('invalid original reminder')
     state._fields(args,required)
-    if (cmd['revision']==0) != (op in ('busy','create')):
+    if (cmd['revision']==0) != (op in ('busy','create','remove')):
         raise ValueError('invalid revision')
+    if op=='remove':
+        start,end=args['start'],args['end']
+        state._integer(args['date']);state._integer(start)
+        if cmd['item']!='first' or type(args['allDay']) is not bool or start>253402127999:
+            raise ValueError('invalid selection')
+        if end is not None and (type(end) is not int or not start<end<=253402300799):
+            raise ValueError('invalid end')
+        zone=ZoneInfo(args['zone'])
+        if args['allDay'] and (end is not None or datetime.fromtimestamp(start,zone).time().isoformat()!='00:00:00'):
+            raise ValueError('invalid all-day date')
+        return op
     if 'ref' in args:
         state._token(args['ref'])
     if 'start' in args:
@@ -138,6 +159,22 @@ def _reserve(db, cmd, op):
         else:
             ref = args.get('ref') or secrets.token_hex(16)
             old = None
+            if op=='remove':
+                if abs(int(time.time())-args['date'])>600:
+                    return result('denied')
+                if db.execute("SELECT 1 FROM calendar_requests WHERE json_extract(pending,'$.op') IS NOT 'calendar.busy'").fetchone():
+                    return result('clarify')
+                matches=[]
+                for candidate,raw,fence in db.execute('SELECT ref,detail,fence FROM shared_events WHERE '+access.KEY,access._scope(src)):
+                    detail=json.loads(raw)
+                    if not args['allDay'] and not detail['cancelled'] and detail['start']==args['start'] and (
+                            args['end'] is None or detail['end']==args['end']):
+                        if fence or matches:
+                            return result('clarify')
+                        matches.append(candidate)
+                ref=matches[0] if matches else 'private:'+ref
+                if matches:
+                    old=event(db,src,ref)
             if op in ('move','cancel'):
                 old = event(db,src,ref)
                 if not old:
@@ -152,7 +189,8 @@ def _reserve(db, cmd, op):
                 offset = _jobs().DEFAULT_OFFSETS.get(args['kind'])
                 if offset is None or args['originalAt'] >= args['start']-offset:
                     return result('denied')
-            if op in ('create','move') and _jobs().needs_clarification(db,cmd):
+            if op in ('create','move') and (_jobs().needs_clarification(db,cmd) or
+                                           availability.conflicts(db,cmd,int(time.time()))):
                 state.claim_in_transaction(db,cmd)
                 state.settle_in_transaction(db,cmd,result('clarify'))
                 return result('clarify')
@@ -178,9 +216,16 @@ def _publish(db,cmd,op,ref,outcome,epoch,background):
             return saved
         if outcome['status']=='unknown':
             return outcome
-        if op!='busy' and outcome['status']=='ok':
+        if op=='remove' and ref.startswith('private:'):
+            if outcome['status']=='ok' and outcome['data']:
+                return result('unknown')
+        elif op!='busy' and outcome['status']=='ok':
             previous = event(db,cmd['source'],ref)
-            rev = cmd['revision']+1
+            if op=='remove':
+                op='cancel'
+                rev=previous['revision']+1
+            else:
+                rev = cmd['revision']+1
             if type(outcome['data'].get('revision')) is not int or outcome['data'] != dict(ref=ref,revision=rev):
                 return result('unknown')
             fields = {k:v for k,v in cmd['args'].items() if k not in ('ref','originalAt')}
@@ -217,6 +262,23 @@ def calendar(db, cmd: dict, hermes) -> dict:
     return _dispatch(db,request,op,hermes)
 
 
+def availability_for(db, cmd, hermes):
+    # Keep the private receipt ranges-only. Re-read local changes even on replay.
+    if cmd['op']!='calendar.busy':
+        return result('denied')
+    outcome = calendar(db,cmd,hermes)
+    if outcome['status']!='ok':
+        return outcome
+    with state.write(db):
+        if not permitted(db,cmd):
+            return result('denied')
+        try:
+            return result('ok',**availability.project(db,cmd['source'],**cmd['args'],
+                                                      busy=outcome['data']['busy'],now=int(time.time())))
+        except ValueError:
+            return result('unknown')
+
+
 def reconcile(db,scope,epoch,hermes):
     """Recover submitted writes only. A new epoch permits readback, never a new write."""
     with state.write(db):
@@ -243,6 +305,9 @@ def _dispatch(db,request,op,hermes,*,background=False):
             return result('unknown')
         if op=='busy' and outcome['status']=='ok':
             outcome = _checked(cmd['args'],outcome['data'],conflict=False)
+        elif op=='remove' and outcome['status']=='clarify':
+            reason=outcome['data'].get('reason')
+            outcome=result('clarify',reason=reason) if reason in ('missing','ambiguous') else result('clarify')
         elif outcome['status']=='clarify':
             outcome = (_checked(cmd['args'],outcome['data'],conflict=True)
                        if op in ('create','move') else result('clarify'))

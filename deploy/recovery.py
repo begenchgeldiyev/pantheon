@@ -48,22 +48,29 @@ def check_pending_calendar(db, expected, hestia_calendar, hestia_state):
             raise ValueError('inconsistent pending calendar request')
         if op == 'busy':
             continue
-        if cmd['revision'] != expected.get(key,(0,False))[0]:
+        private = op == 'remove' and ref.startswith('private:')
+        revision, cancelled = expected.get(key,(0,False))
+        if op == 'remove':
+            if cancelled or private == (key in expected):
+                raise ValueError('inconsistent removal target')
+        elif cmd['revision'] != revision:
             raise ValueError('unexpected shared calendar revision')
-        if op != 'create':
-            if args['ref'] != ref or fences.pop(key,None) != identity:
+        if op != 'create' and not private:
+            if (op != 'remove' and args['ref'] != ref) or fences.pop(key,None) != identity:
                 raise ValueError('missing calendar fence')
         if remote == 'submitted':
             provider, etag, start, end = writes.pop(identity)
             if (start,end) != (args.get('start'),args.get('end')) or not provider:
                 raise ValueError('inconsistent calendar write interval')
-            if op != 'create' and db.execute('''SELECT provider_id,etag FROM hermes.owned_events
+            if private and db.execute('SELECT 1 FROM hermes.owned_events WHERE provider_id=?',(provider,)).fetchone():
+                raise ValueError('private removal targets a shared event')
+            if op != 'create' and not private and db.execute('''SELECT provider_id,etag FROM hermes.owned_events
                     WHERE account=? AND forum=? AND ref=?''',key).fetchone() != (provider,etag):
                 raise ValueError('inconsistent pending calendar mapping')
-        elif remote == 'settled':
-            revision = cmd['revision'] + 1
+        elif remote == 'settled' and not private:
+            revision += 1
             if json.loads(outcome) == dict(status='ok',data=dict(ref=ref,revision=revision)):
-                expected[key] = (revision,op=='cancel')
+                expected[key] = (revision,op in ('cancel','remove'))
     if writes or pending:
         raise ValueError('orphaned calendar write or request')
     # A provider conflict retires the request but deliberately leaves the
@@ -152,6 +159,10 @@ def shared_tables(root: Path, files: dict) -> dict:
                     if not {*required,'recovery_records'} <= tables:
                         raise ValueError('incomplete shared recovery schema')
                     if schema=='main':
+                        if 'reported_busy' in tables:
+                            required = [*required,'reported_busy']
+                        elif db.execute("SELECT 1 FROM recovery_records WHERE kind='reported_busy'").fetchone():
+                            raise ValueError('missing reported availability')
                         if 'topic_trips' in tables:
                             required = [*required,'topic_trips']
                         elif db.execute("SELECT 1 FROM recovery_records WHERE kind='topic_trips'").fetchone():
@@ -175,6 +186,8 @@ def shared_tables(root: Path, files: dict) -> dict:
                 for ref,outcome in db.execute('''SELECT calendar_ref,h.outcome FROM hermes.receipts h JOIN main.receipts s
                         USING(identity,fingerprint,calendar_ref) WHERE s.phase='settled' AND h.phase='settled' AND s.outcome=h.outcome'''):
                     receipt = json.loads(outcome)
+                    if ref.startswith('private:') and receipt == hestia_state.outcome('ok'):
+                        continue
                     if receipt['status']=='ok' and receipt['data']['ref']==ref:
                         confirmed.add((ref,receipt['data']['revision']))
                 expected = {}

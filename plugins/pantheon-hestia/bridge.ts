@@ -5,6 +5,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {active,admit,membershipChange} from './admission.ts';
 import {command,result,type Access,type Data,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
 import {topicContext} from './context.ts';
+import {Availability,cancelOccurrence,firstGap,participantLabels} from './availability.ts';
 import {calendarIntent,Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
@@ -15,7 +16,7 @@ import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
 import {FlightDrafts} from './flight-drafts.ts';
 import type {Providers,Rule} from './providers.ts';
 
-export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
+export type Settings=Scope & {pair:[string,string];participantNames?:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
   watchRules:WatchRow[]};
 type PollProvider=Pick<Providers,'observe'> & {research?:()=>PriceResearch|undefined;signal?:AbortSignal;live?:()=>boolean};
 type RPC=(request:Record<string,unknown>,confirm?:()=>boolean)=>Promise<any>;
@@ -123,6 +124,8 @@ export class Bridge {
   private rpc:RPC;
   private settings!:Settings;
   private turns=new WeakMap<TrustedTurn,Message & {entities?:unknown}>();
+  private availability=new Availability();
+  private voices=new WeakSet<TrustedTurn>();
   private plans=new Plans();
   private decisions=new WeakMap<TrustedTurn,{op:string;args:Data;result:Promise<Result>}>();
   private flights=new FlightDrafts();
@@ -181,7 +184,15 @@ export class Bridge {
     this.plans.observe(origin,msg,!!msg.voice);
     const sessionKey=`agent:hestia:telegram:group:${origin.forum}:topic:${topic==='general'?'1':topic}`;
     const turn=Object.freeze({origin:Object.freeze(origin),sessionKey});
-    this.turns.set(turn,structuredClone(msg));
+    const original=structuredClone(msg);
+    // Telegram can attach the topic creation service message to ordinary posts.
+    // Never strip a participant reply, a quote, or another topic's root.
+    const root=original.reply_to_message as Record<string,any>|undefined;
+    if(topic!=='general'&&!original.quote&&root?.message_id===Number(topic)&&
+       root.chat?.id===Number(origin.forum)&&typeof root.forum_topic_created?.name==='string'&&
+       !root.text&&!root.caption)delete original.reply_to_message;
+    this.turns.set(turn,original);
+    this.availability.admit(turn);
     this.flights.observe(turn,msg,participantText(msg),this.names,{numberedChoice});
     return turn;
   }
@@ -192,6 +203,7 @@ export class Bridge {
        msg.quote || msg.reply_to_message || media.clarify || media.items.length!==1 || item.expires<=now() ||
        !item.transcript.trim() || Object.entries(turn.origin).some(([k,v])=>item.origin[k as keyof Origin]!==v))return false;
     msg.text=item.transcript;
+    this.voices.add(turn);
     this.flights.observe(turn,msg,participantText(msg),this.names,{verifiedVoice:true});
     this.plans.observe(turn.origin,msg);
     return true;
@@ -203,6 +215,26 @@ export class Bridge {
     this.resolvePhotoChoice(turn,false);
     this.flights.deferReply(turn,true);
     this.turns.delete(turn);
+  }
+  async ownerCancellation(turn:TrustedTurn):Promise<string|undefined>{
+    const msg=this.turns.get(turn);
+    if(!msg?.text||turn.origin.actor!==this.settings.pair[0]||msg.voice&&!this.voices.has(turn)||
+       msg.quote||msg.reply_to_message||'external_reply' in msg||msg.document||msg.photo||msg.video||msg.caption||
+       msg.media_group_id||participantText(msg)!==msg.text)return;
+    try {
+      return await cancelOccurrence(msg,async(op,args)=>{
+        const grant=await this.grant();
+        if(!active(grant)||!grant.calendarEnabled||grant.epoch!==turn.origin.epoch||grant.pair[0]!==turn.origin.actor||
+           !this.availability.latestTurn(turn)||Math.abs(Date.now()-msg.date*1000)>600000)return denied;
+        return this.execute(turn,op,args);
+      });
+    } catch {return 'Не удалось подтвердить удаление. Проверь календарь перед новой командой.'}
+  }
+  async observeAvailability(turn:TrustedTurn):Promise<Result|undefined>{
+    const msg=this.turns.get(turn);
+    if(!msg||msg.voice&&!this.voices.has(turn)||participantText(msg)!==(msg.text??''))return;
+    try {return await this.availability.observe(turn,msg,(op,args)=>this.execute(turn,op,args))}
+    catch {return {status:'unknown',data:{}}}
   }
   async current(turn:TrustedTurn,research?:Research){
     try {
@@ -228,10 +260,12 @@ export class Bridge {
     if(item===null)return {status:'clarify',data:{}};
     const cmd=command({v:1,source:turn.origin,op,item,revision,args});
     if(!await this.current(turn))return denied;
+    if(op==='calendar.remove'&&!this.availability.latestTurn(turn))return denied;
     const quote=(op==='budget.add'||op==='budget.correct')&&!args.rate?
       await this.rate(args.currency as string,args.date as string):undefined;
     if(!this.turns.has(turn)||writes.some(write=>write===op) && !this.plans.current(turn.origin))return denied;
     const outcome=result(await this.call('invoke',{command:cmd,quote,rule}));
+    if(op==='calendar.busy')this.availability.checked(turn,args,outcome);
     if(op==='context' && outcome.status==='ok') {
       const {facts}=topicContext(turn.origin,outcome.data.facts as Parameters<typeof topicContext>[1]);
       return {status:'ok',data:{facts,trip:outcome.data.trip??null,...this.plans.context(turn.origin)}};
@@ -245,9 +279,22 @@ export class Bridge {
       if(op.startsWith('reminder.') && op!=='reminder.list' &&
          (this.decisions.has(ctx)||this.plans.blocksReminder(ctx.origin,msg)))return denied;
       if(op==='calendar.busy'){
-        const outcome=await this.execute(ctx,op,args).catch(():Result=>({status:'unknown',data:{}}));
+        const {start,end,duration}=args;
+        if(Object.keys(args).some(key=>!['start','end','duration'].includes(key))||
+           typeof start!=='number'||typeof end!=='number'||!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start>=end||
+           duration!==undefined&&(typeof duration!=='number'||!Number.isSafeInteger(duration)||duration<=0))return denied;
+        const outcome=await this.execute(ctx,op,{start,end}).catch(():Result=>({status:'unknown',data:{}}));
         if(!this.decisions.has(ctx))this.plans.busy(ctx.origin,msg,args,outcome);
-        return outcome;
+        if(outcome.status!=='ok')return outcome;
+        const {busy,ownerCalendar,shared,reported}=outcome.data;
+        const labels=participantLabels(this.settings.participantNames);
+        const rows=(reported as {actor:string;start:number;end:number}[]).map(({actor,start,end})=>{
+          const index=this.settings.pair.indexOf(actor);
+          if(index<0)throw Error('Unknown speaker');
+          return {name:labels[index],start,end};
+        });
+        return {status:'ok',data:{calendarOwner:labels[0],ownerCalendar,shared,reported:rows,busy,
+          ...duration===undefined?{}:{firstGap:firstGap(start,end,duration,busy as number[][])}}};
       }
       if(op==='watch.start') {
         if(msg.quote || !/^(?:гестия[, ]+)?(?:следи|отслеживай|проверяй|сообщи когда|уведоми)\s/iu.test(msg.text?.trim()??''))return denied;

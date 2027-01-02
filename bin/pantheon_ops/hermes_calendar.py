@@ -23,6 +23,7 @@ result = shared.result
 
 
 class CalendarProvider(Protocol):
+    def targets(self,args:dict) -> list[dict]: ...
     def occupied(self, start: int, end: int) -> list[dict]: ...
     def read(self, key: str) -> dict | None: ...
     def write(self, op: str, key: str, etag: str | None, marker: str, fields: dict) -> None: ...
@@ -44,6 +45,10 @@ def _instant(value,zone):
     return int(parsed.timestamp())
 
 
+class DeletedEvent(ValueError):
+    """Google explicitly reported a deleted resource on an event read."""
+
+
 class GoogleCalendar:
     """Fixed Google calendar. Never accept a URL, query or calendar from a request."""
     def __init__(self, calendar, transport):
@@ -52,25 +57,51 @@ class GoogleCalendar:
         self.path='/calendar/v3/calendars/'+quote(calendar,safe='')+'/events'
         self.transport=transport
 
-    def occupied(self,start,end):
+    def _items(self,start,end,fields):
         query=dict(timeMin=_utc(start),timeMax=_utc(end),singleEvents='true',showDeleted='false',
-                   fields='timeZone,nextPageToken,items(id,start,end,status,transparency)')
+                   fields='timeZone,nextPageToken,items(id,start,end,status,'+fields+')')
         for _ in range(100):
             page=self.transport('GET',self.path+'?'+urlencode(query),{},None)
             if not isinstance(page['items'],list):
                 raise ValueError('incomplete page')
             for item in page['items']:
-                if item.get('status')=='cancelled' or item.get('transparency')=='transparent':
-                    continue
-                yield dict(id=item['id'],start=_instant(item['start'],page.get('timeZone')),
-                           end=_instant(item['end'],page.get('timeZone')))
+                if item.get('status')!='cancelled':
+                    yield item,page.get('timeZone')
             if not page.get('nextPageToken'):
                 return
             query['pageToken']=page['nextPageToken']
         raise ValueError('incomplete calendar')
 
+    def occupied(self,start,end):
+        for item,zone in self._items(start,end,'transparency'):
+            if item.get('transparency')!='transparent':
+                yield dict(id=item['id'],start=_instant(item['start'],zone),end=_instant(item['end'],zone))
+
+    def targets(self,args):
+        # A free/busy intersection is clipped and can represent several events.
+        # Request expanded occurrences and only the fields needed to identify one.
+        start=args['start'];day=args['allDay'];matches=[]
+        date=datetime.fromtimestamp(start,ZoneInfo(args['zone'])).date().isoformat()
+        lower,upper=(start-2*86400,start+2*86400) if day else (start,start+1)
+        for item,_ in self._items(lower,upper,'etag,recurrence,recurringEventId,extendedProperties/private'):
+            if item.get('recurrence') or item.get('recurringEventId')==item['id']:
+                raise ValueError('not an individual occurrence')
+            if 'date' in item['start']:
+                if not day or item['start']['date']!=date:
+                    continue
+            else:
+                a,b=_instant(item['start'],None),_instant(item['end'],None)
+                if day or a!=start or args['end'] is not None and b!=args['end']:
+                    continue
+            marker=item.get('extendedProperties',{}).get('private',{}).get('hestiaRequest')
+            matches.append(dict(id=item['id'],etag=item['etag'],marker=marker))
+        return matches
+
     def read(self,key):
-        item=self.transport('GET',self.path+'/'+quote(key,safe=''),{},None)
+        try:
+            item=self.transport('GET',self.path+'/'+quote(key,safe=''),{},None)
+        except DeletedEvent:
+            return dict(id=key,cancelled=True)
         row=dict(id=item['id'],etag=item.get('etag'),cancelled=item.get('status')=='cancelled')
         if not row['cancelled']:
             row.update(start=_instant(item['start'],None),end=_instant(item['end'],None),title=item.get('summary'),
@@ -142,6 +173,10 @@ def _google(token,method,path,headers,data):
                      headers={**headers,'Content-Type':'application/json','Authorization':'Bearer '+token})
         response=conn.getresponse()
         raw=response.read(2**20+1)
+        if response.status==410 and method=='GET' and '/events/' in path and '?' not in path and len(raw)<=2**20:
+            errors=json.loads(raw)['error']['errors']
+            if len(errors)==1 and errors[0].get('reason')=='deleted':
+                raise DeletedEvent('event deleted')
         if response.status not in (200,201,204) or len(raw)>2**20:
             raise ValueError('calendar unavailable')
         return json.loads(raw) if raw else {}
@@ -250,7 +285,16 @@ def _finish(db,request,status,observed=None,**data):
         if saved['status']!='unknown':
             return saved
         outcome=result(status,**data)
-        if observed:
+        if observed and cmd['op']=='calendar.remove':
+            if not ref.startswith('private:'):
+                changed=state.change(db,'owned_events','''UPDATE owned_events SET cancelled=1,revision=revision+1,etag=?
+                    WHERE account=? AND forum=? AND ref=? AND provider_id=? AND cancelled=0''',
+                    (observed.get('etag') or '',src['account'],src['forum'],ref,observed['id']))
+                if changed!=1:
+                    raise ValueError('missing cancellation mapping')
+                revision,=db.execute('SELECT revision FROM owned_events WHERE provider_id=?',(observed['id'],)).fetchone()
+                outcome=result('ok',ref=ref,revision=revision)
+        elif observed:
             revision=cmd['revision']+1
             state.change(db,'owned_events','''INSERT INTO owned_events VALUES(?,?,?,?,?,?,?) ON CONFLICT(account,forum,ref)
                 DO UPDATE SET revision=excluded.revision,etag=excluded.etag,cancelled=excluded.cancelled''',
@@ -259,6 +303,62 @@ def _finish(db,request,status,observed=None,**data):
         state.change(db,'writes','DELETE FROM writes WHERE identity=?',(state._keys(cmd)[0],))
         state.settle_in_transaction(db,cmd,outcome)
         return outcome
+
+
+def _remove(db,request,provider,authority):
+    cmd,ref=request['command'],request['ref']
+    src,args=cmd['source'],cmd['args']
+    key,fingerprint=state._keys(cmd)
+    saved=state.receipt(db,cmd)
+    if saved:
+        if saved['status']!='unknown':
+            return saved
+        target,=db.execute('SELECT provider_id FROM writes WHERE identity=?',(key,)).fetchone()
+    else:
+        if request['reconcile']:
+            return result('unknown')
+        if abs(int(time.time())-args['date'])>600:
+            return result('denied')
+        try:
+            matches=provider.targets(args)
+            if len(matches)!=1:
+                return result('clarify',reason='ambiguous' if matches else 'missing')
+            candidate=matches[0]
+            target,etag=candidate['id'],candidate['etag']
+            if not all(isinstance(s,str) and s.strip() and s not in ('.','..','*') for s in (target,etag)):
+                return result('failed')
+            if provider.targets(args)!=matches:
+                return result('clarify')
+        except Exception:
+            return result('failed')
+        with state.write(db):
+            if state.receipt(db,cmd) or db.execute('SELECT 1 FROM writes').fetchone():
+                return result('unknown')
+            mapping=db.execute('SELECT account,forum,ref,revision,etag,cancelled FROM owned_events WHERE provider_id=?',
+                               (target,)).fetchone()
+            if ref.startswith('private:'):
+                if mapping or candidate.get('marker'):
+                    return result('denied')
+            else:
+                old=shared.event(authority,src,ref)
+                if not old or old['cancelled'] or not old['fenced'] or mapping!=(src['account'],src['forum'],ref,old['revision'],etag,0):
+                    conflict=result('conflict')
+                    state.change(db,'receipts',"INSERT INTO receipts(identity,fingerprint,worker,phase,calendar_ref,outcome) VALUES(?,?,?,'settled',?,?)",
+                                 (key,fingerprint,db.worker,ref,json.dumps(conflict)))
+                    return conflict
+            state.change(db,'receipts',"INSERT INTO receipts(identity,fingerprint,worker,phase,calendar_ref) VALUES(?,?,?,'submitted',?)",
+                         (key,fingerprint,db.worker,ref))
+            state.change(db,'writes','INSERT INTO writes VALUES(?,?,?,?,?,?)',
+                         (key,target,etag,uuid4().hex,args['start'],args['end']))
+        latest=authority.execute('SELECT sequence FROM topics WHERE account=? AND forum=? AND topic=?',
+                                 (src['account'],src['forum'],src['topic'])).fetchone()
+        if latest!=(int(src['message']),) or not _authorized(authority,request) or abs(int(time.time())-args['date'])>600:
+            return _finish(db,request,'denied')
+        provider.write('cancel',target,etag,'',{})
+    observed=provider.read(target)
+    if not observed or observed['id']!=target or observed.get('cancelled') is not True:
+        return result('unknown')
+    return _finish(db,request,'ok',observed)
 
 
 def execute(db, request: dict, provider: CalendarProvider, *, authority) -> dict:
@@ -276,6 +376,8 @@ def execute(db, request: dict, provider: CalendarProvider, *, authority) -> dict
         if op=='busy':
             busy=_intervals(db,provider,args['start'],args['end'])
             return result('ok',busy=busy) if len(busy)<=shared.MAX_BUSY else result('failed')
+        if op=='remove':
+            return _remove(db,request,provider,authority)
         started=_begin(db,request,op)
         if isinstance(started,dict):
             return started
@@ -299,6 +401,8 @@ def execute(db, request: dict, provider: CalendarProvider, *, authority) -> dict
             fields={k:args[k] for k in ('title','start','end','zone') if k in args}
             if not _authorized(authority,request):
                 return _finish(db,request,'denied')
+            if shared.availability.conflicts(authority,cmd,int(time.time())):
+                return _finish(db,request,'clarify')
             provider.write(op,key,etag,marker,fields)
         observed=provider.read(key)
         if not observed or observed['id']!=key:

@@ -33,6 +33,9 @@ _Avoid_: shared history
 What the shared agent remembers for both participants across topics, such as preferences and agreed plans. It is separate from the household's memory.
 _Avoid_: group transcript, household memory
 
+**Reported busy time**:
+An interval a participant tells Hestia they cannot attend. Only that participant can change or clear it. It contributes to scheduling conflicts without creating a calendar event.
+
 **Shared event**:
 A calendar event created through the shared agent for both participants. An event created elsewhere remains outside this category even if both participants attend.
 _Avoid_: any event attended by both participants

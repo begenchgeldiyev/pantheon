@@ -869,7 +869,7 @@ async function walkDialogue(t,{fixed=false,cinema=false,afterSubmit}={}){
       [[saved.data.ref,'34',plan.title,start-3600+(fixed?0:delay)]]);
     return rows;
   }
-  return {google,bridge,plan,request,shifted,begin,offer,agree,confirm,root,native};
+  return {google,bridge,plan,request,shifted,begin,offer,agree,confirm,root,native,gateway,incoming,requests,sent};
 }
 
 test('calendar conflict: the requester accepts 18:30 and the one-hour reminder follows the walk',async t=>{
@@ -1149,10 +1149,16 @@ test('calendar conflict: changing the reminder on a yes cannot authorize the pro
   assert.deepEqual(google.writes(),[]);
 });
 
-test('calendar conflict: a private calendar item cannot be cancelled through the topic',async t=>{
-  const {google,offer,begin}=await walkDialogue(t);
+test('calendar conflict: ambiguous owner text and model-selected private IDs cannot cancel an event',async t=>{
+  const {google,offer,begin,gateway,incoming,requests,sent}=await walkDialogue(t);
   await offer();
-  const cancel=await begin('Отмени личную встречу в 18:00');
+  const count=requests.length;
+  await incoming('test',update(1203,'Отмени личную встречу в 18:00'));
+  await gateway.idle();
+  assert.equal(requests.length,count);
+  assert.match(sent.at(-1).part.text,/Укажи дату и точное время/);
+  assert.deepEqual(google.writes(),[]);
+  const cancel=await begin('Отмени прогулку');
   assert.equal((await cancel.call('calendar.cancel',{ref:'1'.padStart(32,'a'),revision:1})).status,'denied');
   assert.deepEqual(await cancel.reminders(),[]);
   await cancel.finish();
@@ -2155,4 +2161,28 @@ test('only the forum owner can ask isolated Zeus for a Pantheon issue, with one 
   assert.equal(JSON.parse(outcome.content[0].text).status,'denied');
   await gateway.end({runId,success:true,messages:[{role:'assistant',content:'Готово'}]},ctx);
   assert.equal(search.bodies.length,2);assert.equal(posts.length,1);assert.equal(sent.length,1);
+});
+
+test('installed bridge combines reported time and cancels one matching occurrence only for the owner',async t=>{
+  const {bridge,home}=await fixture(t);
+  const provider=calendarFixture(home);
+  const day=new Date((now()+2*86400)*1000).toISOString().slice(0,10);
+  const start=Date.parse(day+'T19:00:00+07:00')/1000;
+  const report=await bridge.admit('test',update(800,`Я занята ${day} с 18 до 19`,22));
+  assert.equal((await bridge.observeAvailability(report)).status,'ok');
+  const query=await bridge.admit('test',update(801,'Когда мы свободны?'));
+  const busy=await bridge.invoke(query,'calendar.busy',{start:start-3600,end:start+3600,duration:1800});
+  assert.equal(busy.data.firstGap,start);
+  assert.deepEqual(busy.data.reported,[{name:'второй участник',start:start-3600,end:start}]);
+  const event={id:'fixture_instance',etag:'one',recurringEventId:'fixture_series',
+    start:{dateTime:new Date(start*1000).toISOString()},end:{dateTime:new Date((start+3600)*1000).toISOString()}};
+  writeFileSync(join(home,'busy'),JSON.stringify([event]));
+  writeFileSync(join(home,'events'),JSON.stringify(event));
+  const command=`Удали встречу ${day} в 19:00`;
+  assert.equal(await bridge.ownerCancellation(await bridge.admit('test',update(802,command,22))),undefined);
+  assert.deepEqual(provider.writes(),[]);
+  const turn=await bridge.admit('test',update(803,command));
+  assert.match(await bridge.ownerCancellation(turn),/Удалила событие/);
+  assert.equal(await bridge.admit('test',update(803,command)),null);
+  assert.deepEqual(provider.writes(),[['DELETE',null]]);
 });

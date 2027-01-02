@@ -125,8 +125,13 @@ def invoke(db, scope, request, now):
         return state.outcome('ok', instant=jobs.local(args['local'], args['zone']))
     if op.startswith('memory.'):
         return memory.remember(db, cmd)
+    if op.startswith('availability.'):
+        from . import hestia_availability as availability
+        return availability.apply(db,cmd,now)
     if op.startswith('calendar.'):
         from . import hestia_calendar as calendar
+        if op=='calendar.busy':
+            return calendar.availability_for(db,cmd,hermes)
         return calendar.calendar(db, cmd, hermes)
     if op.startswith('reminder.'):
         from . import hestia_jobs as jobs
@@ -205,6 +210,11 @@ def dispatch(db, scope, request):
                     src['actor'] not in saved['pair'] or not memory.is_open(db, scope, src['topic']) or
                     state.claim_in_transaction(db, cmd) != 'claimed'):
                 return False
+            # Advance the existing Telegram topic sequence in the admission
+            # transaction, so Hermes sees corrections even during a slow lookup.
+            message=int(src['message'])
+            state.change(db,'topics','UPDATE topics SET sequence=? WHERE '+access.KEY+' AND topic=? AND sequence<?',
+                         (message,*access._scope(scope),src['topic'],message))
             state.settle_in_transaction(db, cmd, state.outcome('ok'))
             return True
     if action == 'resolve':

@@ -98,6 +98,35 @@ class Recovery(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inventory(self.snapshot)
 
+    def test_report_and_private_removal_survive_recovery_without_event_details(self):
+        with closing(state.open_store(self.shared)) as db, closing(state.open_store(self.private)) as private:
+            self.origin['epoch']=access.controls(db,self.scope,owner_paused=False,calendar_enabled=True)['epoch']
+            self.origin['message']='101'
+            self.assertTrue(bridge.dispatch(db,self.scope,dict(action='admit',source=self.origin)))
+            now=int(datetime.now(UTC).timestamp())
+            report=self.cmd('availability.report',date=now,start=now+100,end=now+200,zone='UTC')
+            self.assertEqual(bridge.invoke(db,self.scope,dict(command=report),now)['status'],'ok')
+            self.origin['message']='102'
+            self.assertTrue(bridge.dispatch(db,self.scope,dict(action='admit',source=self.origin)))
+            cmd=dict(self.cmd('calendar.remove',date=now,start=now+300,end=None,zone='UTC',allDay=False),item='first')
+            provider=hermes.GoogleCalendar('fixture',self.fail)
+            provider.targets=lambda args:[dict(id='private-occurrence',etag='private-version')]
+            provider.write=lambda *args:None
+            provider.read=lambda key:dict(id=key,cancelled=True)
+            def interrupted(request):
+                self.assertEqual(hermes.execute(private,request,provider,authority=db),state.outcome('ok'))
+                raise TimeoutError()
+            self.assertEqual(calendar.calendar(db,cmd,interrupted)['status'],'unknown')
+            inventory(self.snapshot)
+            self.assertEqual(calendar.reconcile(db,self.scope,self.origin['epoch'],
+                lambda r:hermes.execute(private,r,provider,authority=db)),1)
+            manifest=inventory(self.snapshot)
+            self.assertEqual(manifest['tables']['pantheon/hestia/hestia.sqlite']['reported_busy'],1)
+            self.assertNotIn('private-occurrence',json.dumps(manifest))
+            db.execute('DELETE FROM reported_busy')
+            with self.assertRaises(ValueError):
+                inventory(self.snapshot)
+
     def test_recovery_preserves_unknown(self):
         manifest = inventory(self.snapshot)
         self.assertEqual(manifest['tables']['pantheon/hestia/hestia.sqlite']['purchases'],1)

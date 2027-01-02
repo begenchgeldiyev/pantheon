@@ -83,8 +83,8 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
 
   // Wrap the simulated calendar exactly like a private tool. Writes use only
   // prepared fields. Read-back comes from a separate snapshot of provider state.
-  const events=new Map(),writes=[],attempts=[];
-  let providerCalendar=calendar;
+  const primaryEvents=new Map(),writes=[],attempts=[];
+  let providerCalendar=calendar,events=primaryEvents;
   function google(name,operation) {
     const tool=wrap({name:'google-calendar__'+name,description:'fixture',parameters:{type:'object'},
       async execute(_,args){
@@ -138,7 +138,8 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   const [target]=await list();
   const move={action:'prepare',calendar,item:'move',operation:'update',event:target,change:'move',minutes:60};
   async function failedMove(offset,event,evidence,status){
-    const attempt={...move,event};
+    const calendar=providerCalendar;
+    const attempt={...move,calendar,event},dependentRequest={...mail,calendar};
     const receipt=bind(await send(await source(base+offset,second),second),base+offset);
     const prepared=await receipt(attempt);
     assert.equal(prepared.status,'ready');
@@ -147,24 +148,27 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     const result=await update(prepared.fields);
     failure=undefined;
     const outcome=await receipt({action:'resolve',calendar,item:'move',...result});
-    const dependent=await receipt(mail);
+    const dependent=await receipt(dependentRequest);
     assert.deepEqual([outcome.status,dependent.status,dependent.reason],[status,'skipped','unverified_dependency']);
     assert.equal(dependent.fields,undefined);
     assert.equal((await receipt({action:'status',calendar,item:'move'})).status,status);
     assert.equal((await receipt(attempt)).fields,undefined);
-    assert.equal((await receipt(mail)).status,'skipped');
+    assert.equal((await receipt(dependentRequest)).status,'skipped');
     assert.deepEqual(writes,[['create',id]]);
   }
   await failedMove(2,target,{rejected:true},'failed');
   assert.deepEqual(await list(),[original]);
 
-  // A timed-out move blocks further moves of that marked event. Give this
-  // branch its own provider event and leave its receipt unresolved.
+  // The unresolved move reserves both intervals on its own calendar.
+  const timeoutCalendar='timeout-'+base;
   const timeout={...target,id:id+'-timeout',extendedProperties:{private:{pantheonRequest:randomUUID()}}};
-  events.set(timeout.id,structuredClone(timeout));
+  providerCalendar=timeoutCalendar;
+  events=new Map([[timeout.id,structuredClone(timeout)]]);
   await failedMove(3,timeout,{error:'timeout'},'unknown');
-  assert.deepEqual(await list(),[original,timeout]);
-  events.delete(timeout.id);
+  assert.deepEqual(await list(),[timeout]);
+  providerCalendar=calendar;
+  events=primaryEvents;
+  assert.deepEqual(await list(),[original]);
 
   // The quoted message is not the authority for the second request.
   const reply_to_message={...message,message_id:base,text:first};
@@ -207,7 +211,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
       .all(base,base+3);
     assert.deepEqual(rows.map(row=>Object.values(row)),[
       [0,'reading','verified'],[1,'mail','verified'],[1,'move','verified'],[2,'move','failed'],[3,'move','unknown'],
-    ].map(([offset,item,status])=>['123',calendar,String(base+offset),item,status]));
+    ].map(([offset,item,status])=>['123',offset===3?timeoutCalendar:calendar,String(base+offset),item,status]));
   } finally { db.close(); }
 
   const valid=labelArgs('mail','work',inbox);

@@ -185,14 +185,28 @@ def foreign_receipt(item, stored_account, plan):
 def pending_change(db, scope, plan, item, *, granting, linked=False, vacated=None):
     """An uncertain provider write must be reconciled before another grant."""
     target = plan['fields'].get('eventId')
-    if not target:
+    # Delayed grants check the snapshot through external_evidence_error.
+    # Immediate text writes have no snapshot to reconcile pending moves.
+    immediate = (granting and not linked and 'telegram' in item and item['action'] == 'prepare'
+                 and plan['operation'] != 'delete')
+    if not target and not immediate:
         return None
     event = item.get('event')
+    blocked = None
     rows = db.execute(f"""SELECT plan, {RECEIPT_ACCOUNT}, group_id FROM {WITH_QUESTIONS}
                           LEFT JOIN calendar_links USING(owner,calendar,request,item)
                           WHERE owner=? AND calendar=? AND status='unknown'""", scope)
     for encoded, previous, group_id in rows:
         other = json.loads(encoded)
+        if other['operation'] == 'update' and other['fields']['eventId'] != target:
+            if vacated and overlap(vacated, other['fields']):
+                return UNKNOWN
+            if (immediate and previous == item['telegram']['account']
+                    and any(overlap(plan['fields'], other[k]) for k in ('original', 'fields'))):
+                blocked = UNKNOWN  # Keep searching for a more specific target lookup.
+            continue
+        if not target:
+            continue
         if other['operation'] == 'create':
             # A lost create result may leave only its private marker to match.
             event_id = other['fields'].get('eventId', other.get('readbackId'))
@@ -201,11 +215,6 @@ def pending_change(db, scope, plan, item, *, granting, linked=False, vacated=Non
             if event_id != target and not (event_id is None and event and matches_marker(other, event)):
                 continue
         elif not same_occurrence(plan, other):
-            # The original move can be verified while another event is on
-            # its way into the freed slot. No conflict list can settle it.
-            if (vacated and other['operation'] == 'update' and other['fields']['eventId'] != target
-                    and overlap(vacated, other['fields'])):
-                return UNKNOWN
             continue
         elif not linked and group_id is None and (not granting or ('telegram' not in item and previous is None)):
             # Preserve the older rules for previews and legacy-only batches.
@@ -218,7 +227,7 @@ def pending_change(db, scope, plan, item, *, granting, linked=False, vacated=Non
         if foreign_receipt(item, previous, other):
             return UNKNOWN
         return {'status': 'unknown', 'lookup': {'eventId': target}}
-    return None
+    return blocked
 
 
 def without_categories(title, *prefixes):
@@ -799,6 +808,19 @@ class Group:
         pending = [m.ref for m in self.members if m.status in ('staged', 'unknown')]
         return [pair for pair in json.loads(encoded) if pair[0] in pending or pair[1] in pending]
 
+    def has_question(self, db):
+        return self.approved or db.execute('''SELECT 1 FROM calendar_group_questions
+                                               WHERE group_id=? AND progress=?''', (self.id, self.revision)).fetchone()
+
+    def member_evidence(self, position):
+        # A prepare retry describes just this member and its external conflicts.
+        member = self.members[position]
+        shown = {'conflicts': [other[1] for ref, other, _ in json.loads(self.conflicts)
+                               if ref == member.ref and isinstance(other, list)]}
+        if 'sourceEvidence' in member.plan:
+            shown['event'] = member.plan['sourceEvidence']
+        return shown
+
     def checked_snapshot(self, db, item, now, *, promoting=False):
         """Check consent even when this observation cannot itself grant a write."""
         current = snapshot_conflicts(db, self.members, item)
@@ -812,10 +834,8 @@ class Group:
                     return None
                 self.stale_target(db, now)
             return current
-        if self.pending_conflicts(current) != self.pending_conflicts(self.conflicts):
-            if self.approved or db.execute('''SELECT 1 FROM calendar_group_questions
-                                               WHERE group_id=? AND progress=?''', (self.id, self.revision)).fetchone():
-                return None
+        if self.pending_conflicts(current) != self.pending_conflicts(self.conflicts) and self.has_question(db):
+            return None
         return current
 
     def response(self, now, status=None):
@@ -1399,17 +1419,27 @@ def evidence_for_target(event):
         return None
 
 
-def evidence(operation, item):
+def evidence(item, *, target):
     try:
         if not isinstance(item.get('conflicts'), list) or item.get('error') or item.get('rejected'):
             return None
         conflicts = [event_evidence(event) for event in item['conflicts']]
         snapshot = {'conflicts': sorted(conflicts, key=lambda event: event['id'])}
-        if operation != 'create':
+        if target:
             snapshot['event'] = event_evidence(item['event'])
         return snapshot
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return None
+
+
+def question_evidence_changed(plan, shown, item):
+    if item['action'] == 'confirm' or item.get('ask'):
+        return evidence(item, target=plan['operation'] != 'create') != shown
+    # An immediate retry may supply only one read. Missing fields are not
+    # a new observation, but an explicit empty conflict list is.
+    if 'event' in shown and 'event' in item and evidence_for_target(item['event']) != shown['event']:
+        return True
+    return 'conflicts' in item and evidence(item, target=False) != {'conflicts': shown['conflicts']}
 
 
 def times(window):
@@ -1614,7 +1644,7 @@ def handle_operation(db, key, item, now):
         if item.get('photoReceipt'):
             plan['photoReceipt'] = True
         if state == 'confirm' and telegram:
-            snapshot = evidence(plan['operation'], item)
+            snapshot = evidence(item, target=plan['operation'] != 'create')
             if snapshot is None or item['ask'] is not True:
                 return {'ask': 'confirmation'}
             db.execute('INSERT INTO questions VALUES (?,?,?,?,?,0,?,NULL)',
@@ -1633,6 +1663,18 @@ def handle_operation(db, key, item, now):
     revision = item.get('revision', 0)
     revision_matches = type(revision) is int and revision == plan.get('revision', 0)
     linked = shown_revision is not None
+    if (action == 'prepare' and fresh and telegram and account == stored_account
+            and item.get('operation') == plan['operation']):
+        if (status == 'confirm' and linked and revision_matches and shown_revision == revision
+                and question_evidence_changed(plan, json.loads(snapshot_json), item)):
+            db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
+            return {'status': 'stale'}
+        if status == 'staged' and plan.get('scheduleHint') == item.get('scheduleHint'):
+            group, pos = find_group(db, key)
+            if (group and not group.expired(now) and group.has_question(db)
+                    and ('revision' not in item or type(revision) is int and revision == group.revision)
+                    and question_evidence_changed(plan, group.member_evidence(pos), item)):
+                return group.stale_target(db, now)
     if action == 'bind' or reply:
         if not linked or not telegram or shown_revision != plan.get('revision', 0):
             return {'ask': 'confirmation'}
@@ -1659,7 +1701,7 @@ def handle_operation(db, key, item, now):
         if not revision_matches or (action == 'confirm' and (linked or telegram) and not reply):
             return {'ask': 'confirmation'}
         if action == 'confirm':
-            if reply and snapshot != evidence(plan['operation'], item):
+            if reply and question_evidence_changed(plan, snapshot, item):
                 # A later replay with the old evidence must not revive this question.
                 db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
                 return {'ask': 'confirmation'}

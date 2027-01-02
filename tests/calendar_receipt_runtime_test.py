@@ -431,6 +431,61 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertEqual(self.call(61, **dependent)['status'], 'ready')
         self.assertNotIn('fields', self.call(61, **dependent))
 
+    def test_immediate_lunch_waits_for_shortening_but_adjacent_create_does_not(self):
+        book = dict(id='book', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        cut = dict(body='Чтение до 1230', item='cut')
+        half = '2026-12-24T12:30:00+07:00'
+        ready = self.call(51, **cut, action='prepare', operation='update', event=book, start=book['start'], end=half)
+        pending = self.call(51, **cut, action='resolve', error='timeout')
+        self.assertEqual((pending['status'], pending['lookup']), ('unknown', {'eventId': book['id']}))
+        lunch = dict(body='с 1230до1300 обед', item='meal', action='prepare', operation='create', summary='Обед',
+                     start=half, end=book['end'])
+        self.assertNotIn('fields', self.call(52, **lunch))
+        adjacent = self.call(53, body='с 1300до1400 звонок', action='prepare', operation='create', summary='Звонок',
+                             start=book['end'], end='2026-12-24T14:00:00+07:00')
+        self.assertEqual(adjacent['status'], 'ready')
+        self.assertEqual(self.call(51, **cut, action='status'), pending)
+        verified = self.call(51, **cut, action='resolve', event={**book, **ready['fields']})
+        self.assertEqual(verified['status'], 'verified')
+        self.assertEqual(self.call(52, **lunch)['status'], 'ready')
+        self.assertNotIn('fields', self.call(52, **lunch))
+
+    def test_immediate_extension_checks_both_ends_of_an_unresolved_move(self):
+        meal = dict(id='meal', summary='Обед', start='2026-12-24T12:30:00+07:00', end='2026-12-24T13:00:00+07:00')
+        near = dict(start='2026-12-24T13:05:00+07:00', end='2026-12-24T13:25:00+07:00')
+        far = dict(start='2026-12-24T15:00:00+07:00', end='2026-12-24T15:20:00+07:00')
+        for index, case in enumerate(('incoming', 'outgoing', 'staged', 'boundary', 'rejected')):
+            with self.subTest(case=case):
+                request = 51 + 2 * index
+                call = dict(id='call', summary='Звонок', **(near if case == 'outgoing' else far))
+                destination = far if case == 'outgoing' else near
+                if case == 'boundary':
+                    destination = dict(near, start='2026-12-24T13:10:00+07:00')
+                phone = dict(calendar=case, body=f"Перенеси «Звонок» на {destination['start'][11:16]}", item='phone')
+                move = dict(phone, operation='update', event=call, **destination)
+                if case == 'staged':
+                    plan = self.call(request, **move, action='stage', events=[call, meal])
+                    ref = dict(request=str(request), item='phone')
+                    issued = self.call(request, **phone, action='advance', related=ref,
+                                       revision=plan['revision'], events=[call, meal])
+                    resolve = dict(phone, action='settle', related=ref)
+                else:
+                    issued = self.call(request, **move, action='prepare')
+                    resolve = dict(phone, action='resolve')
+                self.assertEqual(issued['status'], 'ready')
+                evidence = dict(rejected=True) if case == 'rejected' else dict(error='timeout')
+                pending = self.call(request, **resolve, **evidence)
+                self.assertEqual(pending['status'], 'failed' if case == 'rejected' else 'unknown')
+                extend = dict(calendar=case, body='обед до 1310', item='extend', action='prepare', operation='update',
+                              event=meal, start=meal['start'], end='2026-12-24T13:10:00+07:00')
+                result = self.call(request + 1, **extend)
+                self.assertEqual('fields' in result, case in ('boundary', 'rejected'))
+                self.assertNotIn('fields', self.call(request + 1, **extend))
+                if case == 'outgoing':
+                    checked = self.call(request, **resolve, event={**call, **issued['fields']})
+                    self.assertEqual(checked['status'], 'verified')
+                    self.assertEqual(self.call(request + 1, **extend)['fields']['eventId'], meal['id'])
+
     def test_dependent_reply_checks_an_unlisted_pending_move_into_lunch(self):
         body = 'Перенеси «Чтение» на 13:00 и добавь «Обед» в 12:00'
         book = dict(id='book', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
@@ -591,6 +646,35 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                     self.assertEqual(delayed['status'], 'stale')
                     self.assertNotIn('fields', delayed)
                 self.assertNotIn('fields', self.call(**source, action='advance', events=[short]))
+
+    def test_repeated_prepare_rechecks_bound_evidence_without_resending_the_question(self):
+        meal = dict(id='meal', summary='Обед', etag='M1', start='2026-12-24T12:30:00+07:00',
+                    end='2026-12-24T13:00:00+07:00')
+        call = dict(id='call', summary='Звонок', etag='C1', start=meal['end'], end='2026-12-24T14:00:00+07:00')
+        cases = [('update', dict(event=dict(meal, etag='M2'))), ('update', dict(event=dict(meal, status='cancelled'))),
+                 ('create', dict(conflicts=[dict(call, etag='C2')])), ('create', dict(conflicts=[])),
+                 ('update', {}), ('create', {})]
+        for index, (operation, change) in enumerate(cases):
+            with self.subTest(operation=operation, change=change):
+                request = 56 + 2 * index
+                calendar = f'proposal-{index}'
+                plan = dict(calendar=calendar, action='prepare', operation=operation, item='meal', ask=True,
+                            start=meal['start'], end='2026-12-24T13:10:00+07:00')
+                original = dict(conflicts=[call])
+                if operation == 'update':
+                    plan.update(body='обед до 1310')
+                    original.update(event=meal)
+                else:
+                    plan.update(body='с 1230до1310 обед', summary='Обед')
+                asked = self.call(request, **plan, **original)
+                self.assertEqual(asked['questionStatus'], 'accepted')
+                repeated = self.call(request, **plan, **dict(original, **change))
+                self.assertNotIn('question', repeated)
+                self.assertNotIn('fields', repeated)
+                answer = dict(calendar=calendar, body='Да', reply=asked['question'], action='confirm', **original)
+                result = self.call(request + 1, **answer)
+                self.assertEqual('fields' in result, not change)
+                self.assertNotIn('fields', self.call(request + 1, **answer))
 
     def test_restaging_shorthand_rechecks_evidence_for_single_questions(self):
         half = '2026-12-24T12:30:00+07:00'

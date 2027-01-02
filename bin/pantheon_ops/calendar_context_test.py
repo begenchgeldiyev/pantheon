@@ -2702,6 +2702,113 @@ class CalendarTest(unittest.TestCase):
                 self.assertEqual('fields' in second, case in ('rejected', 'leaving'))
                 self.assertNotIn('fields', self.reply(reply, event=meal, conflicts=[]))
 
+    def test_immediate_create_waits_for_shortening_from_either_issue_path(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                self.db = self.root / f'cut-{staged}.sqlite'
+                args = dict(telegram=self.peer, operation='update', event=self.book, change='shorten', minutes=30,
+                            scheduleHint=dict(title='Чтение', end='12:30'))
+                if staged:
+                    plan = self.run_item('stage', events=[self.book], **args)
+                    move = self.run_item('advance', telegram=self.peer, related=self.first, revision=plan['revision'],
+                                         scheduleHint=args['scheduleHint'], events=[self.book])
+                else:
+                    move = self.run_item('prepare', **args)
+                self.assertEqual(move['status'], 'ready')
+                pending = self.run_item('resolve', telegram=self.peer, error='timeout')
+                meal = dict(self.lunch, telegram=self.peer, operation='create', summary='Обед',
+                            scheduleHint=dict(title='обед', start='12:30', end='13:00'), **self.window('12:30', '13:00'))
+                self.assertNotIn('fields', self.run_item('prepare', **meal))
+                self.assertEqual(self.run_item('status', telegram=self.peer), pending)
+                self.assertEqual(self.run_item('prepare', **meal, calendar='other')['status'], 'ready')
+                later = dict(meal, **self.latest, **self.window('13:00', '13:30'),
+                             scheduleHint=dict(title='обед', start='13:00', end='13:30'))
+                self.assertEqual(self.run_item('prepare', **later)['status'], 'ready')
+                self.run_item('resolve', telegram=self.peer, event=dict(self.book, **move['fields']))
+                self.assertEqual(self.run_item('prepare', **meal)['status'], 'ready')
+                self.assertNotIn('fields', self.run_item('prepare', **meal))
+
+    def test_immediate_update_checks_both_intervals_of_an_unresolved_move(self):
+        meal = dict(self.book, summary='Обед', **self.window('12:30', '13:00'))
+        for case in ('incoming', 'outgoing', 'boundary', 'rejected'):
+            with self.subTest(case=case):
+                self.db = self.root / f'immediate-{case}.sqlite'
+                source = self.window('16:00', '16:25')
+                destination = self.window('13:10' if case == 'boundary' else '13:05', '13:30')
+                if case == 'outgoing':
+                    source, destination = destination, source
+                move = self.run_item('prepare', telegram=self.peer, operation='update',
+                                     event=dict(self.call, **source), **destination)
+                self.assertEqual(move['status'], 'ready')
+                outcome = dict(rejected=True) if case == 'rejected' else dict(error='timeout')
+                pending = self.run_item('resolve', telegram=self.peer, **outcome)
+                args = dict(self.lunch, telegram=self.peer, operation='update', event=meal,
+                            scheduleHint=dict(title='обед', end='13:10'), **self.window('12:30', '13:10'))
+                first = self.run_item('prepare', **args)
+                self.assertEqual('fields' in first, case in ('boundary', 'rejected'))
+                self.assertNotIn('fields', self.run_item('prepare', **args))
+                self.assertEqual(self.run_item('status', telegram=self.peer), pending)
+
+    def test_repeated_prepare_checks_the_original_question_without_resubmitting(self):
+        meal = dict(self.book, summary='Обед', etag='m1', **self.window('12:30', '13:00'))
+        call = dict(self.call, etag='c1')
+        for operation in ('create', 'update'):
+            for case in ('etag', 'cancelled', 'changed', 'removed', 'same', 'old', 'foreign', 'partial'):
+                if operation == 'create' and case in ('etag', 'cancelled', 'partial'):
+                    continue
+                with self.subTest(operation=operation, case=case):
+                    self.db = self.root / f'reprepare-{operation}-{case}.sqlite'
+                    hint = dict(title='обед', end='13:10')
+                    args = dict(telegram=self.peer, operation=operation, ask=True, conflicts=[call],
+                                scheduleHint=hint, **self.window('12:30', '13:10'))
+                    original = dict(conflicts=[call])
+                    if operation == 'update':
+                        args['event'] = original['event'] = meal
+                    else:
+                        hint['start'] = '12:30'
+                        args['summary'] = 'Обед'
+                    question = self.run_item('prepare', **args)
+                    self.assertEqual(self.bind(question), {'status': 'bound'})
+                    reply = dict(self.peer, replyTo='20', question=question['question'])
+                    if case in ('etag', 'partial'):
+                        args['event'] = dict(meal, etag='m2')
+                        if case == 'partial':
+                            del args['ask'], args['conflicts']
+                    elif case == 'cancelled':
+                        args['event'] = dict(meal, status='cancelled')
+                    elif case != 'same':
+                        args['conflicts'] = [] if case == 'removed' else [dict(call, etag='c2')]
+                        if case == 'old':
+                            args['revision'] = 1
+                        elif case == 'foreign':
+                            args['telegram'] = dict(self.peer, account='foreign')
+                    repeat = self.run_item('prepare', **args)
+                    self.assertNotIn('fields', repeat)
+                    self.assertNotIn('question', repeat)
+                    self.assertEqual('fields' in self.reply(reply, **original), case in ('same', 'old', 'foreign'))
+                    self.assertNotIn('fields', self.reply(reply, **original))
+
+    def test_prepare_cannot_preserve_a_staged_question_after_observing_drift(self):
+        for case in ('cancelled', 'removed', 'same', 'old'):
+            with self.subTest(case=case):
+                self.db = self.root / f'prepare-staged-{case}.sqlite'
+                call = dict(self.call, **self.window('12:15', '12:45'))
+                self.events = [self.book, call]
+                self.anchor = dict(self.first, telegram=self.peer, related=self.first)
+                args = dict(telegram=self.peer, operation='update', event=self.book, change='shorten', minutes=30,
+                            scheduleHint=dict(title='Чтение', end='12:30'), ask=True)
+                self.anchor['scheduleHint'] = args['scheduleHint']
+                plan = self.run_item('stage', **args, events=self.events)
+                reply = self.plan_reply(plan)
+                if case == 'cancelled':
+                    args['event'] = dict(self.book, status='cancelled')
+                if case == 'old':
+                    args['revision'] = plan['revision'] - 1
+                repeated = self.run_item('prepare', **args, conflicts=[] if case in ('removed', 'old') else [call])
+                self.assertNotIn('question', repeated)
+                self.assertNotIn('fields', repeated)
+                self.assertEqual('fields' in self.reply(reply, 'advance', events=self.events), case in ('same', 'old'))
+
     def test_conflict_drift_during_unknown_revokes_consent_but_keeps_reply_readback(self):
         call = dict(self.call, etag='v1')
         reply = self.plan_reply(self.telegram_plan(call))
@@ -3049,7 +3156,8 @@ class CalendarTest(unittest.TestCase):
                 self.assertEqual(self.prepare(telegram=self.peer, item='b', **values), {'ask': 'confirmation'})
                 self.assertEqual(self.ask(item='b', **values), {'ask': 'confirmation'})
                 self.assertEqual(self.prepare(item='b', **values), {'ask': 'confirmation'})
-                distinct = dict(values, summary='Обед', event=dict(self.reading, id='two'))
+                separate = dict(self.reading, id='two', **self.window('17:00', '18:00'))
+                distinct = dict(values, summary='Обед', event=separate)
                 self.assertEqual(self.prepare(telegram=self.peer, item='b', **distinct)['status'], 'ready')
 
     def test_telegram_replay_checks_older_receipts_without_an_account(self):
@@ -3197,7 +3305,8 @@ class CalendarTest(unittest.TestCase):
                 # The denied request still has no receipt. A separate question is allowed.
                 self.linked('new-' + operation, request='new', item='other', calendar=operation,
                             operation=operation, event=event, scope='occurrence')
-                for index, other in enumerate([dict(event, id='two'), dict(event, recurringEventId='other'),
+                separate = dict(event, id='two', **self.window('17:00', '18:00'))
+                for index, other in enumerate([separate, dict(event, recurringEventId='other'),
                                                dict(event, originalStartTime=event['end'])]):
                     result = self.prepare(**dict(fresh, item=str(index)), event=other, operation=operation)
                     self.assertEqual(result['status'], 'ready')
@@ -3217,10 +3326,11 @@ class CalendarTest(unittest.TestCase):
                         later = self.prepare(request='3', at=103, event=self.reading, operation=second, **args, **key)
                         self.assertEqual(later.get('status'), 'unknown')
                         self.assertNotIn('fields', later)
-                    other = self.prepare(request='4', at=103, telegram=self.peer,
-                                         event=dict(self.reading, id='two'), **key)
-                    self.assertEqual(other['status'], 'ready')
+                    other = dict(request='4', at=103, telegram=self.peer, event=dict(self.reading, id='two'), **key)
+                    self.assertEqual('fields' in self.prepare(**other), first == 'delete')
                     self.assertEqual(self.reply(a, 'resolve', rejected=True, **key)['status'], 'failed')
+                    if first == 'update':
+                        self.assertEqual(self.prepare(**other)['status'], 'ready')
                     if second == 'update':
                         # The distinct event targets the same destination.
                         self.assertNotIn('fields', self.reply(b, event=self.reading, conflicts=[], **key))
@@ -3247,7 +3357,8 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(ready['status'], 'ready')
         self.assertEqual(self.prepare(telegram=self.peer, request='plain', event=self.reading, at=1001)['status'],
                          'unknown')
-        for index, other in enumerate([dict(event, id='two'), dict(event, recurringEventId='other'),
+        separate = dict(event, id='two', **self.window('17:00', '18:00'))
+        for index, other in enumerate([separate, dict(event, recurringEventId='other'),
                                        dict(event, originalStartTime=event['end'])]):
             fresh = self.prepare(telegram=self.peer, request=str(index), event=other, scope='occurrence', at=1001)
             self.assertEqual(fresh['status'], 'ready')

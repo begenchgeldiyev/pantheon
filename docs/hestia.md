@@ -150,10 +150,35 @@ schedules. Criteria are `kind`, one to six
 ordered `subjects` keys and optional `month` (`YYYY-MM`). The one-shot gateway
 uses the verified Zeus profile and a fixed, tool-free context. It has no personal
 session, history, file access or direct delivery. Only Hestia cites the resulting
-HTTPS links in the originating topic. Verification failure while authorized:
-`Не удалось проверить информацию по источникам.` For flights the reply instead
-explains that prices could not be verified and suggests a carrier or fare search
-site. This is not a second lookup. A revoked turn stays silent.
+HTTPS links in the originating topic. The default reply when verification fails
+on an authorized turn is `Не удалось проверить информацию по источникам.` For
+flights the reply explains that prices could not be verified and suggests a
+carrier or fare search site. These fallbacks never trigger a second lookup.
+A revoked turn stays silent.
+
+**Film recommendations.** For «Подбери что посмотреть завтра вечером», give
+several titles with a short reason for each before asking about tastes. On
+«Эти не нравятся, давай зарубежное», suggest new titles from abroad. Apply
+all current constraints and exclude rejected titles as the dialogue continues
+in that topic. One rejection establishes no lasting preference for
+either participant. Keep tastes, rejections and conversation history local.
+A `film` query accepts one city key and no month. Its catalogue value must
+be the local city `Томск` or a city verified by the public dictionary after
+«в» or «во» in the current question. Titles and genres stay local even if
+they are catalogue entries.
+
+Keep home ideas separate from verified screenings. Report showtimes,
+venues, ratings or streaming availability only when the opened pages cited
+for this turn support them. A screening needs an explicit date and a start
+time in the future as of the participant's message in Asia/Tomsk. Skip
+listings with cancellation notices or potentially truncated evidence.
+If the lookup fails, keep the ideas and say the listings could not be
+verified. For «Только в кинотеатре, после 20:00», include
+only verified screenings starting strictly after 20:00 on the requested date.
+If none can be confirmed, say so without offering home alternatives or claiming
+there are no screenings. In disconnected fixtures, check the final reply and
+its original topic at the Telegram sink, the outgoing public query and silence
+after revocation.
 
 For [additional public names](adr/0018-one-time-public-names.md), stage the
 following public snapshots separately from the repository. Save the Travelpayouts

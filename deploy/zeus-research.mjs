@@ -49,7 +49,7 @@ function openedPages(reply,guard,scheduled){
       !Array.isArray(reply.output))return [];
   const last=reply.output.at(-1);
   if(last?.type!=='message'||last.role!=='assistant'||last.status!=='completed')return [];
-  let searched=false;
+  let searched=false,contiguous=true;
   const pages=[];
   for(const item of reply.output.slice(0,-1)){
     if(item.type==='reasoning')continue;
@@ -58,14 +58,18 @@ function openedPages(reply,guard,scheduled){
     if(searched&&item.name==='browser.find')continue;
     if(!searched||item.name!=='browser.open')return [];
     const lines=item.output.split(/\r?\n/);
-    // Missing lines could hide a qualifier or a boundary between offers.
-    if(scheduled&&lines.some((line,i)=>!line.startsWith(`L${i}:`)))return [];
+    // A gap can hide a cancellation or an offer boundary. Ordinary searches
+    // can still use the excerpts, but the batch cannot verify a screening.
+    if(lines.some((line,i)=>!line.startsWith(`L${i}:`))){
+      if(scheduled)return [];
+      contiguous=false;
+    }
     const url=/^L1: URL: (https:\/\/\S+)$/.exec(lines[1])?.[1];
     const text=lines.slice(2).map(line=>line.replace(/^L\d+:\s*/,'').trim());
     const [title,...excerpt]=text.filter(Boolean);
     pages.push({title,url,snippet:scheduled?text.slice(text.indexOf(title)+1).join('\n'):excerpt.join(' ')});
   }
-  return guard.sourcesFor(pages);
+  return guard.sourcesFor(pages,contiguous?'opened':undefined);
 }
 
 async function groqSources(query,key,check,guard,scheduled){
@@ -139,6 +143,7 @@ async function duckDuckGoSources(query,check,guard){
   const ranked=guard.sourcesFor(links).slice(0,3);
   const hosts=Map.groupBy(ranked.entries(),([,{url}])=>new URL(url).hostname);
   const pages=[];
+  let complete=true;
   const stop=new AbortController();
   const signal=AbortSignal.any([guard.signal,stop.signal]);
   async function current(){
@@ -157,12 +162,15 @@ async function duckDuckGoSources(query,check,guard){
         continue; // An unreachable result is not evidence. Never retry its URL.
       }
       if(!page)continue;
-      const content=await extract({html:page,extractMode:'text'});
-      if(content?.title&&content.text!==content.title)
-        pages[rank]={url,title:content.title,snippet:content.text.replace(/\s+/g,' ').trim()};
+      const {title,text}=await extract({html:page,extractMode:'text'})??{};
+      // A discarded title or body could hide a cancellation. Keep usable
+      // sources for ordinary searches, but don't verify films from this batch.
+      if(title&&typeof text==='string'&&text!==title)
+        pages[rank]={url,title,snippet:text.replace(/\s+/g,' ').trim()};
+      else if(title||text)complete=false;
     }
   })).finally(()=>stop.abort());
-  return guard.sourcesFor(pages);
+  return guard.sourcesFor(pages,complete?'opened':undefined);
 }
 
 async function ollamaSources(query,key,check,guard,assertCurrent){

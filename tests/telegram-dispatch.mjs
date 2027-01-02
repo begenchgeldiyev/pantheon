@@ -1111,7 +1111,7 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       assert.equal(dispatched.length,before+1,JSON.stringify(requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')));
       return dispatched[before];
     }
-    async function embeddedPrepare(request,id,args) {
+    async function embeddedReceipt(request,id,args) {
       const {inputProvenance,sessionKey,idempotencyKey:runId}=request;
       const {agentId,sessionId}=sessions.get(sessionKey);
       const {prompt,existingImages}=await receiver(request);
@@ -1119,11 +1119,12 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
       const recorder=makeRecorder({input:{text:prompt,provenance:inputProvenance}});
       await recorder.persistApproved({target:{agentId,sessionId,sessionKey,config:cfg,cwd:dir,storePath:join(dir,agentId,'sessions.json')}});
       const tools=[];
-      ownerOutput=args.ask?'NO_REPLY':'Проверяю календарь.';
+      const canAsk=args.ask || args.action==='advance';
+      ownerOutput=canAsk?'NO_REPLY':'Проверяю календарь.';
       action={id,args};
       await run({agentId,sessionId,sessionKey,runId,sessionPersistence:'detached',workspaceDir:dir,config:cfg,
         provider:'stale',model:'other',thinkLevel:'low',senderIsOwner:true,terminalReplyExpectation:'required',
-        toolsAllow:['exec','calendar_receipt',...args.ask?['message']:[]],preparedRunAdmission:admit(cfg,runId,agentId,'fixture'),timeoutMs:30000,
+        toolsAllow:['exec','calendar_receipt',...canAsk?['message']:[]],preparedRunAdmission:admit(cfg,runId,agentId,'fixture'),timeoutMs:30000,
         prompt,messageProvider:'telegram',inputProvenance,userTurnTranscriptRecorder:recorder,onAgentToolResult:e=>tools.push(e)});
       const wrapped=tools.find(e=>e.toolName==='dispatch_action')?.result?.details;
       const output=requests.at(-1)?.input?.findLast(m=>m.type==='function_call_output')?.output;
@@ -1140,10 +1141,10 @@ test('spooled owner controls, Telegram Reply through all three agents and calend
         return ctx;
       } finally { delete globalThis.fixtureTranscript; }
     }
-    for(const enabled of [true,false])await t.test(`private calendar with Hestia ${enabled?'enabled':'disabled'}`,async t=>{
+    for(const enabled of [true,false])await t.test(`private calendar and linked edits with Hestia ${enabled?'enabled':'disabled'}`,async t=>{
       configureShared(enabled);
       setConfig(cfg);
-      await exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voiceIngress,api:bot.api,sender,handoff,embeddedPrepare,enabled});
+      await exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voiceIngress,api:bot.api,sender,handoff,embeddedReceipt,enabled});
     });
   }
   rmSync(path);

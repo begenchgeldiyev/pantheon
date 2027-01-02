@@ -143,6 +143,29 @@ function botQuestion(message,chat,botId){
     message.from.is_bot===true && typeof message.text==='string' && !!message.text.trim() && !message.voice;
 }
 
+function answerOrRefusal(word){
+  return /^(?:да|нет|не|отбой|стоп|передумал[аи]?|отказываюсь|забудь|пропусти|подожди|хотя|лучше)$/iu.test(word) ||
+    /^(?:стой|отставить|против|запрещаю)$/iu.test(word) ||
+    /^(?:оставь|согласен|согласна|ответ|цитата|reply)$/iu.test(word);
+}
+
+// A named time grants only the matching edit. Keep its constraints separate
+// from ordinary commands and never treat a correction as a new request.
+function namedSchedule(text){
+  const line=text.trim();
+  const range=/^с[ \t]+(\d{4})[ \t]*до[ \t]*(\d{4})[ \t]+([а-яё]{2,64})$/iu.exec(line);
+  const until=/^(нет,[ \t]+)?([а-яё]{2,64})[ \t]+до[ \t]+(\d{4})$/iu.exec(line);
+  if(!range&&!until)return;
+  const title=range?range[3]:until[2];
+  if(answerOrRefusal(title)||/^(?:отмен|удали)|^(?:хорошо|ладно|давай|потом|позже|пожалуйста|надо|нельзя|разрешаю|подтверждаю|пересечение)$/iu.test(title))return;
+  const clock=value=>/^(?:[01]\d|2[0-3])[0-5]\d$/u.test(value)?value.slice(0,2)+':'+value.slice(2):undefined;
+  const end=clock(range?range[2]:until[3]);
+  if(!end)return;
+  if(!range)return Object.freeze({title,end,...until[1]&&{correction:true}});
+  const start=clock(range[1]);
+  if(start&&start<end)return Object.freeze({title,start,end});
+}
+
 function newCalendarRequest(text){
   // Recognize a request independently of any proposed item. A copy of the
   // question (even without an answer) must never supply its own authority.
@@ -166,10 +189,7 @@ function newCalendarRequest(text){
   // A correction or refusal overrides every cue, including a leading time.
   // «Отмени» and «Удали» can themselves start a direct deletion request.
   const tokens=request.match(/[\p{L}\p{N}]+/gu)??[];
-  if(tokens.some((word,index)=>
-    /^(?:да|нет|не|отбой|стоп|передумал[аи]?|отказываюсь|забудь|пропусти|подожди|хотя|лучше)$/iu.test(word) ||
-    /^(?:стой|отставить|против|запрещаю)$/iu.test(word) ||
-    /^(?:оставь|согласен|согласна|ответ|цитата|reply)$/iu.test(word) ||
+  if(tokens.some((word,index)=>answerOrRefusal(word) ||
     (index>0 && /^(?:отмен|удали)/iu.test(word))))return false;
   // Even an imperative can just be an answer («Добавь всё равно»). Require
   // an event, calendar, project or time cue in the owner's own words.
@@ -251,13 +271,15 @@ function calendarInput(message,account,botId,transcript,api,registerQuestion){
   }
   const affirmative=/^да(?:(?:[,.!]\s*|\s+)оставь\s+пересечение)?[.!]*$/iu.test(text.trim());
   const series=!voice&&reply===undefined&&seriesRequest(text);
-  const canPrepare=!voice&&!telegram.replyTo&&!series&&newCalendarRequest(text);
+  const individual=!voice&&!telegram.replyTo&&!series;
+  const canPrepare=individual&&newCalendarRequest(text);
+  const scheduleHint=individual&&!canPrepare?namedSchedule(text):undefined;
   // A named meeting can also be a standalone event. Bare weekday shorthand
   // has no ordinary calendar cue and remains exclusive to the managed path.
   const canAskDelete=series?.cancelWeekday&&newCalendarRequest(text);
   const instruction=Object.freeze({owner:String(chat),request:String(id),telegram:Object.freeze(telegram),
-    affirmative,canPrepare,canAskDelete,unboundReply:reply!==undefined&&!telegram.replyTo,...series});
-  if((canPrepare||canAskDelete||instruction.canSchedule)&&telegramId(botId)&&typeof api?.sendMessage==='function'){
+    affirmative,canPrepare,scheduleHint,canAskDelete,unboundReply:reply!==undefined&&!telegram.replyTo,...series});
+  if((canPrepare||scheduleHint||canAskDelete||instruction.canSchedule)&&telegramId(botId)&&typeof api?.sendMessage==='function'){
     registerQuestion?.(instruction,async question=>{
       const sent=await api.sendMessage(chat,question,{reply_parameters:{message_id:id,allow_sending_without_reply:false}});
       const anchor=sent?.reply_to_message;

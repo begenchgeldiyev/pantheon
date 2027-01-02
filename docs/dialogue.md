@@ -266,8 +266,10 @@ without `calendar_receipt`. The runtime checks a short-lived in-memory reference
 to the admitted Telegram message at each call. Restart, expiry after ten
 minutes or revoked access invalidates it.
 The runtime supplies the owner, account, chat and message IDs. Never pass
-`owner`, `request`, paths, Telegram metadata or a revision. Use the actual
-calendar ID and one stable `item` per new change. Keep those IDs on replay.
+top-level `owner` or `request`, paths, Telegram metadata or consent flags.
+Use the actual calendar ID and one stable `item` per new change. Keep those
+IDs on replay. Only the [linked procedure](#related-owner-texts) uses nested
+receipt references. Never pass a revision on a Reply to a question.
 A different item in the same text request cannot reopen a change to the
 same event or occurrence, or a create with the same title and interval.
 Changing or omitting the category does not make that create a new item.
@@ -295,8 +297,16 @@ Call the appropriate receipt tool directly or via `dispatch_action` with its bar
 name or `openclaw:core:` prefix and the same `args`. If unavailable, stop before
 writing. For Google Calendar calls via `dispatch_action`, use the tool's
 catalog ID, for example `mcp:google-calendar:google-calendar__list-events`.
-For managed series and their exceptions, use the [series procedure](#managed-series)
-below. For individual events, treat each of the following as a separate step.
+
+Handle a single request immediately. Never wait for another message or group
+requests by proximity. For explicitly related timed changes already known
+across owner texts, use the [linked procedure](#related-owner-texts).
+Keep unrelated work separate. For managed series and their exceptions,
+use the [series procedure](#managed-series). Never link a managed series or
+its occurrences to individual edits, or use a `receiptRef` as a linked
+item reference.
+
+#### Single requests and photos
 
 1. Read the current calendar and check conflicts for every affected interval
    in Asia/Tomsk. Resolve the exact event ID, date, duration and occurrence.
@@ -449,9 +459,78 @@ is a known outcome even when the move is uncertain.
 - «Не удалось подтвердить перенос события „Чтение“ на 16:00. „Разбор почты“ не добавил, чтобы не создать накладку».
 - «Перенёс „Чтение“ на 16:00–17:00 и добавил „Разбор почты“ на 15:00–16:00. Метку второго события подтвердить не удалось».
 
+### Related owner texts
+
+Use `calendar_receipt` under each original text's own Telegram identity.
+Only link explicitly related edits for the same owner, account and calendar.
+If the target or connection is unclear, ask one short question before writing.
+Photos cannot join a group. A short named instruction must match the whole
+text, with a single Russian word for the title and four digits per time.
+«Чтение до 1230» changes the end of the identified event. «с 1230до1300 обед»
+requests a create. «нет, обед до 1310» can only correct that same lunch,
+keeping its original start. Never use a correction as a standalone request,
+a project rule or consent.
+
+1. Use `stage` with the usual timed create or update fields, including
+   `project`, `override` or `ambiguous` as for `prepare`. Omit links and
+   revision for the first change. If it already has a receipt, use
+   `inspect` with `related`, even if it began as a single request.
+   Build each reference from the original receipt's returned `request` and
+   the exact item's stable name, for example `{"request":"101","item":"reading"}`.
+   On the next `stage`, use `related` to append a dependent change or `replaces`
+   to correct a pending item. Include the latest `revision` with either link.
+2. Before every `stage` and `advance`, read a fresh `events` array covering
+   all original and proposed intervals. Include each busy event once, including
+   targets and verified changes. Supply the same provider details as for
+   [calendar questions](#calendar-questions-in-the-owner-dm), including
+   available ETags, occurrence details, colors and private properties.
+   Stop if the snapshot is incomplete.
+3. Check the final intervals together. Use `ask:true` on `stage` if consent
+   is needed. Staging neither submits a question nor permits a write. From
+   the latest staging turn, call `advance` with that `item`, its reference as
+   `related`, the latest `revision` and fresh `events`. If consent is needed,
+   the tool submits one question with final times and actual overlaps as a
+   Telegram Reply to that turn. On `questionStatus:"accepted"` or
+   `questionStatus:"unknown"`, end with `NO_REPLY`. Never resend.
+4. For an affirmative Reply to that recorded question, use `context` with
+   only `calendar`. Check the returned group summary. Call `advance` with
+   only `calendar` and fresh `events`. The bound question selects the group
+   and shown revision. Omit `item` on all Reply calls. The returned `request`
+   and `item` identify the turn that finalized the proposal. Never supply
+   `approved`. On stale evidence, a changed plan or expiry, stop. A bare
+   «Да» never authorizes a write.
+5. Only a fresh `advance` returning `ready` permits one linked write. Use its
+   `operation` and `fields`, including the private marker on creates. Pass
+   its `write` reference as `related` to `settle` with the actual read-back
+   `event`, authoritative `rejected:true` or an `error`. Apply the same
+   identity and field checks as for `resolve`. A matching classified readback
+   automatically checks that write's `label`. Only `labelStatus:"verified"`
+   confirms the mapping. Report an unknown mapping separately. Use
+   `verify_label` only for other intended labels.
+6. After verification, advance again with a fresh snapshot. On the same bound
+   Reply, keep omitting the reference and revision from `advance`. Otherwise
+   use the latest revision. On `blocked`, no remaining change can safely go
+   first. Stop and report what remains. An unknown or rejected prerequisite
+   blocks dependent writes. For an uncertain write, read by `lookup` and
+   `settle` the original `write` before correcting. Never replay a write.
+   To correct a verified event, read it again and stage a new `update`
+   targeting its exact ID with `replaces` pointing to the verified item.
+   Never create a second event.
+
+For «Чтение до 1230», shorten the existing 12:00–13:00 event. If still
+pending, link «с 1230до1300 обед» to that change and use «нет, обед до 1310»
+to replace the pending lunch. The intervals meet at 12:30 without overlap.
+If a call starts at 13:00 and runs past 13:10, expect one question like
+«Чтение 12:00–12:30, обед 12:30–13:10. Обед пересекается с созвоном с 13:00
+до 13:10. Подтвердить?»
+
+Give one short Russian result with verified intervals and any unresolved or
+skipped changes. After verifying both events, say «Теперь чтение с 12:00
+до 12:30, обед с 12:30 до 13:10».
+
 ### Calendar questions in the owner DM
 
-For an individual text proposal, call `prepare` with `ask:true` and the fresh
+For a single text proposal, call `prepare` with `ask:true` and the fresh
 `conflicts` array. Include each event's `id`, `summary`, `start`, `end` and,
 when available, `etag`, `status`, `colorId`, `extendedProperties.private`, `recurringEventId`
 and `originalStartTime`. For updates and deletions also supply the target
@@ -501,7 +580,7 @@ contradicts the request or the wording is unsupported, leave the calendar
 unchanged and ask for a fresh, explicit instruction in one sentence. Never
 rewrite the owner's words to obtain permission.
 
-For a matched individual proposal, read the actual target and all conflicts
+For a matched single proposal, read the actual target and all conflicts
 **again** from the provider. Call `confirm` with `calendar`, the fresh
 `conflicts` and, for update or delete, the fresh `event`. Omit `item` on
 `context`, `confirm` and the corresponding `resolve`, `status` and
@@ -626,7 +705,8 @@ The following examples describe the underlying `pantheon-calendar --state-dir
 trusted identity fields and legacy operator-only proposal selection. These
 examples apply to local receipts created outside the Telegram workflow.
 Never paste them into either receipt tool or use them to confirm a Telegram
-question.
+question. Only the local CLI accepts `approved:true` on `advance` for a
+locally staged group after explicit approval of the exact shown revision.
 
 1. Use `ask:true` for proposals that require confirmation. Each line below is
    a separate input.

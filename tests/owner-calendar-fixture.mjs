@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 
 const calendar='primary';
-const at=hour=>`2026-12-31T${hour}:00:00+07:00`;
+const at=(hour,minute='00')=>`2026-12-31T${hour}:${minute}:00+07:00`;
 const reading={action:'prepare',calendar,item:'reading',operation:'create',summary:'Чтение',start:at(15),end:at(16)};
 const mail={...reading,item:'mail',summary:'Разбор почты',dependsOn:'move'};
 const first='Добавь «Чтение» 31 декабря с 15:00 до 16:00.';
@@ -48,7 +48,7 @@ else:
   };
 }
 
-export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voiceIngress,api,sender,handoff,embeddedPrepare,enabled}) {
+export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voiceIngress,api,sender,handoff,embeddedReceipt,enabled}) {
   const {calendarReceiptTool}=await load('pantheon-native-images.mjs');
   const {invalidateCalendarInstruction}=await load('pantheon-image-reply.mjs');
   const {s:wrap}=await load('agent-tools.before-tool-call.wrapper-DYnQlrMz.mjs');
@@ -83,28 +83,32 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
 
   // Wrap the simulated calendar exactly like a private tool. Writes use only
   // prepared fields. Read-back comes from a separate snapshot of provider state.
-  const events=new Map(),writes=[];
+  const primaryEvents=new Map(),writes=[],attempts=[];
+  let providerCalendar=calendar,events=primaryEvents;
   function google(name,operation) {
     const tool=wrap({name:'google-calendar__'+name,description:'fixture',parameters:{type:'object'},
       async execute(_,args){
-        assert.equal(args.calendarId,calendar);
+        assert.equal(args.calendarId,providerCalendar);
         const details=structuredClone(operation(args));
         return {details,content:[{type:'text',text:JSON.stringify(details)}]};
       }},ctx);
-    return async args=>(await tool.execute(randomUUID(),{calendarId:calendar,...args})).details;
+    return async args=>(await tool.execute(randomUUID(),{calendarId:providerCalendar,...args})).details;
   }
   const list=google('list-events',()=>[...events.values()]);
   const get=google('get-event',({eventId})=>events.get(eventId));
+  let created=0,failure;
   const create=google('create-event',({calendarId,...fields})=>{
-    const id='event-'+base+'-'+(events.size+1);
+    const id='event-'+base+'-'+(++created);
+    attempts.push(['create',id]);
     assert.ok(fields.extendedProperties.private.pantheonRequest);
+    if(failure)return failure;
     events.set(id,{id,...fields});
     writes.push(['create',id]);
     return {id};
   });
-  let failure;
   const update=google('update-event',({eventId,start,end})=>{
     assert.ok(events.has(eventId));
+    attempts.push(['update',eventId]);
     if(failure)return failure;
     events.set(eventId,{...events.get(eventId),start,end});
     writes.push(['update',eventId]);
@@ -123,7 +127,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   assert.ok(one.message.endsWith(first));
   const initial=bind(one,base);
   assert.deepEqual(await list(),[]);
-  const plan=await embeddedPrepare(one,'calendar_receipt',reading);
+  const plan=await embeddedReceipt(one,'calendar_receipt',reading);
   assert.deepEqual([plan.status,plan.request],['ready',String(base)]);
   const {id}=await create({...plan.fields,colorId:'2'});
   const original=await verify(initial,'reading',id,'reading');
@@ -134,7 +138,8 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   const [target]=await list();
   const move={action:'prepare',calendar,item:'move',operation:'update',event:target,change:'move',minutes:60};
   async function failedMove(offset,event,evidence,status){
-    const attempt={...move,event};
+    const calendar=providerCalendar;
+    const attempt={...move,calendar,event},dependentRequest={...mail,calendar};
     const receipt=bind(await send(await source(base+offset,second),second),base+offset);
     const prepared=await receipt(attempt);
     assert.equal(prepared.status,'ready');
@@ -143,24 +148,27 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     const result=await update(prepared.fields);
     failure=undefined;
     const outcome=await receipt({action:'resolve',calendar,item:'move',...result});
-    const dependent=await receipt(mail);
+    const dependent=await receipt(dependentRequest);
     assert.deepEqual([outcome.status,dependent.status,dependent.reason],[status,'skipped','unverified_dependency']);
     assert.equal(dependent.fields,undefined);
     assert.equal((await receipt({action:'status',calendar,item:'move'})).status,status);
     assert.equal((await receipt(attempt)).fields,undefined);
-    assert.equal((await receipt(mail)).status,'skipped');
+    assert.equal((await receipt(dependentRequest)).status,'skipped');
     assert.deepEqual(writes,[['create',id]]);
   }
   await failedMove(2,target,{rejected:true},'failed');
   assert.deepEqual(await list(),[original]);
 
-  // A timed-out move blocks further moves of that marked event. Give this
-  // branch its own provider event and leave its receipt unresolved.
+  // The unresolved move reserves both intervals on its own calendar.
+  const timeoutCalendar='timeout-'+base;
   const timeout={...target,id:id+'-timeout',extendedProperties:{private:{pantheonRequest:randomUUID()}}};
-  events.set(timeout.id,structuredClone(timeout));
+  providerCalendar=timeoutCalendar;
+  events=new Map([[timeout.id,structuredClone(timeout)]]);
   await failedMove(3,timeout,{error:'timeout'},'unknown');
-  assert.deepEqual(await list(),[original,timeout]);
-  events.delete(timeout.id);
+  assert.deepEqual(await list(),[timeout]);
+  providerCalendar=calendar;
+  events=primaryEvents;
+  assert.deepEqual(await list(),[original]);
 
   // The quoted message is not the authority for the second request.
   const reply_to_message={...message,message_id:base,text:first};
@@ -169,7 +177,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   assert.notEqual(two.inputProvenance.imageReplyId,one.inputProvenance.imageReplyId);
   const next=bind(two,base+1);
   assert.deepEqual(await list(),[target]);
-  const shift=await embeddedPrepare(two,'openclaw:core:calendar_receipt',move);
+  const shift=await embeddedReceipt(two,'openclaw:core:calendar_receipt',move);
   assert.deepEqual([shift.status,shift.request],['ready',String(base+1)]);
   assert.deepEqual(shift.fields,{eventId:id,start:at(16),end:at(17)});
   assert.equal((await next(mail)).status,'skipped');
@@ -192,6 +200,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
       assert.equal(result.fields,undefined);
     }
   }
+  assert.deepEqual(attempts,[['create',id],['update',id],['update',timeout.id],['update',id],['create',added.id]]);
   assert.deepEqual(writes,[['create',id],['update',id],['create',added.id]]);
   assert.deepEqual((await list()).map(({summary,start,end,colorId})=>[summary,start,end,colorId]),[
     ['Чтение',at(16),at(17),'2'],['Разбор почты',at(15),at(16),'9']]);
@@ -202,7 +211,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
       .all(base,base+3);
     assert.deepEqual(rows.map(row=>Object.values(row)),[
       [0,'reading','verified'],[1,'mail','verified'],[1,'move','verified'],[2,'move','failed'],[3,'move','unknown'],
-    ].map(([offset,item,status])=>['123',calendar,String(base+offset),item,status]));
+    ].map(([offset,item,status])=>['123',offset===3?timeoutCalendar:calendar,String(base+offset),item,status]));
   } finally { db.close(); }
 
   const valid=labelArgs('mail','work',inbox);
@@ -213,7 +222,9 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   labels.fault('');
   for(const args of [{...valid,label:'reading'},labelArgs('mail','work',{...inbox,colorId:'2'}),{...valid,event:{id:added.id}}])
     assert.equal((await next(args)).status,'unknown');
-  for(const extra of [{owner:'456'},{request:'777'},{command:'id'},{dependsOn:'move'}])
+  const ref={request:String(base),item:'reading'};
+  for(const extra of [{owner:'456'},{request:'777'},{command:'id'},{dependsOn:'move'},
+    {related:ref},{replaces:ref},{revision:1},{approved:true},{events:[]}])
     await assert.rejects(next({...move,...extra}),/invalid calendar arguments/i);
 
   const turn={...ctx,inputProvenance:two.inputProvenance};
@@ -263,7 +274,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     const request=await handoff(await ingress(original),original.text);
     const args={...reading,item,summary,start,end,ask:true,conflicts:await overlaps({start,end})};
     const count=questions.length;
-    const result=await embeddedPrepare(request,'calendar_receipt',args);
+    const result=await embeddedReceipt(request,'calendar_receipt',args);
     assert.deepEqual([result.status,result.questionStatus,result.fields],['confirm','accepted',undefined]);
     assert.equal(questions.length,count+1);
     const {chat,opts,sent}=questions[count];
@@ -285,6 +296,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     const result=await receipt(args).catch(error=>assert.match(error.message,/calendar|instruction|confirmation|reply/i));
     assert.notEqual(result?.status,'ready');
     assert.equal(result?.fields,undefined);
+    return result;
   }
   await denied(bare,{...confirm,conflicts:[a.conflict]});
   await denied(bare,reading);
@@ -386,6 +398,206 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   await denied(stale,{...confirm,conflicts:[{...c.conflict,etag:'v1'}]});
   await denied(stale,reading);
 
+  // Resetting the provider timetable leaves earlier unknown writes in SQLite.
+  // Give each branch its own calendar while keeping the same durable store.
+  async function linkedEdits({call=false,late=false,fault,lostCreate=false,route=send}={}) {
+    const start=serial,questionCount=questions.length;
+    const calendar='linked-'+start;
+    providerCalendar=calendar;
+    serial+=3;
+    const book={id:'book-'+start,summary:'Чтение',start:at(12),end:at(13)};
+    const meeting={id:'call-'+start,summary:'Звонок',start:at(13),end:at(14)};
+    events.clear();
+    events.set(book.id,book);
+    if(call)events.set(meeting.id,meeting);
+    const count=attempts.length;
+    const calls=()=>attempts.slice(count);
+    const correction='нет, обед до 1310';
+    const half=at(12,30),ten=at(13,10);
+    async function admit(index,text,route=send) {
+      const id=start+index;
+      const original={...message,message_id:id,text};
+      originals.set(id,original);
+      const request=await route(await ingress(original),text);
+      assert.ok(request.message.endsWith(text));
+      return {request,receipt:bind(request,id)};
+    }
+    function noWrite(result) {
+      assert.notEqual(result.status,'ready');
+      assert.equal(result.fields,undefined);
+    }
+    const shorten=await admit(0,'Чтение до 1230',route);
+    const cut=await shorten.receipt({action:'stage',calendar,item:'shorten',operation:'update',
+      event:await get({eventId:book.id}),start:at(12),end:half,events:await list()});
+    noWrite(cut);
+    const cutRef={request:cut.request,item:'shorten'};
+    const lunch=await admit(1,'с 1230до1300 обед',route);
+    const add={action:'stage',calendar,item:'lunch',operation:'create',summary:'Обед',
+      start:half,end:at(13),related:cutRef,revision:cut.revision,events:await list()};
+    if(route===handoff){
+      for(const extra of [{owner:'456'},{calendar:'other'},{scope:'occurrence'}])
+        await assert.rejects(lunch.receipt({...add,related:{...cutRef,...extra}}),/invalid calendar arguments/i);
+    }
+    const pair=await lunch.receipt(add);
+    noWrite(pair);
+    assert.deepEqual(pair.conflicts,[]);
+    const lunchRef={request:pair.request,item:add.item};
+    let current=lunch,related=lunchRef,plan=pair;
+    const extend={calendar,item:'extend',operation:'create',summary:'Обед',start:half,end:ten};
+    const revise={action:'stage',...extend,replaces:lunchRef,revision:pair.revision,events:await list()};
+    if(!late){
+      current=await admit(2,correction,route);
+      plan=route===handoff&&!call?await embeddedReceipt(current.request,'calendar_receipt',revise):await current.receipt(revise);
+      noWrite(plan);
+      assert.equal(plan.request,String(start+2));
+      assert.ok(plan.revision>pair.revision);
+      assert.deepEqual(plan.conflicts,call?[{start:at(13),end:ten}]:[]);
+      assert.ok(plan.summary.split('?').length-1<=Number(call));
+      related={request:plan.request,item:revise.item};
+    }
+    assert.equal(questions.length,questionCount);
+    let reply;
+    const advance=async revision=>reply ? reply({action:'advance',calendar,events:await list()}) :
+      current.receipt({action:'advance',calendar,item:related.item,related,revision,events:await list()});
+    if(call){
+      const finalize={action:'advance',calendar,item:related.item,related,revision:plan.revision,events:await list()};
+      await assert.rejects(current.receipt({...finalize,approved:true}),/invalid calendar arguments/i);
+      const result=await embeddedReceipt(current.request,'calendar_receipt',finalize);
+      noWrite(result);
+      assert.deepEqual([result.status,result.questionStatus],['confirm','accepted']);
+      assert.equal(questions.length,questionCount+1);
+      const {chat,opts,sent}=questions[questionCount];
+      assert.equal(chat,message.chat.id);
+      assert.deepEqual(opts,{reply_parameters:{message_id:start+2,allow_sending_without_reply:false}});
+      for(const interval of ['12:00–12:30','12:30–13:10','13:00–13:10'])
+        assert.ok(sent.text.includes(interval),sent.text);
+      assert.equal(sent.text.split('?').length-1,1);
+      const nextWrite={action:'advance',calendar,events:await list()};
+      for(const [text,reply_to_message] of [['Да'],['Нет',sent],[yes,{...sent,message_id:serial++}]]){
+        const rejected=await send(await source(serial++,text,{reply_to_message}),text);
+        await denied(bind(rejected,undefined,{optional:true}),nextWrite);
+      }
+      const approval=await handoff(await source(serial++,yes,{reply_to_message:sent}),yes);
+      assert.ok(approval.message.endsWith(yes));
+      const receipt=bind(approval,related.request);
+      reply=async args=>{
+        const details=await receipt(args);
+        assert.equal(details.item,related.item);
+        return details;
+      };
+      const selected=await reply({...context,calendar});
+      noWrite(selected);
+      assert.deepEqual([selected.status,selected.revision],['confirm',plan.revision]);
+      assert.match(selected.summary,/12:30–13:10/);
+      await denied(receipt,finalize);
+      await denied(receipt,{...nextWrite,approved:true});
+    }
+    assert.deepEqual(calls(),[]);
+    const firstWrite=await advance(plan.revision);
+    assert.deepEqual([firstWrite.status,firstWrite.write,firstWrite.operation],['ready',cutRef,'update']);
+    assert.deepEqual(firstWrite.fields,{eventId:book.id,start:at(12),end:half});
+    failure=fault;
+    const response=await update(firstWrite.fields);
+    failure=undefined;
+    const settle=(write,evidence)=>(reply??current.receipt)({action:'settle',calendar,
+      ...!reply&&{item:related.item},related:write,...evidence});
+    noWrite(await settle(firstWrite.write,fault?response:{event:await get({eventId:response.id})}));
+    const inspect=()=>current.receipt({action:'inspect',calendar,item:related.item,related});
+    const state=await inspect();
+    noWrite(state);
+    const secondWrite=await advance(state.revision);
+    if(fault){
+      noWrite(secondWrite);
+      assert.equal(state.status,fault.rejected?'failed':'unknown');
+      assert.equal(secondWrite.status,state.status);
+      assert.deepEqual(calls(),[['update',book.id]]);
+      assert.deepEqual(await list(),[book]);
+      return;
+    }
+    assert.deepEqual([secondWrite.status,secondWrite.write,secondWrite.operation],['ready',related,'create']);
+    if(lostCreate)failure={error:'timeout'};
+    const added=await create(secondWrite.fields);
+    failure=undefined;
+    if(lostCreate){
+      const timedOut=await settle(secondWrite.write,added);
+      noWrite(timedOut);
+      assert.deepEqual(timedOut.write,lunchRef);
+      current=await admit(2,correction);
+      const unresolved=await current.receipt({...revise,revision:timedOut.revision,events:await list()});
+      noWrite(unresolved);
+      assert.equal(unresolved.status,'unknown');
+      assert.deepEqual(unresolved.write,lunchRef);
+      assert.match(unresolved.summary,/12:00–12:30/);
+      await denied(current.receipt,{action:'advance',calendar,item:lunchRef.item,related:lunchRef,
+        revision:unresolved.revision,events:await list()});
+
+      // Dropping the link must not turn this same correction into a fresh create.
+      await denied(current.receipt,{action:'prepare',...extend});
+      const standalone=await denied(current.receipt,{action:'stage',...extend,events:await list()});
+      const correctionRef={request:unresolved.request,item:extend.item};
+      await denied(current.receipt,{action:'advance',calendar,item:extend.item,related:correctionRef,
+        revision:standalone?.revision??1,events:await list()});
+      assert.ok(!['staged','confirm'].includes(standalone?.status));
+      const pending=await lunch.receipt({action:'inspect',calendar,item:lunchRef.item,related:lunchRef});
+      assert.equal(pending.status,'unknown');
+      assert.deepEqual(pending.write,lunchRef);
+      assert.deepEqual(pending.lookup,secondWrite.fields.extendedProperties.private);
+      assert.deepEqual(calls().map(([op])=>op),['update','create']);
+      return;
+    }
+    const meal=await get({eventId:added.id});
+    assert.deepEqual([meal.summary,meal.start,meal.end],['Обед',half,late?at(13):ten]);
+    noWrite(await settle(secondWrite.write,{event:meal}));
+    const done=await inspect();
+    noWrite(done);
+    assert.equal(done.status,'verified');
+    assert.match(done.summary,/12:00–12:30/);
+    assert.ok(done.summary.includes(late?'12:30–13:00':'12:30–13:10'));
+    assert.deepEqual(calls(),[['update',book.id],['create',meal.id]]);
+    if(call)assert.deepEqual(await get({eventId:meeting.id}),meeting);
+
+    current=await admit(2,correction);
+    if(late){
+      // A verified lunch cannot be replaced with another create. Read it back
+      // and use its actual provider ID for the new instruction.
+      const refused=await current.receipt({...revise,revision:done.revision,events:await list()});
+      noWrite(refused);
+      assert.equal(refused.status,'stale');
+      const change={action:'stage',calendar,item:'extend',operation:'update',replaces:lunchRef,
+        revision:refused.revision,events:await list(),event:await get({eventId:meal.id}),start:half,end:ten};
+      const revised=await current.receipt(change);
+      noWrite(revised);
+      assert.equal(revised.status,'staged');
+      assert.ok(revised.revision>refused.revision);
+      related={request:revised.request,item:change.item};
+      const stale=await advance(refused.revision);
+      noWrite(stale);
+      assert.equal(stale.status,'stale');
+      const targeted=await advance(revised.revision);
+      assert.equal(targeted.status,'ready');
+      assert.deepEqual(targeted.write,related);
+      assert.deepEqual(targeted.fields,{eventId:meal.id,start:half,end:ten});
+      await update(targeted.fields);
+      const settled=await settle(targeted.write,{event:await get({eventId:meal.id})});
+      assert.equal(settled.status,'verified');
+      assert.match(settled.summary,/12:30–13:10/);
+      assert.deepEqual(calls(),[['update',book.id],['create',meal.id],['update',meal.id]]);
+    }else{
+      const replay=await current.receipt({...revise,events:await list()});
+      noWrite(replay);
+      assert.equal(replay.status,'verified');
+      noWrite(await advance(done.revision));
+      assert.deepEqual(calls(),[['update',book.id],['create',meal.id]]);
+    }
+    assert.equal(questions.length,questionCount+Number(call));
+  }
+  await linkedEdits({route:handoff});
+  await linkedEdits({call:true,route:handoff});
+  await linkedEdits({fault:{error:'timeout'}});
+  await linkedEdits({fault:{rejected:true}});
+  await linkedEdits({late:true});
+  await linkedEdits({late:true,lostCreate:true});
+
   // Neither a timeout nor a mismatched Telegram response permits a retry.
   const uncertain={...message,message_id:serial++,text:first};
   const draft={...reading,calendar:'uncertain-'+base,ask:true,conflicts:[]};
@@ -393,14 +605,14 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
     if(enabled)throw Error('response lost');
     return {...a.sent,message_id:serial++,text,reply_to_message:{...uncertain,message_id:base}};
   });
-  const attempts=sink.mock.callCount();
+  const priorSubmissions=sink.mock.callCount();
   for(let i=0;i<2;i++){
     const request=await send(await ingress(uncertain),first);
-    const result=await embeddedPrepare(request,'calendar_receipt',draft);
+    const result=await embeddedReceipt(request,'calendar_receipt',draft);
     assert.equal(result.fields,undefined);
     if(!i)assert.equal(result.questionStatus,'unknown');
   }
-  assert.equal(sink.mock.callCount(),attempts+1);
+  assert.equal(sink.mock.callCount(),priorSubmissions+1);
   sink.mock.restore();
 
   const before=labels.calls();

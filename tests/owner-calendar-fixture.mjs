@@ -84,14 +84,15 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   // Wrap the simulated calendar exactly like a private tool. Writes use only
   // prepared fields. Read-back comes from a separate snapshot of provider state.
   const events=new Map(),writes=[],attempts=[];
+  let providerCalendar=calendar;
   function google(name,operation) {
     const tool=wrap({name:'google-calendar__'+name,description:'fixture',parameters:{type:'object'},
       async execute(_,args){
-        assert.equal(args.calendarId,calendar);
+        assert.equal(args.calendarId,providerCalendar);
         const details=structuredClone(operation(args));
         return {details,content:[{type:'text',text:JSON.stringify(details)}]};
       }},ctx);
-    return async args=>(await tool.execute(randomUUID(),{calendarId:calendar,...args})).details;
+    return async args=>(await tool.execute(randomUUID(),{calendarId:providerCalendar,...args})).details;
   }
   const list=google('list-events',()=>[...events.values()]);
   const get=google('get-event',({eventId})=>events.get(eventId));
@@ -393,10 +394,12 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
   await denied(stale,{...confirm,conflicts:[{...c.conflict,etag:'v1'}]});
   await denied(stale,reading);
 
-  // Each branch starts from the same timetable with distinct Telegram and event
-  // IDs. Keep the same durable helper store across turns and replay admissions.
+  // Resetting the provider timetable leaves earlier unknown writes in SQLite.
+  // Give each branch its own calendar while keeping the same durable store.
   async function linkedEdits({call=false,late=false,fault,lostCreate=false,route=send}={}) {
     const start=serial,questionCount=questions.length;
+    const calendar='linked-'+start;
+    providerCalendar=calendar;
     serial+=3;
     const book={id:'book-'+start,summary:'Чтение',start:at(12),end:at(13)};
     const meeting={id:'call-'+start,summary:'Звонок',start:at(13),end:at(14)};
@@ -478,7 +481,7 @@ export async function exerciseOwnerCalendar(t,{load,cfg,dir,message,ingress,voic
         assert.equal(details.item,related.item);
         return details;
       };
-      const selected=await reply(context);
+      const selected=await reply({...context,calendar});
       noWrite(selected);
       assert.deepEqual([selected.status,selected.revision],['confirm',plan.revision]);
       assert.match(selected.summary,/12:30–13:10/);

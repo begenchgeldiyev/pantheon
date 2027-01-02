@@ -835,6 +835,24 @@ def handle_operation(db, key, item, now):
     return receipt(status, plan)
 
 
+def open_database(root, item):
+    # Only an original Telegram schedule requires conflicts before it can
+    # persist a proposal. Local schedules without conflicts still need state.
+    if (item.get('action') == 'schedule' and 'conflicts' not in item
+            and isinstance(item.get('telegram'), dict) and set(item['telegram']) == {'account', 'chat'}):
+        return sqlite3.connect(':memory:')
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root / 'calendar.sqlite'
+    for entry, kind in [(root, stat.S_ISDIR), (path, stat.S_ISREG)]:
+        if entry == path and not os.path.lexists(entry):
+            continue
+        info = entry.lstat()
+        if (not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or (entry == path and info.st_nlink != 1)):
+            raise ValueError('private state required')
+    return sqlite3.connect(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, required=True)
@@ -843,18 +861,10 @@ def main():
         os.umask(0o077)
         if not root.is_absolute():
             raise ValueError('absolute state directory required')
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = root / 'calendar.sqlite'
-        for entry, kind in [(root, stat.S_ISDIR), (path, stat.S_ISREG)]:
-            if entry == path and not os.path.lexists(entry):
-                continue
-            info = entry.lstat()
-            if (not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-                    or (entry == path and info.st_nlink != 1)):
-                raise ValueError('private state required')
-        db = sqlite3.connect(path)
+        item = json.load(sys.stdin)
+        db = open_database(root, item)
         try:
-            result = request(db, json.load(sys.stdin), int(time.time()))
+            result = request(db, item, int(time.time()))
         finally:
             db.close()
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, AttributeError, OverflowError):

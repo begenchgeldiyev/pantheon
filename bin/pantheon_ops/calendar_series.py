@@ -159,6 +159,11 @@ def _recurrence(lines):
     return parts, sorted(exclusions)
 
 
+def normalized_fields(fields):
+    """Compare planned writes without changing the saved rule or its weekday order."""
+    return dict(fields, recurrence=_recurrence(fields['recurrence']))
+
+
 def _local(value):
     if not TIMESTAMP.fullmatch(_text(value)):
         raise ValueError('invalid calendar timestamp')

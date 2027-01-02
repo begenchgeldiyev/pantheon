@@ -538,8 +538,9 @@ for **every** covered year. Record the source, days off and working days,
 including transfers. Apply these only to the requested weekdays. A working
 Saturday adds no meeting to a Monday–Friday schedule. The helper cannot
 authenticate sources. Omitted or unverified year evidence returns
-`ask:"source"` and `years`. Tell the owner which years could not be verified
-and stop before writing.
+`ask:"source"` and `years` even when the tool cannot submit a question.
+Tell the owner which years could not be verified and stop. With complete
+evidence but no messaging permission, the tool refuses the proposal.
 
 Read conflicts across all included intervals. Submit one `schedule` with
 a stable `item` per rule, no top-level `item` and one `conflicts` array for
@@ -559,13 +560,17 @@ The Tuesday–Friday rule runs from 29 December through 31 March, skipping
 
 1. The helper saves all rules together under one request. The preview is
    immutable and expires after 15 minutes. A correction needs a new owner
-   instruction and preview. On `status:"confirm"` the tool submits one Telegram
+   instruction and preview. For a new proposal the tool can submit one Telegram
    question for the schedule as a Reply to the original message. It shows
    the period, zone, each rule's weekdays, times, first and last dates,
    skipped dates, sources and conflicts. Only `questionStatus:"accepted"`
    indicates acknowledgment and binding to the question ID. For either
-   `accepted` or `unknown`, end with `NO_REPLY`. Never ask manually, retry
-   submission or write from the preview.
+   `accepted` or `unknown`, end with `NO_REPLY`. On `questionStatus:"not_submitted"`
+   no attempt was made. Report the reason and the unchanged calendar to the
+   owner. For `question_too_long`, for example, say «Вопрос с пересечениями
+   не поместился в одно сообщение. Календарь не менял. Можно задать более
+   короткий период новым сообщением». Never ask manually, split the question,
+   retry submission or write from the preview.
 2. Only a later affirmative owner Reply to that exact bound question on the
    same account and chat can authorize the schedule. Call
    `{"action":"context","calendar":"primary"}` and use each `item` and

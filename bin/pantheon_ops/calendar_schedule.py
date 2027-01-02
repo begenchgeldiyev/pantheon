@@ -3,9 +3,9 @@ import json
 import uuid
 
 if __package__:
-    from .calendar_series import DAYS, instance_matches, next_window, plan_schedule, series_matches
+    from .calendar_series import DAYS, instance_matches, next_window, normalized_fields, plan_schedule, series_matches
 else:
-    from calendar_series import DAYS, instance_matches, next_window, plan_schedule, series_matches
+    from calendar_series import DAYS, instance_matches, next_window, normalized_fields, plan_schedule, series_matches
 
 TTL = 15 * 60
 UNKNOWN = {'status': 'unknown'}
@@ -177,6 +177,12 @@ def prepare_occurrence(db, key, item, now, account):
     if db.execute(f'''SELECT 1 FROM operations WHERE {SOURCE}
                       UNION ALL SELECT 1 FROM project_rules WHERE {SOURCE}''', key[:3] * 2).fetchone():
         return {'ask': 'target'}
+    # A Telegram message belongs to the account and private chat across calendars.
+    if account is not None and db.execute(
+            """SELECT 1 FROM operations WHERE owner=? AND request=?
+               AND json_extract(plan,'$.operation')='occurrence'
+               AND json_extract(plan,'$.telegramAccount')=?""", (key[0], key[2], account)).fetchone():
+        return {'ask': 'target'}
     event = item.get('event')
     parent = by_reference(db, key[:2], item.get('seriesRef'), account)
     if not parent or parent[2] != 'verified' or not same_calendar(event, key[1]):
@@ -269,7 +275,8 @@ def referenced_action(db, key, item, now, account, *, bound=None, unchanged=True
         # that master by marker before permitting another identical rule.
         pending = db.execute("""SELECT plan FROM operations WHERE owner=? AND calendar=?
                                 AND status='unknown' AND json_extract(plan,'$.operation')='series'""", key[:2])
-        if any(json.loads(encoded)['rule']['fields'] == plan['rule']['fields'] for encoded, in pending):
+        proposed = normalized_fields(plan['rule']['fields'])
+        if any(normalized_fields(json.loads(encoded)['rule']['fields']) == proposed for encoded, in pending):
             return {'ask': 'confirmation'}
         plan['confirmedBy'] = key[2]
         db.execute(f"UPDATE operations SET status='unknown', plan=?, touched=? WHERE {KEY}",

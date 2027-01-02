@@ -396,7 +396,7 @@ function receiptTool(file,instruction,current,canMessage,submit) {
       ' Resolve with the actual id, times, summary and colorId. Classified events check the label automatically. Report unknown labelStatus separately and never repeat the write.'+
       (current?' Use remember only on explicit original owner text requesting a future project rule. For other labels use verify_label. For a dependent create, set dependsOn to the move item. Stop on skipped.'+
         ' For approval use prepare with ask:true and conflicts. After questionStatus accepted or unknown end with NO_REPLY, never resend. For an answer use context, then confirm with fresh conflicts and the current event for updates/deletes. Omit item for context and ordinary Replies.'+
-        ' For a bounded series use schedule with summary, timeZone, startDate, through, rules (item per rule only), years and conflicts for the entire schedule. Stop on missing sources. The tool asks for approval. Only on a later affirmative Reply use context, then confirm_rule per item and receiptRef with fresh full conflicts.'+
+        ' For a bounded series use schedule with summary, timeZone, startDate, through, rules (item per rule only), years and conflicts for the entire schedule. Report missing source years and stop. The tool asks for approval. On questionStatus not_submitted report the reason and that nothing changed. Never ask manually or retry. Only on a later affirmative Reply use context, then confirm_rule per item and receiptRef with fresh full conflicts.'+
         ' To cancel just the next requested weekday use prepare_occurrence with operation delete, scope occurrence, a new item, seriesRef, asOf, weekday and the actual instance in event. For rule and occurrence status or resolve use item and receiptRef, with one read-back in events for verification.':''),
     parameters:{type:'object',required:current?['action','calendar']:['action','calendar','item'],properties,additionalProperties:false},
     async execute(_callId,args,signal) {
@@ -407,14 +407,17 @@ function receiptTool(file,instruction,current,canMessage,submit) {
       checkInstruction();
       if (!validReceiptArgs(args,properties,instruction)) throw Error('Invalid calendar arguments');
       const schedule = args.action==='schedule';
-      // An incomplete schedule can only ask for evidence, never create a question.
-      const ask = current && (args.ask || (schedule && 'years' in args && 'conflicts' in args));
-      if (ask && (!submit || !canMessage())) throw Error('Calendar question unavailable');
+      const ask = current && (args.ask || (schedule && 'conflicts' in args));
+      const unavailable = ask && (!submit || !canMessage());
+      if (unavailable && !schedule) throw Error('Calendar question unavailable');
       const readbackToken = args.action==='resolve' ? randomUUID() : undefined;
       const helper = (payload,verifiedLabel) => runCalendarHelper(join(homedir(),'bin','pantheon-dialogue','pantheon-calendar'),
         ['--state-dir',join(dirname(file),'calendar')],{...payload,owner,request,telegram,photoReceipt,requireLabel:true,readbackToken,verifiedLabel},signal);
-      let result = args.action==='verify_label' ? await verifyLabel(args,signal) : await helper(args);
+      // Without conflicts the helper checks year evidence but cannot save a Telegram proposal.
+      let result = args.action==='verify_label' ? await verifyLabel(args,signal) :
+        await helper(unavailable ? {...args,conflicts:undefined} : args);
       checkInstruction();
+      if (unavailable && result?.ask!=='source') throw Error('Calendar question unavailable');
       if (args.action==='resolve' && args.event && !args.error && !args.rejected &&
           result?.label && (result.labelStatus==='unknown' || result.status==='verified')) {
         const evidence = await verifyLabel({calendar:args.calendar,label:result.label,event:args.event},signal);
@@ -435,8 +438,9 @@ function receiptTool(file,instruction,current,canMessage,submit) {
       if (ask && result.status==='confirm' && result.question) {
         const {calendar,item}=args;
         const {question,revision}=result;
+        const tooLong=question.length>4096;
         details={request,status:'confirm',questionStatus:'unknown',...schedule && {preview:result.preview}};
-        if ((schedule || revision===0) && nonempty(question) && question.length<=4096 && canMessage()) {
+        if ((schedule || revision===0) && nonempty(question) && !tooLong && canMessage()) {
           try {
             const questionId=await submit(question);
             if (questionId && current() && !signal?.aborted && canMessage()) {
@@ -445,6 +449,9 @@ function receiptTool(file,instruction,current,canMessage,submit) {
               if (bound.status==='bound' && current() && !signal?.aborted) details.questionStatus='accepted';
             }
           } catch { /* Submission or binding is uncertain. Never fall back. */ }
+        } else if (schedule) {
+          details.questionStatus='not_submitted';
+          details.reason=tooLong ? 'question_too_long' : 'question_unavailable';
         }
       }
       return {content:[{type:'text',text:JSON.stringify(details)}],details};

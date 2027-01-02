@@ -41,6 +41,9 @@ class CalendarReceiptTest(unittest.TestCase):
     def test_lost_question_and_changed_conflicts_never_grant_a_write(self):
         self.exercise(UNCERTAIN)
 
+    def test_oversized_schedule_question_is_visibly_unsent_and_never_retried(self):
+        self.exercise(OVERSIZED)
+
 
 FIXTURE = r"""
 import assert from 'node:assert/strict';
@@ -137,6 +140,15 @@ for(const words of [body,'Гермес, '+body+'!', 'Запланируй соз
   'До конца марта встреча по вторникам 11:15–11:30']){
   await assert.rejects(text(1,words,{canMessage:false}).execute('fixture',schedule),/question unavailable/);
 }
+const blocked=text(6,body,{canMessage:false});
+for(const [years,missing] of [
+  [{},[2026,2027]],
+  [{2026:schedule.years[2026]},[2027]],
+  [{...schedule.years,2026:{...schedule.years[2026],verified:false}},[2026]],
+]){
+  assert.deepEqual(await call(blocked,{...schedule,years}),{request:'6',ask:'source',years:missing});
+}
+await assert.rejects(blocked.execute('fixture',schedule),/question unavailable/);
 const reply={message_id:1,chat,from:owner,text:'Привет'};
 await reject(text(10,cancel,{reply}),occurrence);
 await reject(text(10,body,{reply}),schedule);
@@ -259,6 +271,33 @@ const renamed={...deletion,item:'another',event:instance('19'),asOf:'2027-01-13T
 assert.equal((await call(text(105,'Гермес, отмени созвон в ближайший вторник!'),renamed)).fields,undefined);
 assert.deepEqual(await call(first,schedule),before);
 assert.deepEqual([...events.values()],[master,mondayMaster,{...event,status:'cancelled'},instance('13'),instance('19')]);
+assert.equal(questions.length,1);
+"""
+
+
+OVERSIZED = r"""
+const conflicts=Array.from({length:18},(_,i)=>({id:'event-'+i,summary:'Д'.repeat(211),
+  start:'2026-12-28T11:10:00+07:00',end:'2026-12-28T11:20:00+07:00'}));
+const tool=text(10,body), oversized={...schedule,conflicts};
+const result=await call(tool,oversized);
+assert.equal(result.questionStatus,'not_submitted');
+assert.equal(result.reason,'question_too_long');
+assert.equal(silent(result,oversized),false);
+assert.equal(result.fields,undefined);
+assert.equal(result.question,undefined);
+const replay=await call(tool,oversized);
+assert.equal(silent(replay,oversized),false);
+assert.equal(replay.fields,undefined);
+assert.equal(questions.length,0);
+
+const shorter={...schedule,conflicts:conflicts.slice(0,15)};
+const control=text(20,body);
+const accepted=await call(control,shorter);
+assert.equal(accepted.questionStatus,'accepted');
+assert.equal(silent(accepted,shorter),true);
+assert.ok(questions[0].text.length<=4096);
+assert.equal(questions[0].text.split(conflicts[0].summary).length-1,shorter.conflicts.length);
+await call(control,shorter);
 assert.equal(questions.length,1);
 """
 

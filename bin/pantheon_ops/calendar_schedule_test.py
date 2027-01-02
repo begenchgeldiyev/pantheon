@@ -238,16 +238,48 @@ class ScheduleTest(unittest.TestCase):
 
     def telegram_schedule(self, request='101', conflicts=None, **changes):
         return dict(self.schedule, request=request, telegram=self.peer,
-                    conflicts=[] if conflicts is None else conflicts, **changes)
+                    conflicts=[] if conflicts is None else conflicts) | changes
 
     def linked(self, request='101', question_id='102', conflicts=None, **changes):
         payload = self.telegram_schedule(request, conflicts, **changes)
         proposal = self.call(**payload)
         question = proposal['question']
-        self.assertEqual(self.call('bind_schedule', request=request, telegram=self.peer,
+        self.assertEqual(self.call('bind_schedule', request=request, telegram=payload['telegram'],
+                                   calendar=payload.get('calendar', 'primary'),
                                    question=question, questionId=question_id), {'status': 'bound'})
         refs = {r['item']: dict(item=r['item'], receiptRef=r['receiptRef']) for r in proposal['preview']['rules']}
-        return dict(self.peer, replyTo=question_id, question=question), refs
+        return dict(payload['telegram'], replyTo=question_id, question=question), refs
+
+    def test_one_telegram_delete_per_instruction_across_calendars(self):
+        def cancellation(calendar, peer, number):
+            reply, refs = self.linked(str(number), str(number + 1), calendar=calendar, telegram=peer)
+            ref = refs['rest']
+            ready = self.call('confirm_rule', calendar=calendar, request=str(number + 2),
+                              telegram=reply, conflicts=[], **ref)
+            master = dict(ready['fields'], id='master-rest', calendarId=calendar)
+            self.assertEqual(self.call('resolve', calendar=calendar, telegram=peer,
+                                       events=[master], **ref)['status'], 'verified')
+            return dict(self.deletion(ref), request='31', calendar=calendar, telegram=peer,
+                        asOf='2027-01-12T11:14:59+07:00')
+
+        early = cancellation('primary', self.peer, 10)
+        late = dict(cancellation('personal', self.peer, 20), item='renamed',
+                    asOf='2027-01-12T11:15:00+07:00', event=self.instance('19'))
+        outcomes = self.race(early, late)
+        self.assertEqual(sum('fields' in answer for answer in outcomes), 1)
+        for call, answer in zip((early, late), outcomes):
+            replay = self.call(**call, at=5000)
+            if 'fields' in answer:
+                self.assertEqual(replay, dict(status='unknown', receiptRef=answer['receiptRef'],
+                                              lookup=answer['fields']))
+            else:
+                self.assertEqual(replay, {'ask': 'target'})
+                self.assertEqual(self.call(**dict(call, request='32'))['status'], 'ready')
+        self.assertEqual(self.call(**cancellation('other', self.other, 10))['status'], 'ready')
+        local = self.refs(calendar='local')['rest']
+        grant = self.call('confirm_rule', calendar='local', **local)
+        self.call('resolve', calendar='local', events=[dict(grant['fields'], id='master-rest')], **local)
+        self.assertEqual(self.call(**dict(self.deletion(local), request='31', calendar='local'))['status'], 'ready')
 
     def test_question_shows_full_schedule_only_once_and_needs_exact_binding(self):
         conflict = dict(id='one', summary='Врач', start='2027-01-12T11:05:00+07:00',
@@ -372,6 +404,26 @@ class ScheduleTest(unittest.TestCase):
         outcomes = self.race(dict(action='confirm_rule', **ref), dict(action='confirm_rule', **competing))
         self.assertEqual(sum('fields' in answer for answer in outcomes), 1)
         self.assertEqual(sum('lookup' in self.call('status', **candidate) for candidate in (ref, competing)), 1)
+
+    def test_timeout_blocks_reordered_weekdays_but_not_a_distinct_rule(self):
+        reply, refs = self.linked()
+        ref = refs['rest']
+        grant = self.call('confirm_rule', request='103', telegram=reply, conflicts=[], **ref)
+        unknown = self.call('resolve', telegram=self.peer, error='timeout', **ref)
+        self.assertEqual(unknown['lookup'], grant['fields']['extendedProperties']['private'])
+        rule = self.schedule['rules'][1]
+
+        def confirm(number, days, **changes):
+            reply, refs = self.linked(str(number), str(number + 1), rules=[dict(rule, days=days)], **changes)
+            return self.call('confirm_rule', request=str(number + 2), telegram=reply,
+                             conflicts=[], **refs['rest'])
+
+        self.assertEqual(confirm(110, ['FR', 'TH', 'WE', 'TU']), {'ask': 'confirmation'})
+        self.assertEqual(confirm(120, ['TH', 'WE', 'TU'])['status'], 'ready')
+        years = deepcopy(self.schedule['years'])
+        years['2027']['daysOff'].append('2027-01-19')
+        self.assertEqual(confirm(130, rule['days'], years=years)['status'], 'ready')
+        self.assertEqual(self.call('status', telegram=self.peer, **ref), unknown)
 
     def test_prior_ordinary_confirmation_rechecks_managed_identity_under_lock(self):
         pending = dict(action='prepare', request='before', item='move', operation='delete',

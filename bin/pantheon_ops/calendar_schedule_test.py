@@ -250,6 +250,29 @@ class ScheduleTest(unittest.TestCase):
         refs = {r['item']: dict(item=r['item'], receiptRef=r['receiptRef']) for r in proposal['preview']['rules']}
         return dict(payload['telegram'], replyTo=question_id, question=question), refs
 
+    def test_one_telegram_schedule_per_instruction_across_calendars(self):
+        calls = [self.telegram_schedule(calendar=name) for name in ('primary', 'personal')]
+        outcomes = self.race(*calls)
+        self.assertEqual(sum('question' in result for result in outcomes), 1)
+        for call, answer in zip(calls, outcomes):
+            if 'question' in answer:
+                replay = self.call(**call)
+                self.assertEqual(replay['preview'], answer['preview'])
+                self.assertNotIn('question', replay)
+            else:
+                self.assertEqual(answer, {'ask': 'schedule'})
+                renamed = [dict(rule, item=rule['item'] + '2') for rule in call['rules']]
+                self.assertEqual(self.call(**dict(call, rules=renamed, summary='Other'), at=100 + TTL), answer)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM operations').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT count(*) FROM questions').fetchone()[0], 1)
+
+        self.assertIn('question', self.call(**self.telegram_schedule(calendar='other', telegram=self.other)))
+        self.assertIn('question', self.call(**self.telegram_schedule(
+            calendar='other', owner='456', telegram=dict(self.peer, chat='456'))))
+        for calendar in ('local', 'another'):
+            self.assertIn('preview', self.call(**dict(self.schedule, request='101', calendar=calendar)))
+
     def test_one_telegram_delete_per_instruction_across_calendars(self):
         def cancellation(calendar, peer, number):
             reply, refs = self.linked(str(number), str(number + 1), calendar=calendar, telegram=peer)

@@ -59,12 +59,12 @@ const cfg={commands:{ownerAllowFrom:['telegram:123']},channels:{telegram:{}},age
 const origin={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceChannel:'telegram',sourceTool:'sessions_send'};
 const chat={id:123,type:'private'}, owner={id:123,is_bot:false}, bot={id:456,is_bot:true};
 const questions=[];
-function ingress(id,text,{accountId='default',reply,extra,forwarded=text,canMessage=true,lost=false}={}) {
+function ingress(id,text,{accountId='default',reply,extra,forwarded=text,canMessage=true,lost=false,questionId=id+1}={}) {
   const message={message_id:id,text,chat,from:owner,reply_to_message:reply,...extra};
   const api={async sendMessage(target,question,options){
     assert.equal(target,chat.id);
     assert.deepEqual(options.reply_parameters,{message_id:id,allow_sending_without_reply:false});
-    const result={message_id:id+1,text:question,chat,from:bot,reply_to_message:message};
+    const result={message_id:questionId,text:question,chat,from:bot,reply_to_message:message};
     questions.push(result);
     if(lost)throw Error('uncertain submission');
     return result;
@@ -196,6 +196,8 @@ for(const value of ['Созвон','2026-12-28','2027-03-31','Asia/Tomsk','11:00
 const replay=await call(first,schedule);
 assert.deepEqual(replay.preview,proposal.preview);
 assert.equal(silent(replay),false);
+const otherCalendar={...schedule,calendar:'personal'};
+assert.deepEqual(await call(text(101,body,{questionId:103}),otherCalendar),{request:'101',ask:'schedule'});
 assert.equal(questions.length,1);
 const [mon,rest]=proposal.preview.rules.map(reference);
 assert.notEqual(mon.receiptRef,rest.receiptRef);
@@ -308,6 +310,7 @@ const result=await call(lost,schedule);
 assert.equal(result.questionStatus,'unknown');
 assert.equal(silent(result),true);
 assert.equal((await call(lost,schedule)).questionStatus,undefined);
+assert.deepEqual(await call(text(10,body,{lost:true}),{...schedule,calendar:'personal'}),{request:'10',ask:'schedule'});
 assert.equal(questions.length,1);
 const unbound=text(12,'Да',{reply:questions[0]});
 assert.ok((await call(unbound,confirm(result.preview.rules[0]))).ask);

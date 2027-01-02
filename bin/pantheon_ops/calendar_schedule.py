@@ -26,6 +26,15 @@ def reserved(db, source):
                          AND json_extract(plan,'$.receiptRef') IS NOT NULL""", source).fetchone()
 
 
+def telegram_reserved(db, source, account):
+    # A managed instruction belongs to the account and private chat across calendars,
+    # even if submission was uncertain or the confirmation has since expired.
+    return account is not None and db.execute(
+        """SELECT 1 FROM operations WHERE owner=? AND request=?
+           AND json_extract(plan,'$.receiptRef') IS NOT NULL
+           AND json_extract(plan,'$.telegramAccount')=?""", (source[0], source[2], account)).fetchone()
+
+
 def protected(db, scope, target, parent=None, marker=None):
     """No ordinary grant may target a managed master, instance or unresolved marker."""
     if not all(value is None or isinstance(value, str) for value in (target, parent, marker)):
@@ -102,6 +111,8 @@ def propose(db, source, item, now, account, snapshot, times):
             return {'ask': 'schedule'}
         return preview(saved, now)
 
+    if telegram_reserved(db, source, account):
+        return {'ask': 'schedule'}
     for rule in rules:
         plan = dict(operation='series', preview=summary, rule=rule, receiptRef=uuid.uuid4().hex,
                     marker={'pantheonRequest': uuid.uuid4().hex}, telegramAccount=account)
@@ -177,11 +188,7 @@ def prepare_occurrence(db, key, item, now, account):
     if db.execute(f'''SELECT 1 FROM operations WHERE {SOURCE}
                       UNION ALL SELECT 1 FROM project_rules WHERE {SOURCE}''', key[:3] * 2).fetchone():
         return {'ask': 'target'}
-    # A Telegram message belongs to the account and private chat across calendars.
-    if account is not None and db.execute(
-            """SELECT 1 FROM operations WHERE owner=? AND request=?
-               AND json_extract(plan,'$.operation')='occurrence'
-               AND json_extract(plan,'$.telegramAccount')=?""", (key[0], key[2], account)).fetchone():
+    if telegram_reserved(db, key[:3], account):
         return {'ask': 'target'}
     event = item.get('event')
     parent = by_reference(db, key[:2], item.get('seriesRef'), account)

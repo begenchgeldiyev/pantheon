@@ -41,6 +41,9 @@ class CalendarReceiptTest(unittest.TestCase):
     def test_lost_question_and_changed_conflicts_never_grant_a_write(self):
         self.exercise(UNCERTAIN)
 
+    def test_schedule_conflicts_require_fresh_same_calendar_evidence_for_all_rules(self):
+        self.exercise(CONFLICTS)
+
     def test_oversized_schedule_question_is_visibly_unsent_and_never_retried(self):
         self.exercise(OVERSIZED)
 
@@ -341,6 +344,37 @@ const edge=text(40,body);
 assert.equal((await call(edge,over)).reason,'question_too_long');
 assert.equal((await call(edge,over)).reason,'question_too_long');
 assert.equal(questions.length,2);
+"""
+
+
+CONFLICTS = r"""
+const event={id:'a',summary:'Other',start:'2027-01-12T11:15:00+07:00',end:'2027-01-12T11:25:00+07:00'};
+const conflict={...event,calendarId:calendar};
+const invalid=[{calendarId:'personal'},{calendar:'personal'},{error:'timeout'},{rejected:true},
+               {failed:true},{status:'failed'},{endTimeUnspecified:true},{recurrence:[]}]
+    .map(change=>({...conflict,...change}));
+let id=10;
+for(const current of invalid){
+  assert.equal((await call(text(id,body),{...schedule,conflicts:[current]})).ask,'confirmation');
+  id+=10;
+}
+assert.equal(questions.length,0);
+for(const current of [...invalid,event]){
+  const proposal=await call(text(id,body),{...schedule,conflicts:[conflict]});
+  const answer=text(id+2,'Да',{reply:questions.at(-1)});
+  const [mon,rest]=proposal.preview.rules;
+  assert.equal((await call(answer,{...confirm(rest),conflicts:[current]})).ask,'confirmation');
+  for(const rule of [mon,rest]){
+    assert.equal((await call(answer,{...confirm(rule),conflicts:[conflict]})).status,'stale');
+  }
+  id+=10;
+}
+const conflicts=[{...conflict,calendar,status:'confirmed'}];
+const proposal=await call(text(id,body),{...schedule,conflicts});
+const answer=text(id+2,'Да',{reply:questions.at(-1)});
+for(const rule of proposal.preview.rules){
+  assert.equal((await call(answer,{...confirm(rule),conflicts})).status,'ready');
+}
 """
 
 

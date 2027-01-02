@@ -218,13 +218,14 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.call(**self.schedule, at=5004), before)
 
     def test_numeric_local_ids_require_a_later_confirmation_and_cancellation(self):
+        self.assertEqual(self.call(**dict(self.schedule, request='0101')), {'ask': 'schedule'})
         ref = self.refs(request='101')['rest']
-        for msg in ('100', '101', '0101'):
+        for msg in ('100', '101', '0101', '0103'):
             self.assertEqual(self.call('confirm_rule', request=msg, **ref), {'ask': 'confirmation'})
         ready = self.call('confirm_rule', request='103', **ref)
         master = dict(ready['fields'], id='master-rest')
         self.assertEqual(self.call('resolve', events=[master], **ref)['status'], 'verified')
-        for msg in ('100', '101', '102', '103'):
+        for msg in ('100', '101', '102', '103', '0104'):
             self.assertNotIn('fields', self.call(**dict(self.deletion(ref), request=msg)))
         self.assertEqual(self.call(**dict(self.deletion(ref), request='104'))['status'], 'ready')
 
@@ -328,6 +329,27 @@ class ScheduleTest(unittest.TestCase):
         self.call('resolve', calendar='local', events=[dict(grant['fields'], id='master-rest')], **local)
         self.assertEqual(self.call(**dict(self.deletion(local), request='31', calendar='local'))['status'], 'ready')
 
+    def test_numeric_alias_cannot_cancel_another_tuesday_after_rollover(self):
+        reply, refs = self.linked('10', '11')
+        ref = refs['rest']
+        grant = self.call('confirm_rule', request='12', telegram=reply, conflicts=[], **ref)
+        master = dict(grant['fields'], id='master-rest')
+        self.assertEqual(self.call('resolve', telegram=self.peer, events=[master], **ref)['status'], 'verified')
+        early = dict(self.deletion(ref), telegram=self.peer, request='31', asOf='2027-01-12T11:14:59+07:00')
+        self.assertEqual(self.call(**early)['fields'], {'eventId': 'jan12'})
+        late = dict(early, asOf='2027-01-12T11:15:00+07:00', item='renamed', event=self.instance('19'))
+        for request in ('31', '031'):
+            self.assertEqual(self.call(**dict(late, request=request)), {'ask': 'target'})
+        self.assertEqual(self.call(**dict(late, request='32'))['fields'], {'eventId': 'jan19'})
+
+    def test_telegram_proposal_requires_canonical_message_ids(self):
+        for request in ('0101', '0', 'local'):
+            with self.subTest(request=request):
+                self.assertEqual(self.call(**self.telegram_schedule(request)), {'ask': 'schedule'})
+        proposal = self.call(**self.telegram_schedule())
+        self.assertNotIn('question', self.call(**self.telegram_schedule('0101', calendar='personal')))
+        self.assertIn('question', proposal)
+
     def test_question_shows_full_schedule_only_once_and_needs_exact_binding(self):
         conflict = dict(id='one', summary='Врач', start='2027-01-12T11:05:00+07:00',
                         end='2027-01-12T11:20:00+07:00', etag='v1')
@@ -354,6 +376,7 @@ class ScheduleTest(unittest.TestCase):
         confirm = dict(action='confirm_rule', request='103', telegram=reply, conflicts=[conflict], **ref)
         self.assertNotIn('fields', self.call(**confirm))
         for change in (dict(question='подмена'), dict(telegram=self.other), dict(questionId='100'),
+                       dict(questionId='0102'), dict(request='0101'),
                        dict(calendar='other'), dict(at=100 + TTL)):
             self.assertNotEqual(self.call(**{**bind, **change}), {'status': 'bound'})
         self.assertEqual(self.call(**bind), {'status': 'bound'})
@@ -361,6 +384,7 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.call('context', telegram=reply, request='103'),
                          dict(status='confirm', request='101', preview=proposal['preview']))
         for change in (dict(request='100'), dict(request='101'), dict(request='102'), dict(request='local'),
+                       dict(request='0103'), dict(telegram=dict(reply, replyTo='0102')),
                        dict(telegram=self.peer), dict(telegram=dict(reply, account='another')),
                        dict(telegram=dict(reply, question='подмена')), dict(telegram=dict(reply, replyTo='103')),
                        dict(telegram=dict(reply, chat='456')), dict(calendar='other'),

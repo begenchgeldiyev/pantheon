@@ -545,6 +545,9 @@ evidence but no messaging permission, the tool refuses the proposal.
 Read conflicts across all included intervals. Submit one `schedule` with
 a stable `item` per rule, no top-level `item` and one `conflicts` array for
 the whole schedule, using the [event details above](#calendar-questions-in-the-owner-dm).
+Keep each conflict's `calendar` and `calendarId` when supplied. Both must match
+the requested calendar. Dropping either on a fresh read invalidates approval
+for every pending rule.
 This **synthetic fixture** uses invented calendar evidence and no conflicts.
 
 ```json

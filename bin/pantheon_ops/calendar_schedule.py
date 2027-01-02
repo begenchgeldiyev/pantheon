@@ -15,11 +15,21 @@ KEY = SOURCE + ' AND item=?'
 WEEKDAYS = dict(zip(DAYS, ('пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс')))
 
 
+def valid_instruction(value, account):
+    # SQLite reserves IDs as text. Numeric ordering must use the same identity.
+    try:
+        number = int(value)
+    except ValueError:
+        return account is None  # Local instructions may have opaque names.
+    return number > 0 and value == str(number)
+
+
 def later(current, previous, account):
-    if current.isascii() and current.isdecimal() and previous.isascii() and previous.isdecimal():
+    if not valid_instruction(current, account) or not valid_instruction(previous, account):
+        return False
+    if current.isdecimal() and previous.isdecimal():
         return int(current) > int(previous)
-    # The local CLI also accepts opaque instruction names.
-    return account is None and current != previous
+    return current != previous
 
 
 def reserved(db, source):
@@ -98,6 +108,8 @@ def propose(db, source, item, now, account, snapshot, times):
     summary = plan_schedule(item)
     if 'ask' in summary:
         return summary
+    if not valid_instruction(source[2], account):
+        return {'ask': 'schedule'}
     if account is not None and snapshot is None:
         return {'ask': 'confirmation'}
     rules = summary.pop('rules')

@@ -554,13 +554,29 @@ def event_evidence(event):
     return snapshot
 
 
+def schedule_conflict(event, calendar):
+    if (not schedules.same_calendar(event, calendar) or 'rejected' in event or event.get('failed')
+            or event.get('status', 'confirmed') not in ('confirmed', 'tentative')
+            or event.get('endTimeUnspecified') or 'recurrence' in event):
+        raise ValueError('invalid schedule conflict')
+    snapshot = event_evidence(event)
+    # A fresh read cannot silently drop a previously supplied calendar identifier.
+    for field in ('calendar', 'calendarId'):
+        if field in event:
+            snapshot[field] = event[field]
+    return snapshot
+
+
 def evidence(operation, item):
     try:
         if not isinstance(item.get('conflicts'), list) or item.get('error') or item.get('rejected'):
             return None
-        conflicts = [event_evidence(event) for event in item['conflicts']]
+        if operation == 'series':
+            conflicts = [schedule_conflict(event, item['calendar']) for event in item['conflicts']]
+        else:
+            conflicts = [event_evidence(event) for event in item['conflicts']]
         snapshot = {'conflicts': sorted(conflicts, key=lambda event: event['id'])}
-        if operation != 'create':
+        if operation not in ('create', 'series'):
             snapshot['event'] = event_evidence(item['event'])
         return snapshot
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
@@ -683,7 +699,7 @@ def request(db, item, now=None):
                 return {'ask': 'target'}
             if bound[2] == 'series':
                 result = schedules.reply(db, (*scope, bound[0]), item, now, json.loads(bound[3]),
-                                         evidence('create', item))
+                                         evidence('series', item))
                 return result if 'ask' in result else {**result, 'request': bound[0]}
             if managed or 'item' in item or action not in ('context', 'confirm', 'cancel', 'status', 'resolve'):
                 return {'ask': 'target'}
@@ -696,7 +712,7 @@ def request(db, item, now=None):
                     return {'ask': 'target'}
                 if action == 'bind_schedule':
                     return schedules.bind(db, source, item, now, account, identifier(item['questionId']))
-                return schedules.propose(db, source, item, now, account, evidence('create', item), times)
+                return schedules.propose(db, source, item, now, account, evidence('series', item), times)
             key = (*source, identifier(item['item']))
             if action == 'prepare_occurrence' and 'receiptRef' not in item:
                 return schedules.prepare_occurrence(db, key, item, now, account)

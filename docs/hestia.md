@@ -315,6 +315,26 @@ before considering a change to global settings. Any other provider needs a
 reviewed single-send transport and disconnected replay first. Redirects, retries,
 missing evidence and challenge pages cannot select another route.
 
+### Reported busy time and single cancellations
+
+Each participant can tell Hestia «Я занята завтра с 18 до 20», then correct
+their own interval with «Освобожусь в 19, а не в 20». «Я тоже занят» uses
+only the immediately preceding matching context in the same topic. When
+several intervals could match, give the date and range. Hestia checks the
+owner’s calendar, shared events and reported busy time together. The optional
+private setting `participantNames` supplies two distinct names in `pair` order.
+Only the owner’s calendar is connected. Reports create no events or reminders.
+
+The owner can explicitly request «Удали встречу завтра в 19:00» in the
+shared chat. This permits **immediate deletion** of one matching occurrence,
+including a private event. Use a fresh standalone message or a verified voice
+transcript. Provide the end time if the start alone is ambiguous. Hermes
+checks the target twice, applies the matching ETag and reads the result back.
+An uncertain result permits readback only. No series master or private event
+title is returned to the chat. The ordinary shared cancellation flow still
+requires confirmation. Keep both stores together for recovery, including
+`reported_busy`, pending removals and their receipts.
+
 ### Scheduled observations
 
 `watchRules` is a private array of `{criteria,rule}` for TVmaze and

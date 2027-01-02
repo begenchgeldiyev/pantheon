@@ -1,3 +1,4 @@
+import {participantLabels} from './availability.ts';
 import {openSync,closeSync,constants,fstatSync,readFileSync,realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
@@ -80,6 +81,7 @@ export class Providers {
     if(secrets.service!==loopback||typeof secrets.ca!=='string'||!secrets.ca.startsWith('-----BEGIN CERTIFICATE-----')||
        typeof secrets.token!=='string'||!/^[a-f0-9]{64}$/.test(secrets.token)||!secrets.voice||
        !secrets.telegram.startsWith(settings.bot+':')||!settings.topics.general||!Object.keys(settings.terms).length)unavailable();
+    participantLabels(settings.participantNames);
     this.settings=settings;this.secrets={...secrets};this.request=request;this.serviceRequest=serviceRequest;
   }
   static load(){

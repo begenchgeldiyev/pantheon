@@ -11,6 +11,8 @@ import hestia_memory as memory
 from hestia_state import open_store
 from hestia_calendar import calendar, event
 import hestia_calendar
+import hestia_availability as availability
+import hestia_state as state
 import hestia_jobs as jobs
 import time
 from hermes_calendar import execute
@@ -140,6 +142,88 @@ class CalendarTest(unittest.TestCase):
 
     def call(self, cmd):
         return calendar(self.db,cmd,self.hermes)
+
+    def admitted(self, message, actor='123'):
+        source=dict(self.origin,message=str(message),actor=actor)
+        admission=dict(v=1,source=source,op='ingress',item='turn',revision=0,args={})
+        with state.write(self.db):
+            hestia_calendar.init(self.db)
+            state.claim_in_transaction(self.db,admission)
+            state.change(self.db,'topics','UPDATE topics SET sequence=?',(message,))
+            state.settle_in_transaction(self.db,admission,state.outcome('ok'))
+        return source
+
+    def removal(self, message, actor='123', start=100):
+        return dict(self.cmd('remove',message,0,start=start,end=None,zone='Asia/Tomsk',allDay=False,
+                             date=int(time.time())),source=self.admitted(message,actor),item='first')
+
+    def test_reported_time_is_speaker_owned_and_blocks_booking(self):
+        now=int(time.time())
+        start=now+7200
+        args=dict(date=now,start=start,end=start+3600,zone='Asia/Tomsk')
+        report=dict(v=1,op='availability.report',item='first',source=self.admitted(40,'456'),revision=0,args=args)
+        saved=availability.apply(self.db,report,now)
+        self.assertEqual(saved['status'],'ok')
+        self.assertEqual(availability.apply(self.db,report,now),saved)
+        clear=dict(report,op='availability.clear',source=self.admitted(41),revision=1,
+                   args=dict(date=now,ref=saved['data']['ref']))
+        self.assertEqual(availability.apply(self.db,clear,now)['status'],'conflict')
+        cmd=self.cmd('busy',42,0,start=start-30,end=start+4000)
+        data=hestia_calendar.availability_for(self.db,cmd,self.hermes)['data']
+        self.assertEqual(data['busy'],[[start,start+3600]])
+        self.assertEqual(data['ownerCalendar'],[])
+        self.assertEqual(data['reported'],[dict(actor='456',start=start,end=start+3600)])
+        create=dict(self.create,args=dict(self.create['args'],start=start,end=start+100))
+        self.assertEqual(self.call(create)['status'],'clarify')
+        self.assertEqual(self.provider.writes,[])
+        self.assertEqual(availability.apply(self.db,dict(clear,source=self.admitted(43,'456')),now)['status'],'ok')
+        self.assertEqual(hestia_calendar.availability_for(self.db,cmd,self.hermes)['data']['busy'],[])
+
+    def test_remove_requires_owner_admission_unique_match_and_current_instruction(self):
+        target=dict(id='private',etag='secret')
+        self.provider.targets=lambda args:[target,target]
+        self.assertEqual(self.call(self.removal(40,'456'))['status'],'denied')
+        self.assertEqual(self.call(self.removal(41)),state.outcome('clarify',reason='ambiguous'))
+        self.provider.targets=lambda args:[target]
+        stale=self.removal(42)
+        self.admitted(43)
+        self.assertEqual(self.call(stale)['status'],'denied')
+        self.assertEqual(self.provider.writes,[])
+
+    def test_private_removal_reconciles_timeout_without_another_delete(self):
+        cmd=self.removal(40)
+        self.provider.targets=lambda args:[dict(id='private',etag='secret')]
+        self.provider.timeout=True
+        self.assertEqual(self.call(cmd)['status'],'unknown')
+        self.provider.targets=self.fail
+        self.assertEqual(self.call(cmd),state.outcome('ok'))
+        self.assertEqual(self.call(cmd),state.outcome('ok'))
+        self.assertEqual(self.provider.writes,['cancel'])
+        self.assertNotIn('secret','\n'.join(self.db.iterdump()))
+        self.assertNotIn('PRIVATE','\n'.join(self.db.iterdump()))
+
+    def test_owner_removal_of_shared_event_advances_its_revision(self):
+        ref=self.call(self.create)['data']['ref']
+        key,etag=self.private.execute('SELECT provider_id,etag FROM owned_events').fetchone()
+        self.provider.targets=lambda args:[dict(id=key,etag=etag)]
+        cmd=self.removal(40,start=300)
+        self.assertEqual(self.call(cmd),state.outcome('ok',ref=ref,revision=2))
+        self.assertTrue(event(self.db,self.scope,ref)['cancelled'])
+        self.assertEqual(self.provider.writes,['create','cancel'])
+
+    def test_expanded_instance_is_selected_without_deleting_its_master(self):
+        item=dict(id='one',recurringEventId='master',etag='version',
+                  start=dict(dateTime='2027-01-03T13:00:00Z'),end=dict(dateTime='2027-01-03T14:00:00Z'))
+        def read(method,path,headers,data):
+            self.assertEqual(method,'GET')
+            self.assertIn('singleEvents=true',path)
+            return dict(items=[item])
+        provider=hermes_calendar.GoogleCalendar('fixture',read)
+        args=dict(start=hermes_calendar._instant(item['start'],None),end=None,zone='UTC',allDay=False)
+        self.assertEqual(provider.targets(args),[dict(id='one',etag='version',marker=None)])
+        item['recurrence']=['RRULE:FREQ=DAILY']
+        with self.assertRaises(ValueError):
+            provider.targets(args)
 
     def test_no_direct_calendar_authority(self):
         for request in [self.create,dict(command=self.create,reconcile=False)]:

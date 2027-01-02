@@ -144,7 +144,7 @@ this can be shorter than the decoder's 900-second maximum.
 
 ### One-time public questions
 
-Only catalogue phrases and bounded public criteria may leave in a query. Review `terms` including combinations
+Ordinary `search` accepts only catalogue phrases and bounded public criteria. Review `terms` including combinations
 for names of participants, private locations, booking references, URLs and personal
 schedules. Criteria are `kind`, one to six
 ordered `subjects` keys and optional `month` (`YYYY-MM`). The one-shot gateway
@@ -155,6 +155,32 @@ on an authorized turn is `Не удалось проверить информа�
 flights the reply explains that prices could not be verified and suggests a
 carrier or fare search site. These fallbacks never trigger a second lookup.
 A revoked turn stays silent.
+
+**Store prices.** For a [basket](adr/0021-store-price-queries.md), use
+`shopping.check` with the shop as written in the current request, a recognized
+city (Tomsk by default) and up to ten distinct products. Resolve ingredients
+and available supplies from the current topic. Keep quantities local in grams,
+millilitres or pieces. Preparing a basket creates no expense, order or watch.
+
+When every label is vetted, Hestia can use its canonical spelling immediately.
+Otherwise she shows each proposed public query before any shopping lookup.
+For example, after a recipe, «Посмотри, можно ли купить в Ярче и сколько выйдет
+по сумме» can produce «цена наличие Ярче Томск рис» and one query per other
+ingredient. The initiator replies «Ищи цены» directly to that Telegram message.
+A bare reply elsewhere cannot approve it. A new message by that participant
+in the topic, an access change, a restart or ten minutes invalidates the draft.
+Review the labels before approving. Text filters alone cannot recognize every
+personal name.
+
+Stage the matching Hestia plugin and Zeus research helper together. Each item
+uses a separate isolated lookup within a 90-second basket deadline. Zeus must
+cite a passage from an opened page. The plugin checks the shop, city, product,
+pack size and rouble price before computing package counts and portion costs.
+A listed price alone says nothing about stock. Missing quantities count as
+one pack for the basket only. Incompatible units and unverified offers stay
+outside the totals. A shop that requires an app, a login or a specific address
+may provide no usable public prices. Exercise the full exchange offline with
+`bun test plugins/pantheon-hestia/shopping.test.ts`.
 
 **Film recommendations.** For «Подбери что посмотреть завтра вечером», give
 several titles with a short reason for each before asking about tastes. On

@@ -2621,6 +2621,87 @@ class CalendarTest(unittest.TestCase):
             self.assertNotIn('fields', unrelated)
         self.assertEqual(self.reply(reply, 'advance', events=self.events)['write'], self.first)
 
+    def test_external_update_rechecks_both_views_of_pending_conflicts(self):
+        call = dict(self.call, etag='c1')
+        earlier = dict(call, **self.window('12:35', '14:00'), etag='c2')
+        later = dict(call, **self.window('14:00', '15:00'))
+        for case, supplied, valid in (
+                ('moved', earlier, False), ('gone', later, False), ('etag', dict(call, etag='c2'), False),
+                ('cancelled', dict(id=call['id'], status='cancelled'), False),
+                ('unlisted', dict(earlier, id='extra'), False), ('same', call, True),
+                ('unrelated', dict(later, id='extra'), True), ('obsolete', earlier, True)):
+            with self.subTest(case=case):
+                self.db = self.root / f'views-{case}.sqlite'
+                self.events = [call]
+                self.anchor = dict(self.first, related=self.first, telegram=self.peer)
+                plan = self.run_item('stage', telegram=self.peer, operation='create', summary='Обед',
+                                     events=self.events, **self.window('12:30', '13:10'))
+                reply = self.plan_reply(plan)
+                observed = self.run_item('stage', telegram=self.peer, **self.latest, related=self.first,
+                                         revision=0 if case == 'obsolete' else plan['revision'], operation='update',
+                                         event=supplied, events=self.events, ambiguous=case != 'cancelled',
+                                         **self.window('16:00', '17:00'))
+                self.assertNotIn('fields', observed)
+                self.assertEqual('fields' in self.reply(reply, 'advance', events=self.events), valid)
+                self.assertNotIn('fields', self.reply(reply, 'advance', events=self.events))
+
+    def test_dependent_single_checks_restage_evidence_without_becoming_a_group(self):
+        for case in ('new', 'restored', 'unchanged', 'obsolete', 'link', 'legacy'):
+            with self.subTest(case=case):
+                self.db = self.root / f'dependent-observation-{case}.sqlite'
+                move = self.prepare(telegram=self.peer, event=self.reading, minutes=60)
+                moved = dict(self.reading, **move['fields'])
+                self.run_item('resolve', telegram=self.peer, event=moved)
+                proposal = self.prepare_mail(telegram=self.peer, ask=True, conflicts=[])
+                self.assertEqual(self.bind(proposal, item='mail'), {'status': 'bound'})
+                reply = dict(self.peer, replyTo='20', question=proposal['question'])
+                if case == 'legacy':
+                    with closing(sqlite3.connect(self.db)) as db, db:
+                        db.execute("UPDATE operations SET plan=json_remove(plan,'$.dependsOn') WHERE item='mail'")
+                args = dict(telegram=self.peer, item='mail', operation='create', summary='Разбор почты',
+                            **self.window('15:00', '16:00'))
+                events = [self.reading] if case == 'restored' else [moved]
+                if case not in ('unchanged', 'restored'):
+                    events.append(dict(self.call, **self.window('15:45', '16:00')))
+                if case == 'obsolete':
+                    args['revision'] = 1
+                if case == 'link':
+                    args.update(self.latest, related=dict(self.first, item='mail'), revision=0)
+                observed = self.run_item('stage', **args, events=events)
+                self.assertNotIn('fields', observed)
+                self.assertNotIn('revision', observed)
+                self.assertEqual('fields' in self.reply(reply, conflicts=[]), case in ('unchanged', 'obsolete'))
+                self.assertNotIn('fields', self.reply(reply, conflicts=[]))
+                self.assertEqual(self.run_item('status', telegram=self.peer)['status'], 'verified')
+
+    def test_unlisted_pending_move_blocks_single_update_only_until_reconciled(self):
+        meal = dict(self.book, summary='Обед', **self.window('12:30', '13:00'))
+        call = dict(self.call, **self.window('15:00', '15:25'))
+        for case in ('rejected', 'verified', 'boundary', 'leaving'):
+            with self.subTest(case=case):
+                self.db = self.root / f'incoming-{case}.sqlite'
+                args = dict(telegram=self.peer, operation='update', event=meal, ask=True, conflicts=[],
+                            scheduleHint=dict(title='обед', end='13:10'), **self.window('12:30', '13:10'))
+                asked = self.run_item('prepare', **args)
+                self.assertEqual(self.bind(asked), {'status': 'bound'})
+                reply = dict(self.peer, replyTo='20', question=asked['question'])
+                ref = dict(telegram=self.peer, **self.latest)
+                start = '13:10' if case == 'boundary' else '13:05'
+                source = dict(call, **self.window('13:05', '13:30')) if case == 'leaving' else call
+                window = self.window('15:00', '15:25') if case == 'leaving' else self.window(start, '13:30')
+                move = self.run_item('prepare', **ref, operation='update', event=source, **window)
+                pending = self.run_item('resolve', **ref, error='timeout')
+                self.assertEqual(pending['lookup'], {'eventId': call['id']})
+                first = self.reply(reply, event=meal, conflicts=[])
+                self.assertEqual('fields' in first, case == 'boundary')
+                self.assertEqual(self.run_item('status', **ref), pending)
+                outcome = (dict(event=dict(call, **move['fields'])) if case in ('verified', 'leaving')
+                           else dict(rejected=True))
+                self.run_item('resolve', **ref, **outcome)
+                second = self.reply(reply, event=meal, conflicts=[])
+                self.assertEqual('fields' in second, case in ('rejected', 'leaving'))
+                self.assertNotIn('fields', self.reply(reply, event=meal, conflicts=[]))
+
     def test_conflict_drift_during_unknown_revokes_consent_but_keeps_reply_readback(self):
         call = dict(self.call, etag='v1')
         reply = self.plan_reply(self.telegram_plan(call))
@@ -3140,6 +3221,11 @@ class CalendarTest(unittest.TestCase):
                                          event=dict(self.reading, id='two'), **key)
                     self.assertEqual(other['status'], 'ready')
                     self.assertEqual(self.reply(a, 'resolve', rejected=True, **key)['status'], 'failed')
+                    if second == 'update':
+                        # The distinct event targets the same destination.
+                        self.assertNotIn('fields', self.reply(b, event=self.reading, conflicts=[], **key))
+                        self.assertEqual(self.run_item('resolve', request='4', at=103, telegram=self.peer,
+                                                       rejected=True, **key)['status'], 'failed')
                     self.assertEqual(self.reply(b, event=self.reading, conflicts=[], **key)['status'], 'ready')
 
     def test_concurrent_replies_to_different_questions_grant_only_one_change_per_event(self):

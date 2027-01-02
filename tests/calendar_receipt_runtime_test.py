@@ -454,6 +454,71 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertNotIn('fields', self.call(55, **answer))
         self.assertEqual(self.call(51, body=body, item='move', action='status'), verified)
 
+    def test_restaging_a_dependent_lunch_rechecks_the_freed_slot(self):
+        body = 'Перенеси «Чтение» на 14:00 и добавь «Обед» в 12:00'
+        book = dict(id='book', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        call = dict(id='call', summary='Звонок', start='2026-12-24T12:45:00+07:00', end=book['end'])
+        for index, case in enumerate(('new-call', 'restored', 'unchanged')):
+            with self.subTest(case=case):
+                request = 111 + 2 * index
+                source = dict(body=body, calendar=case, item='move')
+                move = self.call(request, **source, action='prepare', operation='update', event=book,
+                                 change='move', minutes=120)
+                moved = {**book, **move['fields']}
+                checked = self.call(request, **source, action='resolve', event=moved)
+                self.assertEqual(checked['status'], 'verified')
+                meal = dict(source, item='meal', operation='create', summary='Обед',
+                            start=book['start'], end=book['end'])
+                asked = self.call(request, **meal, action='prepare', dependsOn='move', ask=True, conflicts=[])
+                self.assertEqual(asked['questionStatus'], 'accepted')
+                events = [book] if case == 'restored' else [moved]
+                if case == 'new-call':
+                    events.append(call)
+                self.assertNotIn('fields', self.call(request, **meal, action='stage', events=events))
+                answer = dict(calendar=case, body='Да', reply=asked['question'], action='confirm', conflicts=[])
+                result = self.call(request + 1, **answer)
+                self.assertEqual('fields' in result, case == 'unchanged')
+                self.assertNotIn('fields', self.call(request + 1, **answer))
+                self.assertEqual(self.call(request, **source, action='status'), checked)
+
+    def test_lunch_update_checks_an_incoming_move_even_with_no_listed_conflicts(self):
+        meal = dict(id='meal', summary='Обед', start='2026-12-24T12:30:00+07:00', end='2026-12-24T13:00:00+07:00')
+        call = dict(id='call', summary='Звонок', start='2026-12-24T15:00:00+07:00', end='2026-12-24T15:25:00+07:00')
+        for index, case in enumerate(('timeout', 'direct', 'touching', 'rejected')):
+            with self.subTest(case=case):
+                request = 51 + 3 * index
+                source = dict(calendar=case, body='обед до 1310', item='extend')
+                update = dict(source, operation='update', event=meal, start=meal['start'],
+                              end='2026-12-24T13:10:00+07:00')
+                if case == 'direct':
+                    plan = self.call(request, **update, action='stage', events=[meal])
+                    answer = dict(source, action='advance', related=dict(request=str(request), item='extend'),
+                                  revision=plan['revision'], events=[meal])
+                else:
+                    asked = self.call(request, **update, action='prepare', ask=True, conflicts=[])
+                    self.assertEqual(asked['questionStatus'], 'accepted')
+                    answer = dict(calendar=case, body='Да', reply=asked['question'], action='confirm',
+                                  event=meal, conflicts=[])
+                start = '13:10' if case == 'touching' else '13:05'
+                phone = dict(calendar=case, body=f'Перенеси «Звонок» на {start}', item='phone')
+                move = self.call(request + 1, **phone, action='prepare', operation='update', event=call,
+                                 start=f'2026-12-24T{start}:00+07:00', end='2026-12-24T13:30:00+07:00')
+                self.assertEqual(move['status'], 'ready')
+                evidence = dict(rejected=True) if case == 'rejected' else dict(error='timeout')
+                pending = self.call(request + 1, **phone, action='resolve', **evidence)
+                self.assertEqual(pending['status'], 'failed' if case == 'rejected' else 'unknown')
+                if case != 'rejected':
+                    self.assertEqual(pending['lookup'], {'eventId': call['id']})
+                turn = request if case == 'direct' else request + 2
+                result = self.call(turn, **answer)
+                self.assertEqual('fields' in result, case in ('touching', 'rejected'))
+                self.assertNotIn('fields', self.call(turn, **answer))
+                self.assertEqual(self.call(request + 1, **phone, action='status'), pending)
+                if case == 'timeout':
+                    self.assertEqual(self.call(request + 1, **phone, action='resolve', rejected=True)['status'], 'failed')
+                    self.assertEqual(self.call(turn, **answer)['fields']['eventId'], meal['id'])
+                    self.assertNotIn('fields', self.call(turn, **answer))
+
     def test_dependent_reply_cannot_reuse_a_slot_after_a_separate_return_move(self):
         body = 'Перенеси «Чтение» на 16:00 и добавь «Обед» в 15:00'
         for request, state in [(1, 'unknown'), (4, 'verified')]:
@@ -748,7 +813,8 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertNotIn('fields', delayed)
 
     def test_lunch_reply_rechecks_verified_and_restaged_call_changes(self):
-        for index, case in enumerate(('verified', 'rejected', 'restaged', 'unchanged')):
+        cases = ('verified', 'rejected', 'restaged', 'unchanged', 'related', 'cancelled', 'obsolete', 'unrelated')
+        for index, case in enumerate(cases):
             with self.subTest(case=case):
                 request = 52 + 4 * index
                 call = dict(id=f'call-{index}', summary='Звонок', etag='c1',
@@ -763,13 +829,27 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                 self.assertEqual(asked['questionStatus'], 'accepted')
                 if case in ('verified', 'rejected'):
                     self.move_call_earlier(request + 2, call, rejected=case == 'rejected', calendar=case)
-                else:
+                elif case in ('restaged', 'unchanged'):
                     earlier = dict(call, start='2026-12-24T12:40:00+07:00', etag='c2')
                     repeated = self.call(request, **stage, events=[earlier if case == 'restaged' else call])
                     self.assertNotIn('fields', repeated)
                     self.assertNotIn('question', repeated)
+                else:
+                    # The individual read is newer than the list used to ask the question.
+                    event = dict(call, start='2026-12-24T12:35:00+07:00', etag='c2')
+                    if case == 'cancelled':
+                        event = dict(call, status='cancelled')
+                    if case == 'unrelated':
+                        event = dict(call, id='other', start='2026-12-24T13:30:00+07:00')
+                    observed = self.call(request + 2, calendar=case, body='Перенеси «Звонок» на 15:00', item='phone',
+                                         action='stage', operation='update', event=event, events=[call],
+                                         start='2026-12-24T15:00:00+07:00', end='2026-12-24T16:00:00+07:00',
+                                         ambiguous=case != 'cancelled',
+                                         related=dict(request=str(request), item='meal'),
+                                         revision=0 if case == 'obsolete' else plan['revision'])
+                    self.assertNotIn('fields', observed)
                 self.assert_lunch_permission(request, asked['question'], [call], calendar=case,
-                                             allowed=case in ('rejected', 'unchanged'))
+                                             allowed=case in ('rejected', 'unchanged', 'obsolete', 'unrelated'))
 
     def test_lunch_reply_rechecks_evidence_after_reading_settles(self):
         half = '2026-12-24T12:30:00+07:00'

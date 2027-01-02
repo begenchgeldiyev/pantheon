@@ -753,6 +753,7 @@ class Group:
     approved: bool = False
     id: int | None = None
     single_conflicts: list | None = None
+    dependent_single: bool = False
 
     def expired(self, now):
         return any(not 0 <= now - m.touched < TTL for m in self.members)
@@ -907,11 +908,11 @@ def current_target(db, member, event, window):
             and plan_marker(plan) == private_properties(event).get('pantheonRequest'))
 
 
-def external_evidence_current(db, members, busy, *, single=False):
+def external_evidence_error(db, members, busy):
     """A delayed snapshot must account for later moves into or out of a pending interval."""
     pending = [m for m in members if m.status == 'staged']
     if not pending:
-        return True
+        return None
     oldest = min(observation_order(m.plan) for m in pending)
     rows = db.execute("""SELECT status, plan FROM operations WHERE owner=? AND calendar=?
                          AND (status='unknown' OR (status='verified'
@@ -935,22 +936,20 @@ def external_evidence_current(db, members, busy, *, single=False):
             previous.append(plan)
         event, observed = busy.get(target, (None, None))
         result = plan['fields'] if plan['operation'] != 'delete' else None
+        # Until readback either interval can be occupied, even when neither
+        # appears in the supplied calendar evidence.
         original = plan.get('original') if status == 'unknown' else None
-        if single and status == 'unknown' and not event:
-            # A single Reply lists conflicts only. An incoming move can
-            # occupy a proposed create even while absent from that list.
-            if plan['operation'] != 'update' or pending[0].plan['operation'] != 'create':
-                continue
-            original = None
         if not any((status == 'unknown' or plan.get('verifiedOrder', 0) > observation_order(m.plan))
                    and any(window and overlap(m.fields, window) for window in (observed, result, original))
                    for m in pending):
             continue
         if event and not compatible_occurrence(plan, event.get('recurringEventId'), original_start(event)):
             continue
-        if status == 'unknown' or not matches_verified(plan, event):
-            return False
-    return True
+        if status == 'unknown':
+            return 'unknown'
+        if not matches_verified(plan, event):
+            return 'stale'
+    return None
 
 
 def snapshot_conflicts(db, members, item):
@@ -998,12 +997,27 @@ def compare_snapshot(db, members, events, supplied):
                 if supplied and supplied.get('id') == target and (supplied.get('status') == 'cancelled'
                         or not current_target(db, m, supplied, interval(supplied))):
                     return None
+            if supplied and supplied.get('id') == target:
+                supplied = None  # This is a member, not an external conflict.
         final.append((m.ref, interval(m.fields)))
 
-    if not external_evidence_current(db, members, busy):
+    if external_evidence_error(db, members, busy):
         return None
     conflicts = []
     telegram = any(m.plan.get('telegramAccount') for m in members)
+    if supplied:
+        # Either read can introduce or remove an overlap. Compare only the
+        # evidence that still matters to a pending member's consent.
+        def relevant(event):
+            if event and event.get('status') != 'cancelled':
+                window = interval(event)
+                if any(m.status in ('staged', 'unknown') and overlap(m.fields, window) for m in members):
+                    return event_evidence(event) if telegram else window
+            return None
+
+        listed, _ = busy.get(supplied.get('id'), (None, None))
+        if relevant(supplied) != relevant(listed):
+            return None
     external = [([key, event_evidence(event) if telegram else window], window)
                 for key, (event, window) in sorted(busy.items())
                 if any(overlap(window, proposed) for _, proposed in final)]
@@ -1014,7 +1028,7 @@ def compare_snapshot(db, members, events, supplied):
     return json.dumps(conflicts)
 
 
-def find_group(db, key, *, inspect=False):
+def find_group(db, key, *, inspect=False, observing=False):
     link = db.execute(f'SELECT group_id, position FROM calendar_links WHERE {KEY}', key).fetchone()
     if link and link[1] is None and not inspect:
         return None, None
@@ -1042,8 +1056,10 @@ def find_group(db, key, *, inspect=False):
     if account:
         plan['telegramAccount'] = account
     single_conflicts = None
+    dependent = False
     if status == 'confirm':
-        if any(proposal_dependencies(db, key, plan)) or (snapshot and revision != plan.get('revision', 0)):
+        dependent = any(proposal_dependencies(db, key, plan))
+        if (dependent and not (observing and snapshot)) or (snapshot and revision != plan.get('revision', 0)):
             return None, None
         if snapshot:
             shown = json.loads(snapshot)
@@ -1051,7 +1067,8 @@ def find_group(db, key, *, inspect=False):
             if plan['operation'] == 'update':
                 plan['sourceEvidence'] = shown['event']
         status, plan['ask'] = 'staged', True
-    return Group([Member(key, status, plan, touched)], plan.get('revision', 0), single_conflicts=single_conflicts), 0
+    return Group([Member(key, status, plan, touched)], plan.get('revision', 0),
+                 single_conflicts=single_conflicts, dependent_single=dependent), 0
 
 
 def linked_request(db, key, item, now, existing):
@@ -1060,7 +1077,7 @@ def linked_request(db, key, item, now, existing):
     if action == 'stage' and existing:
         if existing[3] != account or json.loads(existing[1]).get('photoReceipt'):
             return {'ask': 'target'}
-        group, pos = find_group(db, key)
+        group, pos = find_group(db, key, observing=True)
         # A replay cannot replace the receipt or issue a write. It can still
         # bring fresh evidence for the current plan, including its first stage.
         if (group and 'events' in item and not group.expired(now)
@@ -1077,7 +1094,7 @@ def linked_request(db, key, item, now, existing):
                 same_hint = matches_schedule(item, plan)
             if current and same_hint and group.checked_snapshot(db, item, now) is None:
                 return group.stale_target(db, now)
-        return group.response(now) if group else {'status': existing[0]}
+        return group.response(now) if group and not group.dependent_single else {'status': existing[0]}
     if ('related' in item and 'replaces' in item) or 'dependsOn' in item:
         return UNKNOWN
     replacing = 'replaces' in item
@@ -1090,7 +1107,7 @@ def linked_request(db, key, item, now, existing):
         if not isinstance(ref, dict) or set(ref) != {'request', 'item'} or replacing and action != 'stage':
             return UNKNOWN
         target = (*key[:2], identifier(ref['request']), identifier(ref['item']))
-        group, pos = find_group(db, target, inspect=action == 'inspect')
+        group, pos = find_group(db, target, inspect=action == 'inspect', observing=action == 'stage')
         if group and (account or action not in ('inspect', 'settle')) and any(
                 m.plan.get('telegramAccount') != account for m in group.members):
             return {'ask': 'target'}
@@ -1101,6 +1118,12 @@ def linked_request(db, key, item, now, existing):
             return UNKNOWN
         member = group.members[pos]
         revision_matches = type(item.get('revision')) is int and item['revision'] == group.revision
+        if group.dependent_single:
+            # A dependent single keeps its original confirmation path. Even
+            # a refused link can expose a change to the displayed conflicts.
+            if revision_matches and not group.expired(now) and group.checked_snapshot(db, item, now) is None:
+                return group.stale_target(db, now)
+            return UNKNOWN
         if action == 'inspect' or (replacing and member.status == 'unknown'
                                    and (not revision_matches or group.expired(now))):
             return group.response(now)
@@ -1649,7 +1672,10 @@ def handle_operation(db, key, item, now):
                 return blocked
             if reply and plan['operation'] != 'delete':
                 busy = {event['id']: (event, interval(event)) for event in item['conflicts']}
-                if not external_evidence_current(db, [Member(key, 'staged', plan, touched)], busy, single=True):
+                error = external_evidence_error(db, [Member(key, 'staged', plan, touched)], busy)
+                if error == 'unknown':
+                    return UNKNOWN  # Wait for reconciliation before consuming the question.
+                if error:
                     db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
                     return {'ask': 'confirmation'}
             if (('originalChoice' in plan and event_choice(db, scope, plan) != plan['originalChoice'])

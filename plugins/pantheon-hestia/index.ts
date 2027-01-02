@@ -25,17 +25,20 @@ const boundary='/opt/pantheon/runtime/node/lib/node_modules/openclaw/dist/panthe
 const seconds=()=>Math.floor(Date.now()/1000);
 type Context={runId?:string;sessionKey?:string;agentId?:string};
 type Message=Record<string,any>;
-type Entry={turn:TrustedTurn;msg:Message;research?:Research};
+type IssueRequest=(current:()=>Promise<boolean>,signal:AbortSignal)=>Promise<
+  {status:'created';number:number;url:string}|{status:'unknown'|'rejected'|'denied'|'clarify'|'unavailable'}>;
+type Entry={turn:TrustedTurn;msg:Message;research?:Research;issue?:IssueRequest};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
   lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;photoOnly?:{subjects?:string[]};
-  photoQuestionPending?:boolean;timedOut?:boolean;ending?:boolean;tripResult?:string};
+  issueReply?:string;photoQuestionPending?:boolean;timedOut?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
-const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest','shopping.list'];
+const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest','shopping.list','issue.request'];
 export const guidance=`Действуй только в текущей теме. Время — секунды Unix. Местное время переводи через clock {local:YYYY-MM-DDTHH:mm:ss,zone:Asia/Tomsk или зона места}.
 В подсказках приводи примеры просьб на обычном языке. Не предлагай команды со слешем и не называй их обычными сообщениями.
+issue.request {} — попроси Зевса создать GitHub Issue в Pantheon только по прямой команде владельца «Заведи issue» с описанием задачи. Ответ с результатом добавится автоматически. При denied объясни ограничение. Никогда не повторяй запрос.
 Вызывай hestia с op и args. При изменении укажи ref и revision из результата. context {} — общие факты.
 calendar.list, budget.list и watch.list {offset?:число} — общие записи, next — следующая страница. Для подтверждения повтори точные op и args из proposal.
 memory.add {subject: ID участника или both,kind: preference/date/place/film/plan/expense/joke,value}, correct {ref,revision,value}, forget {ref,revision}.
@@ -405,14 +408,14 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   function queue(entries:Entry[]){
     const task=launch(entries);pending.add(task);void task.finally(()=>pending.delete(task));
   }
-  async function ingress(account:string,update:Record<string,unknown>,research?:Research){
+  async function ingress(account:string,update:Record<string,unknown>,research?:Research,issue?:IssueRequest){
     try {
       if(stopped)return false;
       const turn=await bridge.admit(account,update,numberedChoice);
       if(!turn||stopped)return false;
       const msg=structuredClone(update.message as Message);
       if(!msg.text&&!upload(msg)){bridge.close(turn);return false}
-      const entry={turn,msg,research};
+      const entry={turn,msg,research,issue};
       if(msg.media_group_id && upload(msg)){
         const key=JSON.stringify([turn.sessionKey,turn.origin.actor,turn.origin.epoch,msg.media_group_id]);
         const album=albums.get(key);
@@ -474,7 +477,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       if(keys.length!==expected.length||expected.some((key,i)=>keys[i]!==key))return denied;
     }
     if(op==='photo'&&!requests||(op==='search'||op==='reaction')&&run.photoOnly||!await bridge.current(turn,run.entry.research)||
-        find(ctx)!==run||run.lookup||run.evidence||run.failed||run.photos)return denied;
+        find(ctx)!==run||run.lookup||run.issueReply||run.evidence||run.failed||run.photos)return denied;
     if(!bridge.allowed(turn,op))return denied;
     if(op==='reaction'){
       // The model may resolve a free-form choice later in this turn. Leave
@@ -487,6 +490,27 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       return result;
     }
     void run.status.setTool();
+    if(op==='issue.request'){
+      const issue=run.entry.issue;
+      if(!issue||turn.origin.actor!==settings.pair[0]||Object.keys(args).length)return denied;
+      const lookup=run.lookup=new AbortController();
+      const current=async()=>!lookup.signal.aborted&&await bridge.current(turn,run.entry.research)&&find(ctx)===run;
+      try{
+        const result=await issue(current,lookup.signal);
+        if(!await current()||result.status==='denied')return denied;
+        if(result.status==='created'){
+          run.issueReply='Зевс создал Issue #'+result.number+'\n'+result.url;
+          return {status:'ok',data:{number:result.number,url:result.url}};
+        }
+        if(result.status==='clarify'){
+          run.issueReply='Повтори «Заведи issue» и опиши в том же сообщении, что нужно изменить, без личных данных.';
+          return {status:'clarify',data:{}};
+        }
+        run.issueReply=result.status==='unknown'?'Не удалось проверить, создана ли Issue. Проверь GitHub перед повтором.':
+          result.status==='rejected'?'GitHub отклонил создание Issue.':'Сейчас не удалось создать Issue через Зевса.';
+        return {status:result.status==='unknown'?'unknown':'failed',data:{}};
+      }finally{delete run.lookup}
+    }
     if(op==='shopping.list')return shoppingList(args);
     if(requests){
       if(Object.hasOwn(args,'subjects'))run.photoOnly??={};
@@ -561,6 +585,11 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     let outcome=aborted||event.pantheonInterrupted||run.timedOut?'cancelled':run.failed||!event.success?'failed':'done';
     try {
       if(!run.ready||run.lookup||!await bridge.current(turn,run.entry.research)||find(ctx)!==run)return;
+      if(run.issueReply){
+        const receipt=await deliver(turn.origin,[{kind:'text',text:run.issueReply}],runDelivery(ctx,run));
+        if(receipt.status==='failed')outcome='failed';
+        return;
+      }
       const calendar=bridge.calendarReply(turn);
       if(calendar!==undefined){
         if(calendar){

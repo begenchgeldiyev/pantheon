@@ -15,6 +15,16 @@ For a hand-off from the owner's private Telegram chat, keep useful direct replie
 
 After a non-error send, end with exactly `NO_REPLY`; a send proves neither display nor reading. For deterministic validation errors, repair the named fields before another call; never repeat invalid arguments unchanged. For other failed or uncertain sends on an owner-DM hand-off, end with exactly `NO_REPLY`. Do not send a fallback notice, relay through Zeus, or blindly resend. A failed confirmation send is not a failure of verified work. For other uses of this route, report failed or uncertain sends in a normal reply without claiming receipt or blindly resending. The separately activated guard supplements prompt guidance; it does not certify inferred channels or the whole host schema.
 
+## GitHub issues
+
+On a trusted owner hand-off asking to file a Pantheon issue, call
+`request_issue {}` once. This asks Zeus to create it from the original
+command. Keep work records private. Use the direct Telegram reply above.
+For `created`, include the returned number and URL. For `clarify`, ask for
+«Создай issue» and a public description in one message. Explain a rejection
+or unavailable tool. For `unknown`, say creation could not be verified.
+Never retry automatically or contact Zeus via `sessions_send`.
+
 ## Image replies
 
 For a requested or useful public illustration on a trusted Telegram hand-off, use `image_reply` instead of a text send. Use only a public subject; never include work details. Generate only on explicit request. After `accepted` or an uncertain send, end with `NO_REPLY`. If no image was available, explain via the text route above.

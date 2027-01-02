@@ -38,6 +38,11 @@ disconnected rehearsal, private prerequisites and single release gate before use
 See [Owner dialogue](docs/dialogue.md) for staged reply recovery, calendar follow-ups,
 `Лимиты`, opt-in note collection, photo fallback and rollback.
 
+With [GitHub issues through Zeus](docs/dialogue.md#github-issues-through-zeus)
+configured, the owner can tell any active agent «Заведи issue, чтобы можно
+было исправить плательщика после покупки». The requesting agent returns the
+link in the same conversation.
+
 ## History
 
 Until October 2026 this repository was also a Bun service (grammY bot) in front

@@ -51,7 +51,7 @@ case "$MODE" in
   dialogue)
     [ "$#" -eq 2 ] || usage
     EXEC=(bin/pantheon-calendar)
-    MODULES=(__init__.py calendar_context.py)
+    MODULES=(__init__.py calendar_context.py calendar_schedule.py calendar_series.py)
     ;;
   dialogue-plugin)
     [ "$#" -eq 2 ] || usage

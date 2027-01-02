@@ -20,7 +20,8 @@ with tempfile.TemporaryDirectory(prefix='pantheon-install-', dir=os.environ.get(
     files += ['plugins/pantheon-message-guard/'+n for n in ['index.ts', 'validator.ts', 'package.json', 'openclaw.plugin.json', 'README.md']]
     files += ['bin/pantheon_ops/portfolio.py', 'server/pantheon-portfolio.service']
     files += ['plugins/pantheon-portfolio/'+n for n in ['index.ts','queries.ts','package.json','openclaw.plugin.json']]
-    files += ['bin/pantheon-calendar', 'bin/pantheon_ops/calendar_context.py']
+    files += ['bin/pantheon-calendar', 'bin/pantheon_ops/calendar_context.py',
+              'bin/pantheon_ops/calendar_schedule.py', 'bin/pantheon_ops/calendar_series.py']
     dialogue_files = ['index.ts','notes.ts','controls.ts','limits.ts','voice.ts','timer.ts','tasks.ts','package.json','openclaw.plugin.json']
     files += ['plugins/pantheon-dialogue/'+n for n in dialogue_files]
     for name in files:
@@ -48,6 +49,8 @@ with tempfile.TemporaryDirectory(prefix='pantheon-install-', dir=os.environ.get(
     assert not (root/'missing-bin').exists() and not (root/'missing-units').exists()
     missing.write_bytes(saved)
     for mode, name in [('laptop','laptop/seneca-standup.timer'), ('plugin','plugins/pantheon-message-guard/openclaw.plugin.json'),
+                       ('dialogue','bin/pantheon_ops/calendar_schedule.py'),
+                       ('dialogue','bin/pantheon_ops/calendar_series.py'),
                        ('dialogue-plugin','plugins/pantheon-dialogue/voice.ts'),
                        ('dialogue-plugin','plugins/pantheon-dialogue/limits.ts'),
                        ('dialogue-plugin','plugins/pantheon-dialogue/timer.ts'),
@@ -119,11 +122,25 @@ print(json.dumps(value))
     assert sorted(p.name for p in private_plugin.iterdir()) == ['index.ts','openclaw.plugin.json','package.json','queries.ts']
     dialogue = root/'dialogue'
     install('dialogue', dialogue)
-    assert sorted(p.name for p in (dialogue/'pantheon_ops').iterdir()) == ['__init__.py', 'calendar_context.py']
-    result = subprocess.run([dialogue/'pantheon-calendar', '--state-dir', root/'calendar'], env=env,
-                            text=True, capture_output=True, check=True, timeout=5,
-                            input=json.dumps(dict(action='context', owner='123', calendar='primary')))
-    assert json.loads(result.stdout) == {'ask': 'target'}
+    assert sorted(p.name for p in (dialogue/'pantheon_ops').iterdir()) == [
+        '__init__.py', 'calendar_context.py', 'calendar_schedule.py', 'calendar_series.py']
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o644 for p in (dialogue/'pantheon_ops').iterdir())
+    def calendar(**args):
+        result = subprocess.run([dialogue/'pantheon-calendar', '--state-dir', root/'calendar'], env=env,
+                                cwd=root, text=True, capture_output=True, check=True, timeout=5,
+                                input=json.dumps(dict(owner='123', calendar='primary', **args)))
+        return json.loads(result.stdout)
+    assert calendar(action='context') == {'ask': 'target'}
+    # Exercise the installed series planner with synthetic evidence, stopping at preview.
+    preview = calendar(action='schedule', request='m38', summary='Call', timeZone='Asia/Tomsk',
+                       startDate='2027-03-01', through='2027-03-31',
+                       rules=[dict(item='mon', days=['MO'], start='11:00', end='11:30'),
+                              dict(item='rest', days=['TU','WE','TH','FR'], start='11:15', end='11:30')],
+                       years={'2027': dict(verified=True, source='Russian fixture', daysOff=['2027-03-08'], workingDays=[])})
+    assert preview['status'] == 'confirm', preview
+    rules = {rule['item']: rule for rule in preview['preview']['rules']}
+    assert set(rules) == {'mon', 'rest'} and rules['mon']['skipped'] == ['2027-03-08']
+    assert len({rule['receiptRef'] for rule in rules.values()}) == 2
     install('dialogue-plugin', root/'dialogue-plugin')
     assert sorted(p.name for p in (root/'dialogue-plugin').iterdir()) == sorted(dialogue_files)
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o644 for p in (root/'dialogue-plugin').iterdir())

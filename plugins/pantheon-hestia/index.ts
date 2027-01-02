@@ -15,6 +15,7 @@ import {priceOffer} from './offers.ts';
 import {acknowledgement} from './availability.ts';
 import {flightReply} from './flights.ts';
 import {shoppingList} from './context.ts';
+import {StoreChecks,prepareBasket,preview,checkPrices,clarifyBasket,missedBasket,type Basket} from './shopping.ts';
 import {formatLimits,isLimitsQuestion,limitsUnavailable,readLimits} from './limits.ts';
 import {FilmDialogues,filmReply,type Selection} from './films.ts';
 
@@ -29,15 +30,16 @@ type Context={runId?:string;sessionKey?:string;agentId?:string};
 type Message=Record<string,any>;
 type IssueRequest=(current:()=>Promise<boolean>,signal:AbortSignal)=>Promise<
   {status:'created';number:number;url:string}|{status:'unknown'|'rejected'|'denied'|'clarify'|'unavailable'}>;
-type Entry={turn:TrustedTurn;msg:Message;research?:Research;issue?:IssueRequest};
+type StoreTurn=ReturnType<StoreChecks['begin']>;
+type Entry={store:StoreTurn;turn:TrustedTurn;msg:Message;research?:Research;issue?:IssueRequest};
 type Status={setQueued():Promise<void>;setThinking():Promise<void>;setTool():Promise<void>;idle():Promise<void>;finish(outcome:string):Promise<void>};
 type Run={entry:Entry;media?:MediaContext;timer:ReturnType<typeof setTimeout>;ready:boolean;status:Status;
   films?:Selection;lookup?:AbortController;evidence?:Evidence;failed?:string;photos?:Photo[];photoNote?:string;photoOnly?:{subjects?:string[]};
-  issueReply?:string;photoQuestionPending?:boolean;timedOut?:boolean;ending?:boolean;tripResult?:string};
+  basket?:Basket;basketQuestion?:string;issueReply?:string;finishing?:boolean;photoQuestionPending?:boolean;timedOut?:boolean;ending?:boolean;tripResult?:string};
 type Agent={run:(params:{sessionKey:string;message:string;idempotencyKey:string;deliver:false;extraSystemPrompt:string})=>
   Promise<{sessionKey?:string;runId:string}>};
 const denied:Result={status:'denied',data:{}};
-const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest','shopping.list','issue.request'];
+const ops=[...operations,'calendar.create','calendar.move','calendar.cancel','search','photo','reaction','suggest','shopping.list','shopping.check','issue.request'];
 export const guidance=`Действуй только в текущей теме. Время — секунды Unix. Местное время переводи через clock {local:YYYY-MM-DDTHH:mm:ss,zone:Asia/Tomsk или зона места}.
 В подсказках приводи примеры просьб на обычном языке. Не предлагай команды со слешем и не называй их обычными сообщениями.
 issue.request {} — попроси Зевса создать GitHub Issue в Pantheon только по прямой команде владельца «Заведи issue» с описанием задачи. Ответ с результатом добавится автоматически. При denied объясни ограничение. Никогда не повторяй запрос.
@@ -52,6 +54,8 @@ busy — объединение для поиска окон. Для альте�
 reminder.create {at,text}, list {}, change {ref,revision,at,text}, cancel {ref,revision}, rules {ref,revision,offsets:секунды до события[]}. Не ставь напоминание по брони до подтверждения.
 По просьбе любого участника о списке покупок к выбранному ужину вызови shopping.list {ingredients:[{name,quantity?:строка,optional?:boolean}],updates?:[{name,quantity?,replaceWith?,covered?,conflict?}]}. Каждый раз бери рецепт этого ужина и уточнения обоих из переписки в текущей теме. Не переноси прошлые блюда и запасы. Объедини одинаковые продукты. После «возьми только» оставь лишь указанные продукты. Пересчитай известные количества на согласованные порции. Сохрани «маленькая упаковка», неизвестный вес не придумывай.
 В updates по порядку указывай исходное name и изменения. replaceWith — название согласованной замены, quantity — уточнённое количество, covered:true — явно сообщили, что продукт уже есть или куплен, даже без цены. При нерешённом противоречии передай {name,conflict:true} и задай только один вопрос из data.question. Покажи required отдельно от предложенных дополнений optional. Обычное обсуждение покупок к этому ужину без запроса — NO_REPLY. Список и намерение купить не создают расход, заказ или напоминание. Состоявшуюся покупку учитывай отдельно по правилам бюджета.
+Если просят проверить цену, наличие или сумму корзины в конкретном магазине, даже неизвестном, вызови shopping.check {store,city?,items:[{name,amount?,unit?}]} вместо search. Для расчёта ужина возьми магазин из вопроса и обязательные продукты выбранного рецепта из этой темы с учётом замен и запасов. Для альтернатив укажи основной продукт и покажи выбор при подтверждении. Не отказывай из-за отсутствия магазина в каталоге и не проси сразу скриншоты.
+Укажи название магазина как в сообщении, город из каталога (по умолчанию Томск), до 10 различных названий товаров, без адресов, имён участников, контактов и комментариев. Если известно количество, укажи целое amount и unit «г», «мл» или «шт». Не выдумывай вес. Для неизвестных названий приложение само покажет запросы и попросит подтверждение. При ok заверши NO_REPLY, при clarify уточни недостающие данные. Это разовая проверка без заказа и записи расходов.
 budget.add {completed:true,date:YYYY-MM-DD,currency:ISO,amount:строка,category,purpose,payer:ID или null,gift?:{from:ID,amount:строка},trip?,lines?:[{amount,category}],rate?:фактический курс строкой,distinct?:подтверждённые ref[]}. correct — поля и ref,revision; delete — ref,revision. totals {start?,end?,category?,payer?,trip?,limit?:копейки}.
 Если неясно, на какую покупку перевели деньги или нужно ли их вернуть, уточни только недостающее. Не считай перевод подарком или долгом по умолчанию.
 Укажи gift, только если известен плательщик и явно сказано, что второй участник безвозмездно покрыл конкретную покупку целиком или частично. payer — ID того, кто платил продавцу, from — ID дарителя, amount в gift — положительная сумма в валюте покупки не больше её стоимости.
@@ -356,6 +360,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   let stopped=false;
   const runs=new Map<string,Run>();
   const films=new FilmDialogues();
+  const stores=new StoreChecks();
   const albums=new Map<string,{entries:Entry[];timer:ReturnType<typeof setTimeout>}>();
   const pending=new Set<Promise<void>>();
   const io=bridge.delivery((target,part)=>stopped?Promise.resolve('failed'):provider.send(target,part));
@@ -398,6 +403,26 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       return provider.send(target,part);
     }));
   }
+  async function storeReply({turn,research,store}:Entry,basket?:Basket,question?:string){
+    const active=async()=>!stopped&&store.current()&&await bridge.current(turn,research)&&!stopped&&store.current();
+    if(!await active())return;
+    const delivery=bridge.delivery(async(target,part)=>await active()?provider.send(target,part):'failed');
+    if(basket?.review&&!store.confirmed){
+      const receipt=await deliver(turn.origin,[{kind:'text',text:preview(basket)}],delivery);
+      if(receipt.status==='ok')store.remember(basket,receipt.data.messageId);
+      return receipt;
+    }
+    const lines=basket?await checkPrices(basket,research,active,AbortSignal.any([lifetime.signal,AbortSignal.timeout(90000)]))
+      :[question??'Не удалось подтвердить список. Запросите проверку заново и ответьте «Ищи цены» прямо на сообщение с запросами.'];
+    if(!lines||!await active())return;
+    const chunks:string[]=[];
+    for(const line of lines){
+      const last=chunks.at(-1);
+      if(last&&last.length+1+line.length<=4096)chunks[chunks.length-1]+='\n'+line;
+      else chunks.push(line);
+    }
+    return deliver(turn.origin,chunks.map(text=>({kind:'text',text})),delivery);
+  }
   async function launch(entries:Entry[]){
     const entry=entries[0],{turn,msg}=entry;
     const id=randomUUID();
@@ -406,6 +431,11 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
     });
     try {
       if(stopped||!await bridge.current(turn,entry.research))return;
+      if(entry.store.confirming){
+        void status.setTool();
+        const receipt=await storeReply(entry,entry.store.confirmed);
+        return await status.finish(receipt?.status==='ok'?'done':'failed');
+      }
       if(limitsRequest(msg))return await replyLimits(entry);
       void status.setQueued();
       const media=upload(msg)?await mediaFor(entries,bridge,provider):undefined;
@@ -447,7 +477,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       if(!turn||stopped)return false;
       const msg=structuredClone(update.message as Message);
       if(!msg.text&&!upload(msg)){bridge.close(turn);return false}
-      const entry={turn,msg,research,issue};
+      const store=stores.begin(turn,msg,bridge.participantText(turn),settings.bot);
+      const entry={turn,msg,research,issue,store};
       if(msg.media_group_id && upload(msg)){
         const key=JSON.stringify([turn.sessionKey,turn.origin.actor,turn.origin.epoch,msg.media_group_id]);
         const album=albums.get(key);
@@ -509,7 +540,7 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       if(keys.length!==expected.length||expected.some((key,i)=>keys[i]!==key))return denied;
     }
     if(op==='photo'&&!requests||(op==='search'||op==='reaction')&&run.photoOnly||!await bridge.current(turn,run.entry.research)||
-        find(ctx)!==run||run.lookup||run.issueReply||run.evidence||run.failed||run.photos)return denied;
+        find(ctx)!==run||run.lookup||run.basket||run.issueReply||run.evidence||run.failed||run.photos)return denied;
     if(!bridge.allowed(turn,op))return denied;
     if(run.films&&op!=='context'&&op!=='clock'&&!(op==='search'&&args.kind==='film'))return denied;
     if(op==='reaction'){
@@ -545,6 +576,16 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       }finally{delete run.lookup}
     }
     if(op==='shopping.list')return shoppingList(args);
+    if(op==='shopping.check'){
+      if(run.photoOnly||!run.entry.store.current()||msg.quote||msg.external_reply||msg.caption)return denied;
+      const basket=prepareBasket(args,bridge.participantText(turn),bridge.searchTerms(turn));
+      if(!basket){
+        run.basketQuestion=clarifyBasket;
+        return {status:'clarify',data:{question:clarifyBasket}};
+      }
+      run.basket=basket;
+      return {status:'ok',data:{review:basket.review}};
+    }
     if(requests){
       if(Object.hasOwn(args,'subjects'))run.photoOnly??={};
       if(requests.length>3){
@@ -612,7 +653,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
   }
   async function end(event:{runId?:string;messages:Message[];success:boolean;pantheonInterrupted?:boolean},ctx:Context){
     const run=find(ctx);
-    if(!run||event.runId && event.runId!==ctx.runId)return;
+    if(!run||run.finishing||event.runId&&event.runId!==ctx.runId)return;
+    run.finishing=true;
     const {turn,msg}=run.entry;
     const aborted=event.messages.at(-1)?.stopReason==='aborted';
     let outcome=aborted||event.pantheonInterrupted||run.timedOut?'cancelled':run.failed||!event.success?'failed':'done';
@@ -632,6 +674,16 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
         return;
       }
       if(!event.success&&!run.failed&&!run.photos)return;
+      if(!aborted&&!event.pantheonInterrupted&&!run.evidence&&!run.failed&&!run.photos&&!run.photoOnly&&!run.films&&
+         !bridge.flight(turn)&&!msg.quote&&!msg.external_reply&&!msg.caption){
+        const missed=run.basket?undefined:missedBasket(bridge.participantText(turn),answer(event.messages));
+        if(run.basket||missed||run.basketQuestion){
+          run.ending=true;
+          const receipt=await storeReply(run.entry,run.basket??missed?.basket,missed?.question??run.basketQuestion);
+          if(receipt?.status!=='ok')outcome='failed';
+          return;
+        }
+      }
       if(!run.photos&&run.photoOnly?.subjects&&!aborted&&!event.pantheonInterrupted){
         const result=await act(ctx,run,{op:'photo',args:{subjects:run.photoOnly.subjects}});
         if(result.status==='denied')return;

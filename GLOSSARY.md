@@ -44,6 +44,10 @@ _Avoid_: any event attended by both participants
 A request from Hestia to Zeus for public facts and their sources, either for a participant's question or for one check of a shared watch. Hestia alone answers the participants.
 _Avoid_: hand-off, shared watch
 
+**Basket**:
+The products and quantities a participant wants priced at one shop. The basket total covers the packages to buy. The cost of the meal covers only the quantities used.
+_Avoid_: order, recorded purchase
+
 **Shared watch**:
 A standing request from either participant for Hestia to check for a change and notify them in the original topic. Either participant can end it.
 _Avoid_: shared reminder, portfolio monitor

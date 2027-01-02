@@ -110,11 +110,11 @@ function identity([,date,name,venue,start]:RegExpMatchArray){
 function listing({day,after,evening,foreign,excluded,requestedAt}:Selection,evidence?:FilmEvidence){
   if(!evidence)return;
   const pages:{source:Source;lines:string[]}[]=[],uncertain:ReturnType<typeof identity>[]=[];
-  // research.cited slices these fields without a truncation flag. At the
-  // caps we cannot rule out a missing qualifier after a complete-looking row.
   for(const source of evidence[openedPages]??evidence.sources){
-    const lines=source.title.length<200&&source.snippet.length<800&&heading.test(normalize(source.title))?
-      rows(source.snippet):[];
+    // research.cited slices without a truncation flag. Even an uncited page
+    // could have lost a cancellation for any screening in this batch.
+    if(source.title.length>=200||source.snippet.length>=800)return;
+    const lines=heading.test(normalize(source.title))?rows(source.snippet):[];
     if(!lines.length)uncertain.push(...Array.from(normalize(source.snippet).matchAll(possibleScreening),identity));
     else if(evidence.sources.includes(source))pages.push({source,lines:lines.map(normalize)});
   }

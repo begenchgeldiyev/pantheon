@@ -2,6 +2,7 @@ import {afterEach,expect,test} from 'bun:test';
 import {copyFileSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {meals,photoRequests} from '../../deploy/image-reply.mjs';
 import {Bridge,type Settings} from './bridge.ts';
 import {start} from './index.ts';
 import type {Providers} from './providers.ts';
@@ -51,7 +52,7 @@ async function fixture(timestamp='2026-12-30T18:00Z',first:{
     }
   },undefined,{'новосибирске':['city_ovb','Новосибирск']});
   const noop=async()=>{};
-  const native=()=>({scheduledCurrent:()=>false,scheduledAuthority:()=>null,meals:{},
+  const native=()=>({scheduledCurrent:()=>false,scheduledAuthority:()=>null,meals,photoRequests,
     processingReaction:()=>({setQueued:noop,setThinking:noop,setTool:noop,finish:noop})});
   let ctx:{sessionKey:string;runId:string;agentId:string},id=100;
   gateway=await start({run:async r=>ctx={sessionKey:r.sessionKey,runId:r.idempotencyKey,agentId:'hestia'}},
@@ -230,6 +231,39 @@ test('whole rows survive whitespace flattening in cited pages',async()=>{
 });
 
 const citedRow=screening('Амели','21:02');
+test.each([0,1])('a truncated uncited cancellation blocks a screening at citation index %i',async index=>{
+  const {begin}=await fixture();
+  const other=Array.from({length:17},(_,i)=>screening(i<9?'Она':'Дюна','19:'+String(10+i)));
+  const snippet=[...other,citedRow].join(' ');
+  expect(snippet).toHaveLength(801);
+  const listed={title:'Афиша',url,snippet:citedRow};
+  const cancelled={title:'Сеансы отменены',url:url+'#hall',snippet};
+  const research:Research=async(_,guard)=>{
+    const sources=guard.sourcesFor(index?[cancelled,listed]:[listed,cancelled],'opened');
+    expect(sources[1-index].snippet).toEndWith('в 21:0');
+    return guard.citedAnswer({answer:citedRow,citations:[index]},sources);
+  };
+  const turn=await begin(strict,research);
+  expect(await turn.call()).toBe('ok');
+  expect(await turn.end()).toBe('Не могу подтвердить сеансы после 20:00.');
+});
+
+test.each([[199,799],[200,799],[199,800]])('opened title length %i and snippet length %i preserve ideas',async(title,snippet)=>{
+  const {begin}=await fixture();
+  const turn=await begin(open,async(_,guard)=>guard.citedAnswer({answer:citedRow,citations:[0]},guard.sourcesFor([
+    {title:'Афиша',url,snippet:citedRow},
+    {title:'Афиша'.padEnd(title),url:url+'#hall',snippet:screening('Дюна','19:00').padEnd(snippet)},
+  ],'opened')));
+  expect(await turn.call()).toBe('ok');
+  const reply=(await turn.end())!;
+  titles(reply);
+  if(title===199&&snippet===799)expect(reply).toEndWith('По афише\n'+citedRow+'\n'+url);
+  else{
+    expect(reply).toEndWith('Не могу подтвердить сеансы на 01.01.2027.');
+    expect(reply).not.toMatch(/Амели|21:02|https/u);
+  }
+});
+
 test.each([
   [url+'#hall',citedRow],
   ['https://cinema.example.org/poster',citedRow],

@@ -44,6 +44,14 @@ class CalendarReceiptTest(unittest.TestCase):
     def test_oversized_schedule_question_is_visibly_unsent_and_never_retried(self):
         self.exercise(OVERSIZED)
 
+    def test_long_schedule_refuses_before_helper_output_overflows_on_first_call_and_replay(self):
+        self.exercise(LONG_SCHEDULE)
+        db = sqlite3.connect(self.home / 'calendar/calendar.sqlite')
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute('SELECT count(*) FROM questions').fetchone()[0], 0)
+        self.assertEqual(db.execute('SELECT calendar,request,item FROM operations').fetchall(),
+                         [('primary', '10', 'mon')])
+
 
 FIXTURE = r"""
 import assert from 'node:assert/strict';
@@ -277,6 +285,25 @@ assert.equal(questions.length,1);
 """
 
 
+LONG_SCHEDULE = r"""
+// Weekend skips in both the question and preview used to exceed the 64 KiB CLI buffer.
+const years={};
+for(let year=2027;year<=2042;year++)
+  years[year]={source:'fixture-'+year,verified:true,daysOff:[],workingDays:[]};
+const long={...schedule,startDate:'2027-01-01',through:'2042-12-31',years,
+  rules:[{...rules[0],days:['MO','SA','SU']}]};
+const tool=text(10,body);
+for(let attempt=0;attempt<2;attempt++){
+  const result=await call(tool,long);
+  assert.deepEqual(result,{request:'10',status:'confirm',questionStatus:'not_submitted',reason:'question_too_long'});
+  assert.equal(silent(result,long),false);
+}
+assert.deepEqual(await call(tool,schedule),{request:'10',ask:'schedule'});
+assert.deepEqual(await call(tool,{...schedule,calendar:'personal'}),{request:'10',ask:'schedule'});
+assert.equal(questions.length,0);
+"""
+
+
 OVERSIZED = r"""
 const conflicts=Array.from({length:18},(_,i)=>({id:'event-'+i,summary:'Д'.repeat(211),
   start:'2026-12-28T11:10:00+07:00',end:'2026-12-28T11:20:00+07:00'}));
@@ -288,6 +315,8 @@ assert.equal(silent(result,oversized),false);
 assert.equal(result.fields,undefined);
 assert.equal(result.question,undefined);
 const replay=await call(tool,oversized);
+assert.deepEqual(replay,result);
+assert.deepEqual(await call(tool,schedule),result);
 assert.equal(silent(replay,oversized),false);
 assert.equal(replay.fields,undefined);
 assert.equal(questions.length,0);
@@ -301,6 +330,17 @@ assert.ok(questions[0].text.length<=4096);
 assert.equal(questions[0].text.split(conflicts[0].summary).length-1,shorter.conflicts.length);
 await call(control,shorter);
 assert.equal(questions.length,1);
+
+// Fill the remaining UTF-16 units exactly, then exceed the limit by one unit.
+const padding='x'.repeat(4096-questions[0].text.length-2);
+const exact={...shorter,summary:shorter.summary+padding+'📅'};
+assert.equal((await call(text(30,body),exact)).questionStatus,'accepted');
+assert.equal(questions[1].text.length,4096);
+const over={...exact,summary:exact.summary+'x'};
+const edge=text(40,body);
+assert.equal((await call(edge,over)).reason,'question_too_long');
+assert.equal((await call(edge,over)).reason,'question_too_long');
+assert.equal(questions.length,2);
 """
 
 

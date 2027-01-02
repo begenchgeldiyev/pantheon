@@ -9,6 +9,7 @@ else:
 
 TTL = 15 * 60
 UNKNOWN = {'status': 'unknown'}
+QUESTION_TOO_LONG = {'status': 'confirm', 'questionStatus': 'not_submitted', 'reason': 'question_too_long'}
 SOURCE = 'owner=? AND calendar=? AND request=?'
 KEY = SOURCE + ' AND item=?'
 WEEKDAYS = dict(zip(DAYS, ('пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс')))
@@ -109,22 +110,32 @@ def propose(db, source, item, now, account, snapshot, times):
                 or plan['preview'] != summary or plan['rule'] != rule
                 for (_, plan, _), rule in zip(saved, rules))):
             return {'ask': 'schedule'}
+        if saved[0][1].get('questionTooLong'):
+            return QUESTION_TOO_LONG
         return preview(saved, now)
 
     if telegram_reserved(db, source, account):
         return {'ask': 'schedule'}
+    prompt = question(summary, rules, snapshot, times) if account is not None else None
+    # Match JavaScript string.length. Even the preview can exceed the CLI buffer.
+    too_long = prompt is not None and len(prompt.encode('utf-16-le')) > 4096 * 2
     for rule in rules:
         plan = dict(operation='series', preview=summary, rule=rule, receiptRef=uuid.uuid4().hex,
                     marker={'pantheonRequest': uuid.uuid4().hex}, telegramAccount=account)
+        if too_long:
+            # Freeze the decision with the instruction, even if replay supplies fewer conflicts.
+            plan['questionTooLong'] = True
         db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)',
                    (*source, rule['item'], 'confirm', json.dumps(plan), now))
         saved.append(('confirm', plan, now))
+    if too_long:
+        return QUESTION_TOO_LONG
     result = preview(saved, now)
-    if account is not None:
+    if prompt is not None:
         # One question covers the entire frozen set. Share the unique Telegram
         # message namespace with ordinary questions, anchored on the first rule.
-        result['question'] = question(summary, rules, snapshot, times)
-        evidence = dict(question=result['question'], snapshot=snapshot)
+        result['question'] = prompt
+        evidence = dict(question=prompt, snapshot=snapshot)
         db.execute('INSERT INTO questions VALUES (?,?,?,?,?,0,?,NULL)',
                    (*source, rules[0]['item'], account, json.dumps(evidence)))
     return result

@@ -631,7 +631,7 @@ def context(db, scope, now, account):
             'revision': plan.get('revision', 0)}
 
 
-def request(db, item, now):
+def request(db, item, now=None):
     scope = identifier(item['owner']), identifier(item['calendar'])
     action = item['action']
     telegram = item.get('telegram')
@@ -647,6 +647,9 @@ def request(db, item, now):
         identifier(item['request'])
     with db:
         db.execute('BEGIN IMMEDIATE')
+        # A proposal can expire while waiting for the write lock.
+        if now is None:
+            now = int(time.time())
         db.execute('''CREATE TABLE IF NOT EXISTS operations (
             owner TEXT, calendar TEXT, request TEXT, item TEXT, status TEXT, plan TEXT, touched INTEGER,
             PRIMARY KEY(owner, calendar, request, item))''')
@@ -864,7 +867,7 @@ def main():
         item = json.load(sys.stdin)
         db = open_database(root, item)
         try:
-            result = request(db, item, int(time.time()))
+            result = request(db, item)
         finally:
             db.close()
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, AttributeError, OverflowError):

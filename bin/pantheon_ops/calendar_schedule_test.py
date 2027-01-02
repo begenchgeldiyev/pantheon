@@ -1,16 +1,21 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
+from io import StringIO
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 if __package__:
-    from .calendar_context import TTL, request
+    from . import calendar_context
 else:
-    from calendar_context import TTL, request
+    import calendar_context
+
+TTL = calendar_context.TTL
 
 
 class ScheduleTest(unittest.TestCase):
@@ -27,7 +32,7 @@ class ScheduleTest(unittest.TestCase):
     def call(self, action, at=100, **values):
         with closing(sqlite3.connect(self.db)) as db:
             item = dict(owner='123', calendar='primary', request='later', action=action)
-            return request(db, {**item, **values}, at)
+            return calendar_context.request(db, {**item, **values}, at)
 
     def race(self, *calls):
         barrier = Barrier(len(calls), timeout=10)
@@ -249,6 +254,25 @@ class ScheduleTest(unittest.TestCase):
                                    question=question, questionId=question_id), {'status': 'bound'})
         refs = {r['item']: dict(item=r['item'], receiptRef=r['receiptRef']) for r in proposal['preview']['rules']}
         return dict(payload['telegram'], replyTo=question_id, question=question), refs
+
+    def test_cli_confirmation_expires_while_waiting_for_write_lock(self):
+        reply, refs = self.linked()
+        confirm = dict(owner='123', calendar='primary', action='confirm_rule', request='103',
+                       telegram=reply, conflicts=[], **refs['rest'])
+        with closing(sqlite3.connect(self.db)) as db:
+            # Simulate crossing the deadline during BEGIN IMMEDIATE without sleeping.
+            def clock():
+                return 100 + TTL + (1 if db.in_transaction else -2)
+
+            with (patch.object(calendar_context, 'open_database', return_value=db),
+                  patch('time.time', clock), patch('os.umask'),
+                  patch('sys.argv', ['pantheon-calendar', '--state-dir', str(self.db.parent)]),
+                  patch('sys.stdin', StringIO(json.dumps(confirm))),
+                  patch('sys.stdout', new_callable=StringIO) as out):
+                calendar_context.main()
+            result = json.loads(out.getvalue())
+        self.assertEqual(result['status'], 'expired')
+        self.assertNotIn('fields', result)
 
     def test_one_telegram_schedule_per_instruction_across_calendars(self):
         calls = [self.telegram_schedule(calendar=name) for name in ('primary', 'personal')]

@@ -241,13 +241,16 @@ def prepare_occurrence(db, key, item, now, account):
             return {'ask': 'target'}
     except (KeyError, TypeError, ValueError, OverflowError):
         return {'ask': 'target'}
-    # Include ordinary pending changes, including ones prepared before this
-    # calendar was known to contain the managed master.
-    prior = db.execute("""SELECT 1 FROM operations WHERE owner=? AND calendar=? AND status!='failed' AND (
-                        json_extract(plan,'$.eventId')=? OR json_extract(plan,'$.readbackId')=? OR
-                        json_extract(plan,'$.fields.eventId')=? OR
-                        (json_extract(plan,'$.series')=? AND json_extract(plan,'$.original.start')=?))""",
-                       (*key[:2], event['id'], event['id'], event['id'], plan['series'], window['start'])).fetchone()
+    # An ordinary question prepared before the master was known blocks only
+    # while fresh. Unknown and verified writes never age out.
+    prior = db.execute("""SELECT 1 FROM operations WHERE owner=? AND calendar=?
+                        AND (status IN ('unknown','verified') OR
+                             (status='confirm' AND touched>? AND touched<=?))
+                        AND (json_extract(plan,'$.eventId')=? OR json_extract(plan,'$.readbackId')=? OR
+                             json_extract(plan,'$.fields.eventId')=? OR
+                             (json_extract(plan,'$.series')=? AND json_extract(plan,'$.original.start')=?))""",
+                       (*key[:2], now - TTL, now, event['id'], event['id'], event['id'],
+                        plan['series'], window['start'])).fetchone()
     if prior:
         return UNKNOWN
     db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?)', (*key, 'unknown', json.dumps(plan), now))

@@ -548,7 +548,40 @@ class ScheduleTest(unittest.TestCase):
         ref = self.refs()['rest']
         self.assertEqual(self.call('resolve', events=[self.master(ref)], **ref)['status'], 'verified')
         self.assertNotIn('fields', self.call('confirm', request='before', item='move'))
-        self.assertNotIn('fields', self.call(**self.deletion(ref)))
+        self.assertEqual(self.call(**self.deletion(ref), at=99 + TTL), {'status': 'unknown'})
+
+    def test_new_instruction_can_cancel_after_an_ungranted_ordinary_question_lapses(self):
+        for state in ('stale', 'cancelled', 'expired'):
+            with self.subTest(state=state):
+                self.db = self.db.with_name(state + '.sqlite')
+                reply, refs = self.linked()
+                ref = refs['rest']
+                ready = self.call('confirm_rule', request='103', telegram=reply, conflicts=[], **ref)
+                master = dict(ready['fields'], id='master-rest')
+                event = dict(self.instance(), summary='Созвон')
+                key = dict(request='104', item='ordinary', telegram=self.peer)
+                proposal = self.call('prepare', **key, operation='delete', scope='occurrence',
+                                     event=event, ask=True, conflicts=[])
+                question = proposal['question']
+                self.assertEqual(self.call('bind', **key, revision=0, question=question, questionId='105'),
+                                 {'status': 'bound'})
+                answer = dict(request='106', telegram=dict(self.peer, replyTo='105', question=question))
+                if state == 'stale':
+                    conflict = dict(id='other', summary='Врач', start=event['start'], end=event['end'])
+                    self.assertEqual(self.call('confirm', **answer, event=event, conflicts=[conflict]),
+                                     {'ask': 'confirmation'})
+                elif state == 'cancelled':
+                    self.assertEqual(self.call('cancel', **answer)['status'], state)
+                at = 100 + TTL if state == 'expired' else 100
+                self.assertEqual(self.call('status', **key, at=at)['status'], state)
+                self.assertEqual(self.call('resolve', telegram=self.peer, events=[master], **ref, at=at)['status'],
+                                 'verified')
+                cancel = dict(self.deletion(ref), telegram=self.peer, request='107')
+                self.assertEqual(self.call(**dict(cancel, request='104'), at=at), {'ask': 'target'})
+                grant = self.call(**cancel, at=at)
+                self.assertEqual(grant['status'], 'ready')
+                self.assertEqual(grant['fields'], {'eventId': 'jan12'})
+                self.assertEqual(self.call(**cancel, at=at)['status'], 'unknown')
 
     def test_granted_ordinary_delete_reconciles_before_or_after_parent_verification(self):
         for calendar in ('before', 'after'):
@@ -559,8 +592,10 @@ class ScheduleTest(unittest.TestCase):
                 delete = dict(operation='delete', event=self.instance(), scope='occurrence')
                 self.assertEqual(self.call('prepare', **key, **delete)['status'], 'ready')
                 verify = dict(action='resolve', calendar=calendar, events=[master], **ref)
+                cancel = dict(self.deletion(ref), calendar=calendar)
                 if calendar == 'after':
                     self.assertEqual(self.call(**verify)['status'], 'verified')
+                    self.assertEqual(self.call(**cancel, at=100 + TTL), {'status': 'unknown'})
                 tombstone = dict(self.instance(), status='cancelled')
                 del tombstone['start'], tombstone['end']
                 changes = [dict(id='jan19'), dict(recurringEventId='master-mon'),
@@ -574,6 +609,7 @@ class ScheduleTest(unittest.TestCase):
                 self.assertEqual(self.call('resolve', **key, event=tombstone)['status'], 'verified')
                 if calendar == 'before':
                     self.assertEqual(self.call(**verify)['status'], 'verified')
+                self.assertEqual(self.call(**cancel, at=100 + TTL), {'status': 'unknown'})
                 self.assertNotIn('fields', self.call('prepare', **dict(key, request='new'), **delete))
                 self.assertNotIn('fields', self.call('prepare', **key, **delete))
 

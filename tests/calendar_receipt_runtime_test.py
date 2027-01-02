@@ -431,6 +431,29 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertEqual(self.call(61, **dependent)['status'], 'ready')
         self.assertNotIn('fields', self.call(61, **dependent))
 
+    def test_dependent_reply_checks_an_unlisted_pending_move_into_lunch(self):
+        body = 'Перенеси «Чтение» на 13:00 и добавь «Обед» в 12:00'
+        book = dict(id='book', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        move = self.call(51, body=body, item='move', action='prepare', operation='update', event=book,
+                         change='move', minutes=60)
+        verified = self.call(51, body=body, item='move', action='resolve', event={**book, **move['fields']})
+        self.assertEqual(verified['status'], 'verified')
+        proposal = self.call(51, body=body, item='meal', action='prepare', operation='create', summary='Обед',
+                             start=book['start'], end=book['end'], dependsOn='move', ask=True, conflicts=[])
+        self.assertEqual(proposal['questionStatus'], 'accepted')
+        call = dict(id='call', summary='Звонок', start='2026-12-24T15:00:00+07:00', end='2026-12-24T15:20:00+07:00')
+        phone = dict(body='Перенеси «Звонок» на 12:40', item='phone')
+        earlier = self.call(54, **phone, action='prepare', operation='update', event=call,
+                            start='2026-12-24T12:40:00+07:00', end=book['end'])
+        pending = self.call(54, **phone, action='resolve', error='timeout')
+        self.assertEqual((pending['status'], pending['lookup']), ('unknown', {'eventId': call['id']}))
+        answer = dict(body='Да', reply=proposal['question'], action='confirm', conflicts=[])
+        self.assertNotIn('fields', self.call(55, **answer))
+        checked = self.call(54, **phone, action='resolve', event={**call, **earlier['fields']})
+        self.assertEqual(checked['status'], 'verified')
+        self.assertNotIn('fields', self.call(55, **answer))
+        self.assertEqual(self.call(51, body=body, item='move', action='status'), verified)
+
     def test_dependent_reply_cannot_reuse_a_slot_after_a_separate_return_move(self):
         body = 'Перенеси «Чтение» на 16:00 и добавь «Обед» в 15:00'
         for request, state in [(1, 'unknown'), (4, 'verified')]:
@@ -503,6 +526,57 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                     self.assertEqual(delayed['status'], 'stale')
                     self.assertNotIn('fields', delayed)
                 self.assertNotIn('fields', self.call(**source, action='advance', events=[short]))
+
+    def test_restaging_shorthand_rechecks_evidence_for_single_questions(self):
+        half = '2026-12-24T12:30:00+07:00'
+        book = dict(id='book', summary='Чтение', etag='R1', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        call = dict(id='call', summary='Звонок', etag='C1', start='2026-12-24T12:40:00+07:00', end=book['end'])
+        cut = dict(calendar='cut', body='Чтение до 1230', operation='update', start=book['start'], end=half)
+        meal = dict(calendar='meal', body='с 1230до1300 обед', operation='create', summary='Обед',
+                    start=half, end=book['end'])
+        for request, plan, original, changed in [(1, cut, dict(event=book, conflicts=[]), dict(book, etag='R2')),
+                                                 (3, meal, dict(conflicts=[call]), dict(call, etag='C2'))]:
+            with self.subTest(body=plan['body']):
+                asked = self.call(request, **plan, action='prepare', ask=True, **original)
+                self.assertEqual(asked['questionStatus'], 'accepted')
+                stage = dict(plan, event=changed) if 'event' in original else plan
+                repeated = self.call(request, **stage, action='stage', events=[changed])
+                self.assertNotIn('fields', repeated)
+                reply = self.call(request + 1, calendar=plan['calendar'], body='Да', reply=asked['question'],
+                                  action='confirm', **original)
+                self.assertNotIn('fields', reply)
+
+    def test_target_only_drift_revokes_a_bound_update_before_replay_or_clarification(self):
+        book = dict(id='book', summary='Чтение', etag='R1', start=CREATE['end'], end='2026-12-24T13:00:00+07:00')
+        cases = [('repeat', dict(etag='R2')), ('repeat', dict(status='cancelled')),
+                 ('repeat', dict(extendedProperties={'private': {'pantheonRequest': 'other'}})),
+                 ('replace', dict(summary='Другое')), ('replace', dict(etag='R2')), ('obsolete', dict(etag='R2'))]
+        for index, (action, change) in enumerate(cases):
+            with self.subTest(action=action, change=change):
+                request = 51 + 3 * index
+                calendar = f'cut-{index}'
+                source = dict(body='Сократи «Чтение» до 12:30', item='cut', calendar=calendar)
+                stage = dict(source, action='stage', operation='update', start=book['start'],
+                             end='2026-12-24T12:30:00+07:00', events=[book], ask=True)
+                plan = self.call(request, **stage, event=book)
+                ref = dict(request=str(request), item='cut')
+                asked = self.call(request, **source, action='advance', related=ref, revision=plan['revision'],
+                                  events=[book])
+                self.assertEqual(asked['questionStatus'], 'accepted')
+                if action != 'repeat':
+                    stage.update(body='Сократи «Чтение» до 12:20', item='revise', replaces=ref, ambiguous=True,
+                                 end='2026-12-24T12:20:00+07:00',
+                                 revision=0 if action == 'obsolete' else plan['revision'])
+                observed = self.call(request if action == 'repeat' else request + 1, **stage,
+                                     event=dict(book, **change))
+                self.assertNotIn('fields', observed)
+                answer = dict(calendar=calendar, body='Да', reply=asked['question'], action='advance', events=[book])
+                result = self.call(request + 2, **answer)
+                if action == 'obsolete':
+                    self.assertEqual((result['status'], result['write']), ('ready', ref))
+                else:
+                    self.assertNotIn('fields', result)
+                self.assertNotIn('fields', self.call(request + 2, **answer))
 
     def test_failed_link_invalidates_the_original_single_question(self):
         for index, change in enumerate([dict(etag='v2'), dict(status='cancelled'), dict(summary='Другое')]):

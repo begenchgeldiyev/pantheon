@@ -182,7 +182,7 @@ def foreign_receipt(item, stored_account, plan):
     return False
 
 
-def pending_change(db, scope, plan, item, *, granting, linked=False):
+def pending_change(db, scope, plan, item, *, granting, linked=False, vacated=None):
     """An uncertain provider write must be reconciled before another grant."""
     target = plan['fields'].get('eventId')
     if not target:
@@ -201,6 +201,11 @@ def pending_change(db, scope, plan, item, *, granting, linked=False):
             if event_id != target and not (event_id is None and event and matches_marker(other, event)):
                 continue
         elif not same_occurrence(plan, other):
+            # The original move can be verified while another event is on
+            # its way into the freed slot. No conflict list can settle it.
+            if (vacated and other['operation'] == 'update' and other['fields']['eventId'] != target
+                    and overlap(vacated, other['fields'])):
+                return UNKNOWN
             continue
         elif not linked and group_id is None and (not granting or ('telegram' not in item and previous is None)):
             # Preserve the older rules for previews and legacy-only batches.
@@ -693,7 +698,7 @@ def dependency_error(db, key, item, *, reserve=False):
         return 'slot_not_freed'
     # A separate request can move the same occurrence back, without ever
     # linking to this receipt. Check the latest readback and any pending write.
-    if pending_change(db, key[:2], plan, item, granting=True, linked=True):
+    if pending_change(db, key[:2], plan, item, granting=True, linked=True, vacated=original):
         return 'unverified_dependency'
     latest = latest_verified(db, key[:2], plan)
     if latest and latest['operation'] != 'delete' and overlap(original, latest['fields']):
@@ -793,9 +798,9 @@ class Group:
         pending = [m.ref for m in self.members if m.status in ('staged', 'unknown')]
         return [pair for pair in json.loads(encoded) if pair[0] in pending or pair[1] in pending]
 
-    def checked_snapshot(self, db, events, now, *, promoting=False):
+    def checked_snapshot(self, db, item, now, *, promoting=False):
         """Check consent even when this observation cannot itself grant a write."""
-        current = snapshot_conflicts(db, self.members, events)
+        current = snapshot_conflicts(db, self.members, item)
         if current is None:
             return None
         if self.single_conflicts is not None:
@@ -929,10 +934,14 @@ def external_evidence_current(db, members, busy, *, single=False):
                 continue
             previous.append(plan)
         event, observed = busy.get(target, (None, None))
-        if single and status == 'unknown' and not event:
-            continue  # Single replies supply only their listed conflicts.
         result = plan['fields'] if plan['operation'] != 'delete' else None
         original = plan.get('original') if status == 'unknown' else None
+        if single and status == 'unknown' and not event:
+            # A single Reply lists conflicts only. An incoming move can
+            # occupy a proposed create even while absent from that list.
+            if plan['operation'] != 'update' or pending[0].plan['operation'] != 'create':
+                continue
+            original = None
         if not any((status == 'unknown' or plan.get('verifiedOrder', 0) > observation_order(m.plan))
                    and any(window and overlap(m.fields, window) for window in (observed, result, original))
                    for m in pending):
@@ -944,15 +953,16 @@ def external_evidence_current(db, members, busy, *, single=False):
     return True
 
 
-def snapshot_conflicts(db, members, events):
+def snapshot_conflicts(db, members, item):
     try:
-        return compare_snapshot(db, members, events)
+        supplied = item.get('event') if item.get('operation') == 'update' else None
+        return compare_snapshot(db, members, item.get('events'), supplied)
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         # An unreadable snapshot must revoke consent in this transaction.
         return None
 
 
-def compare_snapshot(db, members, events):
+def compare_snapshot(db, members, events, supplied):
     """Bind consent to the exact overlapping pairs, even for equal overlap windows."""
     if not isinstance(events, list):
         return None
@@ -980,8 +990,14 @@ def compare_snapshot(db, members, events):
         if target:
             current, window = busy.pop(target, (None, None))
             # An issued write may have taken effect. Readback gates all further writes.
-            if m.status != 'unknown' and not current_target(db, m, current, window):
-                return None
+            if m.status != 'unknown':
+                if not current_target(db, m, current, window):
+                    return None
+                # The update's own read may contradict an older list read.
+                # Check both before a replay or category question can return.
+                if supplied and supplied.get('id') == target and (supplied.get('status') == 'cancelled'
+                        or not current_target(db, m, supplied, interval(supplied))):
+                    return None
         final.append((m.ref, interval(m.fields)))
 
     if not external_evidence_current(db, members, busy):
@@ -1054,8 +1070,12 @@ def linked_request(db, key, item, now, existing):
                 current = type(item['revision']) is int and item['revision'] == group.revision
             else:
                 current = len(group.members) == 1 and 'related' not in item and 'replaces' not in item
-            if (current and group.members[pos].plan.get('scheduleHint') == item.get('scheduleHint')
-                    and group.checked_snapshot(db, item['events'], now) is None):
+            plan = group.members[pos].plan
+            same_hint = plan.get('scheduleHint') == item.get('scheduleHint')
+            if current and group.single_conflicts is not None and 'scheduleHint' not in plan:
+                # Older single questions saved only the proposed title and times.
+                same_hint = matches_schedule(item, plan)
+            if current and same_hint and group.checked_snapshot(db, item, now) is None:
                 return group.stale_target(db, now)
         return group.response(now) if group else {'status': existing[0]}
     if ('related' in item and 'replaces' in item) or 'dependsOn' in item:
@@ -1133,13 +1153,14 @@ def stage(db, group, member, key, item, now):
     # Check the approved targets before preparation can ask for clarification
     # or refuse a replacement. Only a current revision reaches this point.
     if (group.approved or account or group.id is None) and any(m.status == 'staged' for m in group.members):
-        current = group.checked_snapshot(db, item.get('events'), now, promoting=True)
+        current = group.checked_snapshot(db, item, now, promoting=True)
         if current is None:
             return group.stale_target(db, now)
         if replacing and member.status != 'unknown' and item.get('operation') == 'update':
             event = item.get('event')
-            if not matches_identity(member.plan, event) or event.get('status') == 'cancelled':
-                return group.stale_target(db, now)
+            if not isinstance(event, dict) or not event.get('id') or event['id'] != member.fields.get('eventId'):
+                # A different event cannot replace or revoke this member.
+                return group.response(now, 'stale')
     if replacing and member.status == 'unknown':
         return group.response(now)
     if item.get('operation') not in ('create', 'update'):
@@ -1191,7 +1212,7 @@ def stage(db, group, member, key, item, now):
     else:
         pos = len(members)
         members.append(new)
-    conflicts = snapshot_conflicts(db, members, item.get('events'))
+    conflicts = snapshot_conflicts(db, members, item)
     if conflicts is None:
         return group.stale_target(db, now)
 
@@ -1289,7 +1310,7 @@ def advance(db, group, item, now):
     observing = answer['status'] == 'unknown' and group.approved and any(m.status == 'staged' for m in group.members)
     if group.id is None or (not observing and answer['status'] not in ('staged', 'confirm')):
         return answer
-    conflicts = group.checked_snapshot(db, item.get('events'), now)
+    conflicts = group.checked_snapshot(db, item, now)
     if conflicts is None:
         stale = group.stale_target(db, now)
         return group.response(now) if observing else stale
@@ -1551,6 +1572,8 @@ def handle_operation(db, key, item, now):
             return plan
         if not matches_schedule(item, plan):
             return {'ask': 'target'}
+        if 'scheduleHint' in item:
+            plan['scheduleHint'] = item['scheduleHint']
         if 'dependsOn' in item or (plan['operation'] == 'create' and item.get('ask')):
             # An explicit null distinguishes an independent proposal from a legacy one.
             plan['dependsOn'] = item.get('dependsOn')

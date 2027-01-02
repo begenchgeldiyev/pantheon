@@ -2521,6 +2521,106 @@ class CalendarTest(unittest.TestCase):
                 self.assertEqual('fields' in replay, case != 'changed')
                 self.assertNotIn('fields', self.reply(reply, 'advance', events=self.events))
 
+    def test_shorthand_single_restage_rechecks_target_and_conflicts(self):
+        source = dict(self.book, etag='R1')
+        call = dict(self.call, **self.window('12:40', '14:00'), etag='C1')
+        for operation in ('update', 'create'):
+            for drift, legacy in ((True, False), (False, False), (True, True)):
+                with self.subTest(operation=operation, drift=drift, legacy=legacy):
+                    self.db = self.root / f'hint-{operation}-{drift}-{legacy}.sqlite'
+                    if operation == 'update':
+                        args = dict(operation='update', event=source, change='shorten', minutes=30,
+                                    scheduleHint=dict(title='Чтение', end='12:30'))
+                        original, event = dict(event=source, conflicts=[]), source
+                    else:
+                        args = dict(operation='create', summary='Обед', **self.window('12:30', '13:00'),
+                                    scheduleHint=dict(title='обед', start='12:30', end='13:00'))
+                        original, event = dict(conflicts=[call]), call
+                    reply = self.linked(**args, conflicts=original['conflicts'])
+                    if legacy:
+                        with closing(sqlite3.connect(self.db)) as db, db:
+                            db.execute("UPDATE operations SET plan=json_remove(plan,'$.scheduleHint')")
+                    observed = dict(event, etag='v2') if drift else event
+                    repeat = self.run_item('stage', telegram=self.peer, **args, events=[observed])
+                    self.assertNotIn('fields', repeat)
+                    self.assertEqual(repeat['status'], 'stale' if drift else 'confirm')
+                    self.assertEqual('fields' in self.reply(reply, **original), not drift)
+                    self.assertNotIn('fields', self.reply(reply, **original))
+
+    def test_pending_external_destination_blocks_dependent_until_reconciled(self):
+        for mode in ('telegram', 'operator', 'legacy'):
+            with self.subTest(mode=mode):
+                self.db = self.root / f'pending-into-{mode}.sqlite'
+                origin = dict(telegram=self.peer) if mode != 'operator' else {}
+                move = self.prepare(**origin, event=self.reading, minutes=60)
+                self.run_item('resolve', **origin, event=dict(self.reading, **move['fields']))
+                proposal = self.prepare_mail(**origin, ask=True, conflicts=[])
+                if origin:
+                    self.assertEqual(self.bind(proposal, item='mail'), {'status': 'bound'})
+                    reply = dict(self.peer, replyTo='20', question=proposal['question'])
+                if mode == 'legacy':
+                    with closing(sqlite3.connect(self.db)) as db, db:
+                        db.execute("UPDATE operations SET plan=json_remove(plan,'$.dependsOn') WHERE item='mail'")
+
+                def confirm():
+                    if origin:
+                        return self.reply(reply, conflicts=[])
+                    return self.run_item('confirm', item='mail')
+
+                for start, end in [('15:40', '16:00'), ('16:00', '16:20')]:
+                    ref = dict(origin, request=start)
+                    change = self.run_item('prepare', **ref, operation='update', event=self.call,
+                                           **self.window(start, end))
+                    self.assertEqual(change['status'], 'ready')
+                    self.assertEqual(self.run_item('resolve', **ref, error='timeout')['status'], 'unknown')
+                    if start == '15:40':
+                        self.assertNotIn('fields', confirm())
+                        self.assertNotIn('fields', self.prepare_mail(**origin, item='next', summary='Сверка'))
+                        self.assertEqual(self.run_item('resolve', **ref, rejected=True)['status'], 'failed')
+                self.assertEqual(confirm()['status'], 'ready')
+                self.assertNotIn('fields', confirm())
+
+    def test_stage_rechecks_separate_target_before_replay_or_clarification(self):
+        source = dict(self.book, etag='v1', recurringEventId='r', originalStartTime=self.book['start'],
+                      extendedProperties={'private': {'pantheonRequest': 'marker'}})
+        for mode in ('repeat', 'replace', 'related'):
+            for index, change in enumerate((dict(etag='v2'), dict(status='cancelled'), dict(summary='Другое'),
+                                            dict(extendedProperties={}), dict(originalStartTime=self.book['end']),
+                                            dict(colorId='4'), {})):
+                with self.subTest(mode=mode, change=change):
+                    self.db = self.root / f'separate-{mode}-{index}.sqlite'
+                    self.events = [source]
+                    self.anchor = dict(self.first, telegram=self.peer, related=self.first)
+                    args = dict(telegram=self.peer, operation='update', scope='occurrence', event=source,
+                                change='shorten', minutes=30, ask=True, events=self.events)
+                    plan = self.run_item('stage', **args)
+                    reply = self.plan_reply(plan)
+                    if mode != 'repeat':
+                        args.update(self.latest, revision=plan['revision'], ambiguous=True)
+                        args['replaces' if mode == 'replace' else 'related'] = self.first
+                    args['event'] = dict(source, **change)
+                    obsolete = self.run_item('stage', **dict(args, revision=plan['revision'] + 1))
+                    self.assertNotIn('fields', obsolete)
+                    self.assertEqual(self.reply(reply, 'context')['status'], 'confirm')
+                    observed = self.run_item('stage', **args)
+                    self.assertNotIn('fields', observed)
+                    result = self.reply(reply, 'advance', events=self.events)
+                    self.assertEqual('fields' in result, not change)
+                    self.assertNotIn('fields', self.reply(reply, 'advance', events=self.events))
+
+    def test_unrelated_update_does_not_revoke_a_bound_target(self):
+        self.events = [self.book]
+        self.anchor = dict(self.first, telegram=self.peer, related=self.first)
+        plan = self.run_item('stage', telegram=self.peer, operation='update', event=self.book,
+                             change='shorten', minutes=30, ask=True, events=self.events)
+        reply = self.plan_reply(plan)
+        for relation in ('related', 'replaces'):
+            unrelated = self.run_item('stage', request=relation, telegram=self.peer, operation='update',
+                                      event=self.call, events=self.events, ambiguous=True,
+                                      revision=plan['revision'], **{relation: self.first})
+            self.assertNotIn('fields', unrelated)
+        self.assertEqual(self.reply(reply, 'advance', events=self.events)['write'], self.first)
+
     def test_conflict_drift_during_unknown_revokes_consent_but_keeps_reply_readback(self):
         call = dict(self.call, etag='v1')
         reply = self.plan_reply(self.telegram_plan(call))

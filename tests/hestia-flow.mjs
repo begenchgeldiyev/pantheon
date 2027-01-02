@@ -869,7 +869,7 @@ async function walkDialogue(t,{fixed=false,cinema=false,afterSubmit}={}){
       [[saved.data.ref,'34',plan.title,start-3600+(fixed?0:delay)]]);
     return rows;
   }
-  return {google,bridge,plan,request,shifted,begin,offer,agree,confirm,root,native};
+  return {google,bridge,plan,request,shifted,begin,offer,agree,confirm,root,native,gateway,incoming,requests,sent};
 }
 
 test('calendar conflict: the requester accepts 18:30 and the one-hour reminder follows the walk',async t=>{
@@ -1149,10 +1149,16 @@ test('calendar conflict: changing the reminder on a yes cannot authorize the pro
   assert.deepEqual(google.writes(),[]);
 });
 
-test('calendar conflict: a private calendar item cannot be cancelled through the topic',async t=>{
-  const {google,offer,begin}=await walkDialogue(t);
+test('calendar conflict: ambiguous owner text and model-selected private IDs cannot cancel an event',async t=>{
+  const {google,offer,begin,gateway,incoming,requests,sent}=await walkDialogue(t);
   await offer();
-  const cancel=await begin('Отмени личную встречу в 18:00');
+  const count=requests.length;
+  await incoming('test',update(1203,'Отмени личную встречу в 18:00'));
+  await gateway.idle();
+  assert.equal(requests.length,count);
+  assert.match(sent.at(-1).part.text,/Укажи дату и точное время/);
+  assert.deepEqual(google.writes(),[]);
+  const cancel=await begin('Отмени прогулку');
   assert.equal((await cancel.call('calendar.cancel',{ref:'1'.padStart(32,'a'),revision:1})).status,'denied');
   assert.deepEqual(await cancel.reminders(),[]);
   await cancel.finish();

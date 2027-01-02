@@ -640,6 +640,7 @@ def resolve(db, key, item, now, status, plan):
                 if snapshot is None:
                     return receipt('unknown', plan)
                 plan['verifiedEvidence'] = snapshot
+                plan.pop('pendingEvidence', None)
             record_event(db, key[:2], plan, event)
             status = 'verified'
     db.execute(f'UPDATE operations SET status=?, plan=?, touched=? WHERE {KEY}',
@@ -769,6 +770,40 @@ class Member:
         return (self.fields.get('summary') or self.plan.get('observed', {}).get('summary')
                 or self.plan.get('title') or 'Событие')
 
+    def identifies(self, event):
+        target = (self.fields.get('eventId') or self.plan.get('readbackId')
+                  or self.plan.get('pendingEvidence', {}).get('id'))
+        if target and target == event.get('id'):
+            return True
+        return (self.status == 'unknown' and self.plan['operation'] == 'create'
+                and private_properties(event).get('pantheonRequest') == plan_marker(self.plan))
+
+    def observe(self, db, event):
+        """Check evidence for consent without treating an observation as readback."""
+        if self.status == 'verified':
+            return matches_verified(self.plan, event)
+        source = self.plan.get('sourceEvidence')
+        if self.status != 'unknown':
+            return matches_identity(self.plan, event) and (source is None or evidence_for_target(event) == source)
+        # While an update is in flight a read can show either the original
+        # event or the requested result. Neither one releases a dependent.
+        observed = evidence_for_target(event)
+        if source and observed == source:
+            return True
+        if not observed or not matches_verified(self.plan, event):
+            return False
+        if source:
+            # The provider assigns the new ETag. Other evidence is frozen.
+            patch = {k: v for k, v in self.fields.items() if k != 'eventId'}
+            if {**source, **patch, 'etag': None} != {**observed, 'etag': None}:
+                return False
+        if 'pendingEvidence' not in self.plan:
+            # Pin the first result for subsequent reads, including a delayed
+            # settlement. Do not change the lookup, receipt status or expiry.
+            self.plan['pendingEvidence'] = observed
+            db.execute(f'UPDATE operations SET plan=? WHERE {KEY}', (json.dumps(self.plan), *self.key))
+        return observed == self.plan['pendingEvidence']
+
 
 @dataclass
 class Group:
@@ -825,58 +860,67 @@ class Group:
         return [pair for pair in json.loads(encoded) if pair[0] in pending or pair[1] in pending]
 
     def has_question(self, db):
-        return self.approved or db.execute('''SELECT 1 FROM calendar_group_questions
-                                               WHERE group_id=? AND progress=?''', (self.id, self.revision)).fetchone()
+        if self.approved:
+            return True
+        # After revocation, progress can still point to an outstanding write
+        # for lookup and reconciliation. It carries no remaining consent.
+        if any(m.status == 'unknown' for m in self.members):
+            return False
+        return db.execute('SELECT 1 FROM calendar_group_questions WHERE group_id=? AND progress=?',
+                          (self.id, self.revision)).fetchone()
 
     def observe_retry(self, db, member, item, now):
         # A retry can revoke permission for remaining writes, never settle
         # an issued write or undo a verified receipt.
         pending = [m for m in self.members if m.status == 'staged']
-        if (not pending or not item.get('telegram') or self.expired(now) or not self.has_question(db)
+        if (not pending or not member.plan.get('telegramAccount') or self.expired(now) or not self.has_question(db)
                 or ('revision' in item and (type(item['revision']) is not int or item['revision'] != self.revision))):
             return
         event = item.get('event')
-        if (member.status == 'verified' and isinstance(event, dict)
-                and event.get('id') == member.fields['eventId'] and not matches_verified(member.plan, event)):
+        if isinstance(event, dict) and any(m.identifies(event) and not m.observe(db, event) for m in self.members):
             return self.stale_target(db, now)
-        if item['action'] != 'prepare':
-            return
-        external = [(ref, other[1]) for ref, other, _ in json.loads(self.conflicts) if isinstance(other, list)]
-        if member.status == 'staged':
-            shown = {'conflicts': [snapshot for ref, snapshot in external if ref == member.ref]}
-            if 'sourceEvidence' in member.plan:
-                shown['event'] = member.plan['sourceEvidence']
-            if question_evidence_changed(member.plan, shown, item):
-                return self.stale_target(db, now)
-        elif 'conflicts' in item and self.partial_conflicts_changed(pending, external, item['conflicts']):
+        if item['action'] == 'prepare' and self.retry_conflicts_changed(db, member, pending, item):
             return self.stale_target(db, now)
 
-    def partial_conflicts_changed(self, pending, external, conflicts):
-        # A retry of an issued write only describes conflicts for that item.
-        # Check each observed event, without inferring the absence of others.
+    def retry_conflicts_changed(self, db, member, pending, item):
+        # Only the retried proposal has a complete list. For other members,
+        # check supplied observations without inferring anything from omissions.
+        if member.status == 'staged':
+            if (item.get('ask') or 'conflicts' in item) and (item.get('error') or item.get('rejected')):
+                return True
+            if member.plan['operation'] == 'update' and (item.get('ask') or 'event' in item):
+                if not isinstance(item.get('event'), dict) or not member.identifies(item['event']):
+                    return True
+        if 'conflicts' not in item:
+            return member.status == 'staged' and item.get('ask')
+        conflicts = item['conflicts']
         if not isinstance(conflicts, list):
             return True
-        expected = {snapshot['id']: snapshot for ref, snapshot in external if any(m.ref == ref for m in pending)}
-        # Another group target may itself be listed as busy at its original time.
-        for m in self.members:
-            snapshot = m.plan.get('verifiedEvidence' if m.status == 'verified' else 'sourceEvidence')
-            if m.status != 'unknown' and snapshot:
-                expected[snapshot['id']] = snapshot
+        external = [(ref, other[1]) for ref, other, _ in json.loads(self.conflicts)
+                    if isinstance(other, list) and any(m.ref == ref for m in pending)]
+        expected = {snapshot['id']: snapshot for _, snapshot in external}
+        required = {snapshot['id'] for ref, snapshot in external if ref == member.ref}
+        seen = set()
         for event in conflicts:
-            if not isinstance(event, dict) or not isinstance(event.get('id'), str):
+            if not isinstance(event, dict) or not isinstance(event.get('id'), str) or event['id'] in seen:
                 return True
-            if event['id'] in expected:
+            seen.add(event['id'])
+            target = next((m for m in self.members if m.identifies(event)), None)
+            if target:
+                if not target.observe(db, event):
+                    return True
+            elif event['id'] in expected:
                 if evidence_for_target(event) != expected[event['id']]:
                     return True
             elif event.get('status') != 'cancelled':
                 observed = evidence_for_target(event)
                 if observed is None or any(overlap(m.fields, observed) for m in pending):
                     return True
-        return False
+        return not required <= seen
 
     def checked_snapshot(self, db, item, now, *, promoting=False):
         """Check consent even when this observation cannot itself grant a write."""
-        current = snapshot_conflicts(db, self.members, item)
+        current = snapshot_conflicts(db, self.members, item, approved=self.approved)
         if current is None:
             return None
         if self.single_conflicts is not None:
@@ -955,21 +999,21 @@ def overlap(a, b):
 def current_target(db, member, event, window):
     """A fresh snapshot must still identify the event and the choice we planned for."""
     plan, scope = member.plan, member.key[:2]
-    if not matches_identity(plan, event) or not matches_latest(db, scope, plan, event):
+    if not member.observe(db, event):
         return False
-    expected = plan.get('verifiedEvidence' if member.status == 'verified' else 'sourceEvidence')
-    if expected is not None and event_evidence(event) != expected:
+    if member.status == 'unknown':
+        return True  # Its own pending write cannot be a competing change.
+    if not matches_latest(db, scope, plan, event):
         return False
     if member.status == 'verified':
-        if plan.get('telegramAccount') and expected is None:
+        if plan.get('telegramAccount') and 'verifiedEvidence' not in plan:
             # A pre-existing single has no group snapshot. Promotion persists
             # this first observation alongside its original verified receipt.
             plan['verifiedEvidence'] = event_evidence(event)
         saved = event_choice(db, scope, plan)
         return (not pending_change(db, scope, plan, {'event': event}, granting=True, linked=True)
                 and bind_identity(db, scope, plan, confirming=True)
-                and (classification(saved) if saved else None) == plan.get('classification')
-                and matches_result(plan, event) and not partial_evidence(plan, event))
+                and (classification(saved) if saved else None) == plan.get('classification'))
     if (pending_change(db, scope, plan, {'event': event}, granting=True, linked=True)
             or event_choice(db, scope, plan) != plan.get('originalChoice')
             or not bind_identity(db, scope, plan, confirming=True)):
@@ -1025,16 +1069,16 @@ def external_evidence_error(db, members, busy):
     return None
 
 
-def snapshot_conflicts(db, members, item):
+def snapshot_conflicts(db, members, item, *, approved=False):
     try:
         supplied = item.get('event') if item.get('operation') == 'update' else None
-        return compare_snapshot(db, members, item.get('events'), supplied)
+        return compare_snapshot(db, members, item.get('events'), supplied, approved)
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         # An unreadable snapshot must revoke consent in this transaction.
         return None
 
 
-def compare_snapshot(db, members, events, supplied):
+def compare_snapshot(db, members, events, supplied, approved):
     """Bind consent to the exact overlapping pairs, even for equal overlap windows."""
     if not isinstance(events, list):
         return None
@@ -1051,23 +1095,25 @@ def compare_snapshot(db, members, events, supplied):
     final = []
     for m in members:
         target = m.fields.get('eventId')
+        checking = approved and m.plan.get('telegramAccount')
         if m.status == 'unknown' and m.plan['operation'] == 'create':
             # A create may appear in the snapshot before its readback. Count
-            # it once, without recording an ID or settling the receipt.
-            marker = plan_marker(m.plan)
-            matches = [event for event in events if event.get('status') != 'cancelled'
-                       and private_properties(event).get('pantheonRequest') == marker]
-            if marker and len(matches) == 1 and matches_identity(m.plan, matches[0]):
+            # it once, without changing its lookup or settling the receipt.
+            matches = [event for event in events if m.identifies(event)
+                       and (checking or event.get('status') != 'cancelled')]
+            if checking and (len(matches) > 1 or (not matches and 'pendingEvidence' in m.plan)):
+                return None
+            if len(matches) == 1 and (checking or matches_identity(m.plan, matches[0])):
                 target = matches[0]['id']
         if target:
             current, window = busy.pop(target, (None, None))
             # An issued write may have taken effect. Readback gates all further writes.
-            if m.status != 'unknown':
+            if m.status != 'unknown' or checking:
                 if not current_target(db, m, current, window):
                     return None
                 # The update's own read may contradict an older list read.
                 # Check both before a replay or category question can return.
-                if supplied and supplied.get('id') == target and (supplied.get('status') == 'cancelled'
+                if supplied and m.identifies(supplied) and (supplied.get('status') == 'cancelled'
                         or not current_target(db, m, supplied, interval(supplied))):
                     return None
             if supplied and supplied.get('id') == target:
@@ -1820,16 +1866,17 @@ def handle_operation(db, key, item, now):
     linked = shown_revision is not None
     preparing = action == 'prepare' and item.get('operation') == plan['operation']
     same_hint = plan.get('scheduleHint') == item.get('scheduleHint')
-    if fresh and telegram and account == stored_account:
+    if fresh and stored_account and (account == stored_account or (not telegram and action == 'resolve')):
         if (preparing and status == 'confirm' and linked and revision_matches and shown_revision == revision
                 and question_evidence_changed(plan, json.loads(snapshot_json), item)):
             db.execute(f"UPDATE operations SET status='stale' WHERE {KEY}", key)
             return {'status': 'stale'}
         if ((preparing and same_hint and status in ('staged', 'unknown', 'verified'))
-                or (action == 'resolve' and status == 'verified' and 'event' in item)):
+                or (action == 'resolve' and status in ('unknown', 'verified') and 'event' in item)):
             group, pos = find_group(db, key)
             if group and group.id is not None:
                 stale = group.observe_retry(db, group.members[pos], item, now)
+                plan = group.members[pos].plan
                 if stale and preparing and status != 'unknown':
                     return stale
     if action == 'bind' or reply:

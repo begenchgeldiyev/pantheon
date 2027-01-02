@@ -2948,6 +2948,144 @@ class CalendarTest(unittest.TestCase):
                                          'staged')
                     self.assertNotIn('fields', self.reply(reply, 'advance', events=self.events, at=105))
 
+    def test_member_observations_before_and_after_readback_cannot_restore_revoked_consent(self):
+        self.book['etag'] = 'bk-1'
+        for verified in (False, True):
+            for path in ('advance', 'stage', 'prepare', 'meal-conflicts'):
+                for case in ('same', 'original', 'changed-first', 'changed-last', 'cancelled', 'etag'):
+                    with self.subTest(verified=verified, path=path, case=case):
+                        self.db = self.root / f'member-{verified}-{path}-{case}.sqlite'
+                        reply = self.plan_reply(self.telegram_plan(self.call))
+                        state = self.reply(reply, 'advance', events=self.events)
+                        moved = dict(self.book, **state['fields'], etag='bk-2')
+                        if verified:
+                            state = self.reply(reply, 'settle', related=self.first, event=moved)
+                        before = self.run_item('status', telegram=self.peer, at=104)
+                        changed = dict(moved, **self.window('12:00', '13:24'), etag='bk-3')
+                        other = {'same': moved, 'original': self.book, 'cancelled': dict(moved, status='cancelled'),
+                                 'etag': dict(moved, etag='bk-3')}.get(case, changed)
+                        reads = [other, moved] if case == 'changed-first' else [moved, other]
+                        for observed in reads:
+                            events = [observed, self.call]
+                            if path == 'advance':
+                                # A current non-Reply can observe but never consume the Reply's grant.
+                                retry = self.finalize(state, events=events, at=104)
+                            elif path == 'meal-conflicts':
+                                retry = self.run_item('prepare', **self.latest, telegram=self.peer, at=104,
+                                                      operation='create', summary='Обед', scheduleHint=self.hint,
+                                                      ask=True, conflicts=events, **self.window('12:30', '13:10'))
+                            else:
+                                args = dict(telegram=self.peer, operation='update', event=observed, change='shorten',
+                                            minutes=30, scheduleHint=dict(title='Чтение', end='12:30'))
+                                if path == 'stage':
+                                    # Either read can contradict an otherwise compatible snapshot.
+                                    args['events'] = [moved, self.call] if case == 'changed-first' else events
+                                    if case == 'changed-last':
+                                        args['event'] = moved
+                                else:
+                                    args.update(ask=True, conflicts=[])
+                                retry = self.run_item(path, **args, at=104)
+                            self.assertNotIn('fields', retry)
+                            self.assertNotIn('question', retry)
+                            self.assertEqual(self.run_item('status', telegram=self.peer, at=104), before)
+                        if not verified:
+                            lookup = self.reply(reply, 'advance', events=[moved, self.call], at=105)
+                            self.assertEqual(lookup['lookup'], before['lookup'])
+                            self.reply(reply, 'settle', related=self.first, event=moved, at=106)
+                        self.assertEqual(self.run_item('status', telegram=self.peer, at=107)['status'], 'verified')
+                        result = self.reply(reply, 'advance', events=[moved, self.call], at=108)
+                        allowed = case == 'same' or (not verified and case == 'original')
+                        self.assertEqual('fields' in result, allowed)
+                        self.assertEqual(self.run_item('status', **self.latest, telegram=self.peer, at=108)['status'],
+                                         'unknown' if allowed else 'staged')
+                        self.assertNotIn('fields', self.reply(reply, 'advance', events=[moved, self.call], at=109))
+
+    def test_contradictory_readback_keeps_lookup_but_revokes_remaining_permission(self):
+        telegram = dict(telegram=self.peer)
+        for action, origin in (('resolve', {}), ('resolve', telegram), ('settle', telegram)):
+            for case in ('original', 'changed', 'cancelled'):
+                with self.subTest(action=action, origin=origin, case=case):
+                    self.db = self.root / f'readback-{action}-{bool(origin)}-{case}.sqlite'
+                    reply = self.plan_reply(self.telegram_plan(self.call))
+                    move = self.reply(reply, 'advance', events=self.events)
+                    moved = dict(self.book, **move['fields'], etag='bk-2')
+                    observed = {'original': self.book, 'changed': dict(moved, **self.window('12:00', '13:24')),
+                                'cancelled': dict(moved, status='cancelled')}[case]
+                    args = {'related': self.first} if action == 'settle' else {}
+                    pending = self.run_item(action, event=observed, at=104, **origin, **args)
+                    self.assertEqual(pending['lookup'], {'eventId': self.book['id']})
+                    self.assertNotIn('fields', pending)
+                    self.reply(reply, 'settle', related=self.first, event=moved, at=105)
+                    self.assertEqual(self.run_item('status', telegram=self.peer, at=106)['status'], 'verified')
+                    result = self.reply(reply, 'advance', events=[moved, self.call], at=106)
+                    self.assertEqual('fields' in result, case == 'original')
+
+    def test_in_flight_create_observations_do_not_change_marker_lookup(self):
+        for case in ('same', 'missing-marker', 'cancelled', 'other-id', 'missing-event'):
+            with self.subTest(case=case):
+                self.db = self.root / f'observed-create-{case}.sqlite'
+                self.events = [self.call]
+                self.anchor = dict(self.lunch, telegram=self.peer, related=self.lunch)
+                first = self.run_item('stage', telegram=self.peer, operation='create', summary='Чтение',
+                                      events=self.events, **self.window('12:00', '12:30'))
+                plan = self.run_item('stage', **self.lunch, telegram=self.peer, operation='create', summary='Обед',
+                                     related=self.first, revision=first['revision'], events=self.events,
+                                     **self.window('12:30', '13:10'))
+                reply = self.plan_reply(plan)
+                write = self.reply(reply, 'advance', events=self.events)
+                book = dict(write['fields'], id='book', etag='v1')
+                observed = {'same': book, 'missing-marker': dict(book, extendedProperties={}),
+                            'cancelled': dict(id='book', status='cancelled'), 'other-id': dict(book, id='other'),
+                            'missing-event': None}[case]
+                for event in (None, book, observed):
+                    events = [event, self.call] if event else [self.call]
+                    pending = self.reply(reply, 'advance', events=events)
+                    self.assertEqual(pending['lookup'], book['extendedProperties']['private'])
+                    self.assertNotIn('fields', pending)
+                self.reply(reply, 'settle', related=self.first, event=book)
+                self.assertEqual(self.run_item('status', telegram=self.peer, at=104)['status'], 'verified')
+                result = self.reply(reply, 'advance', events=[book, self.call], at=104)
+                self.assertEqual('fields' in result, case == 'same')
+
+    def test_repeated_lunch_prepare_checks_internal_reading_separately_from_external_call(self):
+        self.events = [self.book, self.call]
+        cut = dict(self.first, telegram=self.peer, operation='update', event=self.book,
+                   scheduleHint=dict(title='Чтение', end='12:30'), **self.window('12:00', '12:30'))
+        meal = dict(self.lunch, telegram=self.peer, operation='create', summary='Обед',
+                    scheduleHint=dict(title='обед', start='12:30', end='13:10'), **self.window('12:30', '13:10'))
+        for order in ('promoted', 'meal-first', 'reading-first'):
+            for case, observations, allowed in (
+                    ('same', self.events, True), ('external-only', [self.call], True),
+                    ('changed', [dict(self.book, etag='new'), self.call], False),
+                    ('cancelled', [dict(self.book, status='cancelled'), self.call], False),
+                    ('missing-call', [self.book], False)):
+                with self.subTest(order=order, case=case):
+                    self.db = self.root / f'meal-{order}-{case}.sqlite'
+                    first, last, source, anchor = ((cut, meal, self.first, self.lunch) if order == 'reading-first'
+                                                   else (meal, cut, self.lunch, self.first))
+                    if order == 'promoted':
+                        proposal = self.run_item('prepare', **meal, ask=True, conflicts=self.events)
+                        self.assertEqual(self.bind(proposal, **self.lunch), {'status': 'bound'})
+                        initial = self.run_item('inspect', telegram=self.peer, related=self.lunch)
+                    else:
+                        initial = self.run_item('stage', **first, events=self.events)
+                    plan = self.run_item('stage', **last, related=source, events=self.events,
+                                         revision=initial['revision'])
+                    self.assertEqual(plan['conflicts'], [self.window('13:00', '13:10')])
+                    self.anchor = dict(anchor, telegram=self.peer, related=anchor, scheduleHint=last['scheduleHint'])
+                    reply = self.plan_reply(plan)
+                    for conflicts in (observations, self.events):
+                        retry = self.run_item('prepare', **meal, ask=True, conflicts=conflicts)
+                        self.assertNotIn('fields', retry)
+                        self.assertNotIn('question', retry)
+                    write = self.reply(reply, 'advance', events=self.events)
+                    self.assertEqual('fields' in write, allowed)
+                    if allowed:
+                        self.assertEqual(write['write'], self.first)
+                        moved = dict(self.book, **write['fields'])
+                        self.reply(reply, 'settle', related=self.first, event=moved)
+                        self.assertEqual(self.reply(reply, 'advance', events=[moved, self.call])['write'], self.lunch)
+
     def test_reading_retry_observes_partial_conflicts_for_remaining_lunch(self):
         call = dict(self.call, etag='c1')
         changed = dict(call, etag='c2', **self.window('12:10', '13:20'))

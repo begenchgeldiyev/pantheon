@@ -1023,6 +1023,77 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         moved = {**plan['events'][0], **write['fields'], 'etag': 'book-v2'}
         return plan, question, dict(reply, action='settle', related=write['write'], event=moved)
 
+    def test_in_flight_reading_observations_survive_delayed_readback(self):
+        cases = [('advance', 'extended'), ('stage', 'cancelled'), ('prepare', 'extended'),
+                 ('advance', 'same'), ('stage', 'original'), ('prepare', 'same')]
+        for index, (action, change) in enumerate(cases):
+            with self.subTest(action=action, change=change):
+                first = 41 + 4 * index
+                calendar = f'{action}-{change}'
+                plan, question, settle = self.issue_reading_before_lunch(first, calendar)
+                book, call = plan['events']
+                moved = settle['event']
+                observed = {'extended': dict(moved, end='2026-12-24T13:24:00+07:00', etag='book-v3'),
+                            'cancelled': dict(moved, status='cancelled'), 'same': moved, 'original': book}[change]
+                reply = dict(body='Да', reply=question, calendar=calendar, action='advance')
+                # Seeing the expected result again cannot erase a contradictory observation.
+                for event, path in [(moved, 'advance'), (observed, action), (moved, 'advance')]:
+                    if path == 'advance':
+                        result = self.call(first + 3, **reply, events=[event, call])
+                        self.assertEqual((result['status'], result['write'], result['lookup']),
+                                         ('unknown', settle['related'], {'eventId': book['id']}))
+                    else:
+                        evidence = dict(events=[event, call]) if path == 'stage' else dict(ask=True, conflicts=[])
+                        result = self.call(first, calendar=calendar, body='Чтение до 1230', item='cut',
+                                           action=path, operation='update', event=event,
+                                           start=moved['start'], end=moved['end'], **evidence)
+                    self.assertNotIn('denied', result)
+                    self.assertNotIn('fields', result)
+                    self.assertNotIn('question', result)
+                settled = self.call(first + 3, **settle)
+                self.assertIn('Проверено — Чтение 12:00–12:30', settled['summary'])
+                self.assert_lunch_permission(first + 2, question, [moved, call], calendar=calendar,
+                                             allowed=change in ('same', 'original'), item='extend')
+
+    def test_promoted_lunch_retry_compares_the_original_reading_in_its_conflicts(self):
+        book = dict(id='book', summary='Чтение', start=CREATE['end'], end='2026-12-24T13:00:00+07:00', etag='v1')
+        call = dict(id='call', summary='Звонок', start=book['end'], end='2026-12-24T14:00:00+07:00', etag='v1')
+        events = [book, call]
+        for index, calendar in enumerate(('identical', 'changed', 'external-only')):
+            with self.subTest(calendar=calendar):
+                first = 41 + 3 * index
+                meal = dict(calendar=calendar, body='с 1230до1310 обед', item='meal', action='prepare',
+                            operation='create', summary='Обед', start='2026-12-24T12:30:00+07:00',
+                            end='2026-12-24T13:10:00+07:00', ask=True)
+                proposal = self.call(first + 1, **meal, conflicts=events)
+                self.assertEqual(proposal['questionStatus'], 'accepted')
+                lunch = dict(request=str(first + 1), item='meal')
+                cut = dict(calendar=calendar, body='Чтение до 1230', item='reading')
+                inspected = self.call(first, **cut, action='inspect', related=lunch)
+                plan = self.call(first, **cut, action='stage', operation='update', event=book, events=events,
+                                 start=book['start'], end=meal['start'], related=lunch, revision=inspected['revision'])
+                self.assertEqual(plan['conflicts'], [dict(start=call['start'], end=meal['end'])])
+                reading = dict(request=str(first), item='reading')
+                asked = self.call(first, **cut, action='advance', related=reading,
+                                  revision=plan['revision'], events=events)
+                conflicts = {'identical': events, 'changed': [dict(book, etag='v2'), call],
+                             'external-only': [call]}[calendar]
+                retry = self.call(first + 1, **meal, conflicts=conflicts)
+                self.assertNotIn('denied', retry)
+                self.assertNotIn('fields', retry)
+                self.assertNotIn('question', retry)
+                reply = dict(calendar=calendar, body='Да', reply=asked['question'])
+                write = self.call(first + 2, **reply, action='advance', events=events)
+                self.assertNotIn('denied', write)
+                self.assertNotIn('question', write)
+                if calendar == 'changed':
+                    self.assertNotIn('fields', write)
+                    continue
+                self.assertEqual((write.get('status'), write.get('write')), ('ready', reading))
+                moved = {**book, **write['fields'], 'etag': 'book-v2'}
+                self.call(first + 2, **reply, action='settle', related=reading, event=moved)
+                self.assert_lunch_permission(first + 1, asked['question'], [moved, call], calendar=calendar, allowed=True)
+
     def test_verified_reading_retry_rechecks_consent_before_lunch(self):
         cases = [('prepare', 'restored'), ('prepare', 'etag'), ('prepare', 'cancelled'),
                  ('prepare', 'same'), ('prepare', 'foreign'), ('partial', 'etag'), ('partial', 'same'),

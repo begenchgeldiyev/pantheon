@@ -26,9 +26,9 @@ import {calendarReceiptTool,photoReceiptTool,photoCaptionStart,registerCalendarQ
 import {telegramReply,delegateReply,invalidateCalendarInstruction} from './pantheon-image-reply.mjs';
 
 assert.equal(homedir(),process.cwd());
-const {request,photo,args,body,reply}=JSON.parse(readFileSync(0,'utf8'));
+const {request,photo,args,body,reply,account}=JSON.parse(readFileSync(0,'utf8'));
 const cfg={commands:{ownerAllowFrom:['telegram:123']},channels:{telegram:{}},
-  agents:{entries:{zeus:{},main:{}}},bindings:[{agentId:'zeus',match:{channel:'telegram'}}]};
+  agents:{entries:{zeus:{},main:{}}},bindings:[{agentId:'zeus',match:{channel:'telegram',accountId:account}}]};
 const origin={kind:'inter_session',sourceSessionKey:'agent:zeus:main',sourceChannel:'telegram',sourceTool:'sessions_send'};
 const provenance={...origin,sourcePromptPrefix:photoCaptionStart,telegramInstructionId:request};
 const message={message_id:Number(request),text:body,chat:{id:123,type:'private'},from:{id:123,is_bot:false}};
@@ -46,7 +46,7 @@ const api={async sendMessage(chat,text,options){
   return question;
 }};
 function turn(input) {
-  const route={agentId:'zeus',sessionKey:origin.sourceSessionKey,accountId:'default'};
+  const route={agentId:'zeus',sessionKey:origin.sourceSessionKey,accountId:account};
   const source=telegramReply(input,route,()=>cfg,api,{},cfg,true,456,undefined,registerCalendarQuestion);
   const sessionKey='agent:main:main';
   return {sessionKey,inputProvenance:{...origin,imageReplyId:delegateReply(source,sessionKey,input.text)}};
@@ -122,8 +122,9 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         plan.write_text(PLAN)
         plan.chmod(0o700)
 
-    def call(self, message_id, *, photo=False, body='Запомни правило для Маяка', reply=None, **args):
-        payload = dict(request=str(message_id), photo=photo, body=body, reply=reply,
+    def call(self, message_id, *, photo=False, body='Запомни правило для Маяка', reply=None,
+             route_account='default', **args):
+        payload = dict(request=str(message_id), photo=photo, body=body, reply=reply, account=route_account,
                        args={'calendar': 'primary', **({} if reply else {'item': 'one'}), **args})
         result = subprocess.run([self.engine, 'run.mjs'], cwd=self.home, text=True,
                                 env=dict(HOME=str(self.home), TMPDIR=str(self.home), PATH=os.defpath,
@@ -818,28 +819,36 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
                     checked = self.call(source, **original, action='resolve', event=moved)
                     self.assertEqual(checked['status'], 'verified')
 
-    def stage_conflicting_correction(self):
+    def stage_conflicting_correction(self, *, first=1, calendar='primary', promoted=False):
         noon = CREATE['end']
         half, one, ten = [f'2026-12-24T{time}:00+07:00' for time in ('12:30', '13:00', '13:10')]
         book = dict(id='book', summary='Чтение', start=noon, end=one, etag='book-v1')
         meeting = dict(id='call', summary='Звонок', start=one, end='2026-12-24T14:00:00+07:00', etag='v1')
         events = [book, meeting]
-        cut = self.call(1, body='Чтение до 1230', action='stage', item='cut', operation='update',
-                        event=book, start=noon, end=half, events=events)
-        pair = self.call(2, body='с 1230до1300 обед', action='stage', item='lunch', operation='create',
-                         summary='Обед', start=half, end=one, events=events,
-                         related=dict(request='1', item='cut'), revision=cut['revision'])
+        reading = dict(request=str(first), item='cut')
+        update = dict(calendar=calendar, body='Чтение до 1230', item='cut', operation='update',
+                      event=book, start=noon, end=half)
+        lunch = dict(calendar=calendar, body='с 1230до1300 обед', item='lunch', related=reading)
+        if promoted:
+            proposal = self.call(first, **update, action='prepare', ask=True, conflicts=[])
+            self.assertEqual(proposal['questionStatus'], 'accepted')
+            self.assertNotIn('fields', proposal)
+            cut = self.call(first + 1, **lunch, action='inspect')
+        else:
+            cut = self.call(first, **update, action='stage', events=events)
+        pair = self.call(first + 1, **lunch, action='stage', operation='create', summary='Обед',
+                         start=half, end=one, events=events, revision=cut['revision'])
         self.assertEqual(pair['conflicts'], [])
         body = 'нет, обед до 1310'
-        plan = self.call(3, body=body, action='stage', item='extend', operation='create', summary='Обед',
-                         start=half, end=ten, events=events, replaces=dict(request='2', item='lunch'),
-                         revision=pair['revision'])
+        plan = self.call(first + 2, calendar=calendar, body=body, action='stage', item='extend',
+                         operation='create', summary='Обед', start=half, end=ten, events=events,
+                         replaces=dict(request=str(first + 1), item='lunch'), revision=pair['revision'])
         self.assertEqual(plan['conflicts'], [dict(start=one, end=ten)])
         for result in (cut, pair, plan):
             self.assertNotIn('fields', result)
             self.assertNotIn('question', result)
-        return dict(body=body, action='advance', item='extend', related=dict(request='3', item='extend'),
-                    revision=plan['revision'], events=events)
+        return dict(calendar=calendar, body=body, action='advance', item='extend',
+                    related=dict(request=str(first + 2), item='extend'), revision=plan['revision'], events=events)
 
     def test_one_group_question_claim_and_stale_reply_across_restarts(self):
         finalize = self.stage_conflicting_correction()
@@ -863,11 +872,13 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
             self.assertNotIn('fields', stale)
             self.assertNotIn('question', stale)
 
-    def assert_lunch_permission(self, request, question, events, *, calendar, allowed):
+    def assert_lunch_permission(self, request, question, events, *, calendar, allowed, item='meal'):
         answer = dict(calendar=calendar, body='Да', reply=question, action='advance', events=events)
         result = self.call(request + 1, **answer)
+        self.assertNotIn('denied', result)
         if allowed:
-            self.assertEqual((result['status'], result['write']), ('ready', dict(request=str(request), item='meal')))
+            self.assertEqual((result['status'], result['write']), ('ready', dict(request=str(request), item=item)))
+            self.assertIn('fields', result)
         else:
             self.assertNotEqual(result.get('status'), 'ready')
             self.assertNotIn('fields', result)
@@ -1002,6 +1013,55 @@ class CalendarReceiptRuntimeTest(unittest.TestCase):
         self.assertEqual((done['item'], done['status']), ('extend', 'verified'))
         self.assertIn('12:30–13:10', done['summary'])
         self.assertNotIn('fields', self.call(4, **answer, action='advance', events=[moved, meeting, meal]))
+
+    def test_verified_reading_retry_rechecks_consent_before_lunch(self):
+        cases = [('prepare', 'restored'), ('prepare', 'etag'), ('prepare', 'cancelled'),
+                 ('prepare', 'same'), ('prepare', 'foreign'), ('partial', 'etag'), ('partial', 'same'),
+                 ('promoted', 'etag'), ('promoted', 'same'), ('stage', 'etag'), ('stage', 'same'),
+                 ('stage', 'current'), ('stage', 'old')]
+        for index, (path, change) in enumerate(cases):
+            with self.subTest(path=path, change=change):
+                first = 1 + 4 * index
+                calendar = f'{path}-{change}'
+                plan = self.stage_conflicting_correction(first=first, calendar=calendar, promoted=path == 'promoted')
+                book, meeting = plan['events']
+                question = self.call(first + 2, **plan)['question']
+                reply = dict(body='Да', reply=question, calendar=calendar)
+                write = self.call(first + 3, **reply, action='advance', events=plan['events'])
+                self.assertEqual(write['write'], dict(request=str(first), item='cut'))
+                moved = {**book, **write['fields'], 'etag': 'book-v2'}
+                settled = self.call(first + 3, **reply, action='settle', related=write['write'], event=moved)
+                self.assertIn('Проверено — Чтение 12:00–12:30', settled['summary'])
+
+                observed = dict(book if change == 'restored' else moved, etag='book-v3')
+                if change == 'cancelled':
+                    observed = dict(moved, status='cancelled')
+                if change == 'same':
+                    observed = moved
+                reading = dict(calendar=calendar, body='Чтение до 1230', item='cut')
+                retry = dict(action='prepare', operation='update', event=observed,
+                             start=moved['start'], end=moved['end'])
+                if path == 'stage':
+                    retry.update(action='stage', events=[observed, meeting])
+                    if change in ('current', 'old'):
+                        revision = plan['revision'] if change == 'old' else settled['revision']
+                        retry.update(related=write['write'], revision=revision)
+                elif path != 'partial':
+                    retry.update(ask=True, conflicts=[])
+                account = 'other' if change == 'foreign' else 'default'
+                repeated = self.call(first, **reading, **retry, route_account=account)
+                self.assertNotIn('denied', repeated)
+                self.assertNotIn('fields', repeated)
+                self.assertNotIn('question', repeated)
+                self.assertEqual(self.call(first, **reading, action='status')['status'], 'verified')
+
+                # The delayed Reply still carries the snapshot from the successful readback.
+                allowed = change in ('same', 'old', 'foreign')
+                self.assert_lunch_permission(first + 2, question, [moved, meeting], calendar=calendar,
+                                             allowed=allowed, item='extend')
+                if not allowed:
+                    lunch = self.call(first + 2, calendar=calendar, body=plan['body'], item='extend', action='status')
+                    self.assertEqual(lunch['status'], 'staged')
 
     def test_changed_conflict_while_reading_is_unknown_revokes_only_remaining_consent(self):
         finalize = self.stage_conflicting_correction()

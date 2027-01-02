@@ -25,7 +25,7 @@ the owner for publishable wording.
 
 ## One route to GitHub
 
-Use the [Zeus-only route](../../adr/0019-github-issues-through-zeus.md).
+Use the [Zeus-only route](../../adr/0020-github-issues-through-zeus.md).
 The gateway ties the request to the current account, chat, author and original
 instruction ID. A trusted hand-off carries that authority to the addressed
 specialist. Hestia requires the current admitted owner turn, topic and access

@@ -11,6 +11,7 @@ HELPERS = {
     'pantheon-agent-profiles.mjs': 'agent-profiles.mjs',
     'pantheon-photo-context.mjs': 'photo-context.mjs',
     'pantheon-telegram-boundary.mjs': 'telegram-boundary.mjs',
+    'pantheon-telegram-menu.mjs': 'telegram-menu.mjs',
     'pantheon-telegram-reactions.mjs': 'telegram-reactions.mjs',
     'pantheon-hestia-runtime.mjs': 'hestia-runtime.mjs',
     'pantheon-zeus-research.mjs': 'zeus-research.mjs',
@@ -23,6 +24,24 @@ ARCHIVE_SHA256 = '7cfaf55ab0335a180c33bac718e5aaa260313c1d9bd07d677c8462712f14b4
 
 def _before(anchor, code):
     return anchor, code + '\n' + anchor
+
+
+def _telegram_guidance(channel, original, replacement=''):
+    # Select a fragment inside a pinned native template literal at its source.
+    # Never run a slash-command filter over outgoing replies.
+    return original, '${' + channel + '===`telegram`?`' + replacement + '`:`' + original + '`}'
+
+
+def _telegram_budget_advice(reason):
+    # The checker has no channel. Change only the native advice in
+    # classified user-facing copy, including verbose runner details.
+    return (f'{reason}.replace('
+            '`No further history compaction can make this request fit. Use /context detail to reduce fixed context,`,'
+            '`No further history compaction can make this request fit. Reduce fixed context,`)')
+
+
+def _budget_advice(reason, channel):
+    return f'({channel}===`telegram`?{_telegram_budget_advice(reason)}:{reason})'
 
 
 def _checkpoint(prefix):
@@ -100,6 +119,10 @@ PATCHES = {
     'host-private-capabilities-Dw0-B9iW.mjs': ('4ce5e8de9fb769861cf44df6e0b4d30253310294920c49e91da5fa25829ff85e',),
     'reply-payload-ZGNrJSsP.mjs': ('2c2804c4f5ca21571a7d0301d7a4f71874a30b7ff2b04ff3d40fc46887622d10',),
     'helpers-CuzSXHEV.mjs': ('c971d7e50ee57a54251e922b69ebd9498c4e50a0686960ac20029fc921242621',),
+    'chat-commands-YWJsqdRG.mjs': ('c206d5946a0c2edf8d5b28794ba2bb1bb391e3d828b831b62ea8420c27d47108',),
+    'refresh-state-DQEO5OFV.mjs': ('67d5a04f7ce0e30ad717eb0cc80a381d6350ddf6a263c2f25abe4542156f98a1',),
+    'command-source-DRJinArP.mjs': ('83bdc29eb7387e29bc61ea538e5fa9d9649ee370eb1dd7dc5906987262e3b5e1',),
+    'mentions-unUdAIvY.mjs': ('53e5b431a65c7f03f070cff4e67e42af8caa4d3d1ffa688fa3b224eb0885fb7b',),
     'gateway-caller-context-DyUZPT5B.mjs': ('781703e5806c163abea0e011875ca7c84c7e3201759dc32a8205d3bccef9c448',),
     'session-source-authority-CmRIFlfv.mjs': ('ade5304d4436aa7a094bf6cdfe7fb318a51c7f09430788300470b3d67288e4e1',),
     # December creates a fresh caller for each embedded run before compaction.
@@ -137,6 +160,7 @@ PATCHES = {
     ),
     'runtime-snapshot-CHOx-IX-.mjs': ('bf65e873166f4329490e2f6752ee3bb6e0dca27d49ec845b37d2001c94bca87c',),
     'targets-CsXx-Ab0.mjs': ('4d9602af4faefd3d5f823fb1b344d0573c37fcb88274468fb86387407601f6bf',),
+    'account-selection-UmyVcX3v.mjs': ('572c0ca77b33fd4543c5ad455c4c244e066b7b995486cf5dbed8dc1f3658ecd4',),
     'deliver-prepare-DzGX9sJ5.mjs': ('a588dfb300df3783eb0a3b4a681fb1c906701e47ca015492dab7b9008ac25b0b',),
     'hooks-D0igLe1v.mjs': (
         'f44fdf9afd293bc2f29d267cb7a3f4ea1ac0ac2f7702cc55910b2dc1403232ba',
@@ -150,8 +174,19 @@ PATCHES = {
     ),
     'deliver-hooks-C_IGrVxf.mjs': (
         'e11c4b09126d82ea5ef6a808e43f50bacc8c4348754783fccc643230ccee7051',
-        _before('async function runReplyPayloadSendingHook(e,t=getGlobalHookRunner()){',
-                'import {allowTelegram,protectedTurn} from "./pantheon-telegram-boundary.mjs";'),
+        ('async function runReplyPayloadSendingHook(e,t=getGlobalHookRunner()){', '''
+          import {allowTelegram,protectedTurn,formatTelegramFinal} from "./pantheon-telegram-boundary.mjs";
+          async function runReplyPayloadSendingHook(e,t){
+            const payload=await runNativeReplyHook(e,t);
+            return payload && e.kind==='final' && e.channel==='telegram' && e.sessionKey==='agent:zeus:main'
+              ?formatTelegramFinal(payload,e.context,e.pantheonMessageId):payload;
+          }
+          async function runNativeReplyHook(e,t=getGlobalHookRunner()){'''),
+        ('payload:e,kind:a.kind,channel:s.Surface??s.Provider,', '''
+          payload:e,kind:a.kind,channel:s.Surface??s.Provider,
+          pantheonMessageId:s.ChatType==='direct' && c.threadId==null && s.SenderIsBot===false &&
+            s[Symbol.for('pantheon.telegram.reply-id')]===c.messageId ? c.messageId : undefined,'''),
+        ('payload:e.payload,kind:e.hook.kind,', 'payload:e.payload,kind:e.hook.kind,pantheonMessageId:e.hook.pantheonMessageId,'),
         _before('if(!t?.hasHooks(`reply_payload_sending`))return e.payload;',
                 'if(!await allowTelegram("reply",e))return null;'),
         ('const r=await t.runReplyPayloadSending({payload:e.payload,',
@@ -165,11 +200,369 @@ PATCHES = {
          'catch{return protectedTurn(e.sessionKey)?{...unchanged(),cancelled:true}:unchanged()}}'
          'async function applyReplyPayloadSendingHook'),
     ),
-    'outbound-adapter-AogTtxr2.mjs': ('8563f1c4ad2a0af8819bfaf3f369dedcc87ce11081394583620a5c0185d7e812',),
+    # The durable queue otherwise opts plain text into one blind replay after
+    # an ambiguous submission. This includes the text returned when TTS fails.
+    'delivery-queue-reconciliation-E_Cg_R_W.mjs': (
+        'c986ebf00d407b747e9e5476c64980810cba49fca86c0ecbb39dc09f5ceadec4',
+        ('function isOrdinaryFinalText(e,t){const n=e[0];', '''
+          import {c as replyMetadata} from './reply-payload-ZGNrJSsP.mjs';
+          function isOrdinaryFinalText(e,t){const n=e[0];
+            if(replyMetadata(n)?.pantheonFormattedReply)return false;'''),
+    ),
+    'route-reply-T6z4XRpg.mjs': (
+        '94138e10666846be6d67718d500297d411386e14028b1dc621933dca43d2148e',
+        ('replyPayloadSendingHook:{kind:e.replyKind,channel:d,',
+         'replyPayloadSendingHook:{kind:e.replyKind,channel:d,...N==null&&e.pantheonMessageId?'
+         '{pantheonMessageId:e.pantheonMessageId}:{},'),
+    ),
+    # Telegram can handle message.send directly, bypassing outbound batch hooks.
+    # Carry native hand-off provenance outside model-controlled action parameters.
+    'openclaw-tools-D0iswJkw.mjs': (
+        'fb5ca89ed52fda607f59e3247e7ac5029a410e8e915572f022cb8713874c8f81',
+        ('sourceReplySessionKey:e?.runSessionKey,sessionId:e?.sessionId,',
+         'sourceReplySessionKey:e?.runSessionKey,pantheonSource:y==="send"?e?.inputProvenance:undefined,sessionId:e?.sessionId,'),
+        ('(buttons or `/approve`)', '("+(e.agentChannel===`telegram`?"buttons":"buttons or `/approve`")+")'),
+    ),
+    'fetch-transport-CVypkW4U.mjs': ('6063a0e22de5dba1da23109c1faa0092579a2e2f3fb07a182a1348f47c8d6b0d',),
+    'delivery-recovery.shared-LpqALh5u.mjs': ('f697c15f80bd8004ebe8ac90a40538461842a4b3a7e0f2c02972859830af3806',),
+    'send-C1UedaRS.mjs': (
+        '4e2def1cce367f28915c962707f9b609c838421d0fdc90d904dbb742626bf23d',
+        # The SDK unwraps an OutboundDeliveryError into n only before any
+        # submission and without held custody. Preserve just the rejection
+        # signal across UNAVAILABLE, leaving partial and queued results alone.
+        _before('const o=errorShape(ErrorCodes.UNAVAILABLE,a?.message??String(e.err),', '''
+          if(e.channel==='telegram'&&!i&&!a&&!e.err?.sentBeforeError&&
+             typeof n?.error_code==='number'&&n.error_code>=400&&n.error_code<500) {
+            const error=errorShape(ErrorCodes.UNAVAILABLE,'Telegram rejected the request.',
+              {details:{pantheonTelegramRejected:true}});
+            return createGatewayInflightResult({...e,result:{ok:false,error},meta:{error:error.message}});
+          }'''),
+    ),
+    'message-action-runner-DstLiQFF.mjs': (
+        '7a99bd6cbe6930d4b1c5dc5c1c8113d7f43f64a9c831111de57925754eb81c7b',
+        _before('async function executeMessageSend(e){',
+                'import {formatSpecialistReply,submitSpecialistReply,UnknownSpecialistSubmission} from "./pantheon-telegram-boundary.mjs";'),
+        _before('if(w!==m.payload){m=updateSendPayloadPartsFromReplyPayload(m,w);', '''
+          let pantheonReplyTo;
+          if(!o && r==='telegram' && v==null && y?.threadId==null && !n.buffer && !m.forceDocument &&
+             c.actionOrigin==='message-tool' && !c.messageActionAuthorization?.scheduled) {
+            throwIfAborted(d);
+            const formatted=await formatSpecialistReply(w,c,l,a,p);
+            if(formatted!==w)pantheonReplyTo=p;
+            w=formatted;
+          }'''),
+        ('executeGatewayAction(e,{action:f,reply:S,result:',
+         'executeGatewayAction(e,{action:f,reply:S,pantheonReplyTo,result:'),
+        # Intercept only the request after the native handoff check, before
+        # timeout reconciliation can submit it again. Skip delivery accounting.
+        ('assertOutboundHandoffCurrent(i);return request(m)',
+         'assertOutboundHandoffCurrent(i);return t.pantheonReplyTo?submitSpecialistReply(t.pantheonReplyTo,()=>request(m)):request(m)'),
+        ('function projectGatewayQueuedDeliveryResult(e){', '''
+          function projectGatewayQueuedDeliveryResult(e){
+            if(e instanceof UnknownSpecialistSubmission)return e.receipt;'''),
+    ),
+    # Reuse the configured route without inspecting or touching runtime bindings.
+    'outbound-adapter-AogTtxr2.mjs': (
+        '8563f1c4ad2a0af8819bfaf3f369dedcc87ce11081394583620a5c0185d7e812',
+        ('function prepareTelegramConversationRoute(e){', 'export function prepareTelegramConversationRoute(e){'),
+    ),
     'polling-session-BdBWkWLx.mjs': ('783c7a07ba5ad85201d6a44d1478cd8e510707a7a9dc6f88051293fd7530b73c',),
     'webhook-tgKPL2cp.mjs': ('d28549b2b9fff6ec53e625a96439068bd16b29626a5cea334469d16e03ce14d6',),
+    # Native Telegram cards and the loaded channel's forwarding renderer
+    # share the exec text builder. Leave typed actions and decisions intact.
+    'approval-handler.runtime-AhbQ1KDy.mjs': (
+        '6a8d97681a13b27a65256c0aec02fe0accc793e2526cc63a2226bd45f5c6cc0e',
+        ('buildExecApprovalPendingReplyPayload({approvalId:', 'buildExecApprovalPendingReplyPayload({channel:`telegram`,approvalId:'),
+        ('buildPluginApprovalPendingReplyPayload({request:', 'buildPluginApprovalPendingReplyPayload({channel:`telegram`,request:'),
+    ),
+    'monitor-BoyJssom.mjs': (
+        '9f41fc233e916c4f5964aa9e605cdc629415d2d3f15f58a89c12b0e28993d1e3',
+        ('buildTypedExecApprovalPendingReplyPayload({approvalId:',
+         'buildTypedExecApprovalPendingReplyPayload({channel:`telegram`,forwarded:true,approvalId:'),
+    ),
+    'exec-approval-reply-DIooKhxO.mjs': (
+        'e533687d92bf55c1d8eb91e16a67c0130748422b75dcea6c474d544edd8a5f68',
+        ('const r=buildExecApprovalActionDescriptors({approvalCommandId:t,',
+         'const r=e.channel===`telegram`?[]:buildExecApprovalActionDescriptors({approvalCommandId:t,'),
+        _before('if(i){o.push(`Run:`);', '''
+          if(e.channel==='telegram'&&e.forwarded)o.push('Review this request in the Control UI.');'''),
+    ),
+    'approval-renderers-BYRvBTl-.mjs': (
+        'cad358806c5fc97d7ae2b3152fb18081a0a980a0261f0246359aeefac7e674fe',
+        ('buildPluginApprovalRequestMessage(e.request,e.nowMs),allowedDecisions:e.allowedDecisions',
+         'buildPluginApprovalRequestMessage(e.request,e.nowMs,e.channel),allowedDecisions:e.allowedDecisions'),
+    ),
+    'plugin-approvals-CDaXyRZo.mjs': (
+        'e271ad0a4c19e7054e43d3ef654812719b8e17fb7e3cfb7943e39f8c92a85a08',
+        ('function buildPluginApprovalRequestMessage(e,t){', 'function buildPluginApprovalRequestMessage(e,t,channel,forwardHint){'),
+        ('n.push(`Reply with: /approve ', '''
+          if(channel==='telegram'){if(forwardHint)n.push(forwardHint)}
+          else n.push(`Reply with: /approve '''),
+    ),
+    # Generic forwarding can target several channels for the same request.
+    # Select text per destination, even when no native renderer is loaded.
+    'server-aux-handlers-DvBa2nR5.mjs': (
+        '8ca3c618ccbfcb7bb914e61b4fdcab6d4d5f8b421cfacd12d8afd4450551b00e',
+        ('function buildForwardedExecApprovalRequest(e,t){', '''
+          const reviewInControlUi='Review this request in the Control UI.';
+          function buildForwardedExecApprovalRequest(e,t,channel){'''),
+        ('i.push(`Approval: awaiting your decision in this chat.`);',
+         'i.push(channel===`telegram`?reviewInControlUi:`Approval: awaiting your decision in this chat.`);'),
+        ('i.push(`Reply with: /approve ', 'if(channel!==`telegram`)i.push(`Reply with: /approve '),
+        ('buildForwardedExecApprovalRequest(e.request,e.nowMs)',
+         'buildForwardedExecApprovalRequest(e.request,e.nowMs,normalizeMessageChannel(e.target.channel))'),
+        ('text:buildPluginApprovalRequestMessage(e.request,e.nowMs)',
+         'text:buildPluginApprovalRequestMessage(e.request,e.nowMs,normalizeMessageChannel(e.target.channel),reviewInControlUi)'),
+        ('`Reply with: /approve ${t.id} ', 'normalizeMessageChannel(e.target.channel)===`telegram`?reviewInControlUi:`Reply with: /approve ${t.id} '),
+    ),
+    # An inline exec approval also produces tool content and a separate
+    # deterministic card. Only the latter should supply interactive actions.
+    'bash-tools-D4gAMicm.mjs': (
+        '8ed34b36518bbc2667aa9cd361e8358a9ac41bf545eb031dbe2108de1db9a14c',
+        ('buildApprovalPendingMessage({warningText:', 'buildApprovalPendingMessage({channel:e.initiatingSurface.channel,warningText:'),
+        ('n.push(`Reply with: /approve ', 'if(e.channel!==`telegram`)n.push(`Reply with: /approve '),
+        ('n.push(`If the short code is ambiguous,', 'if(e.channel!==`telegram`)n.push(`If the short code is ambiguous,'),
+    ),
+    'embedded-agent-subscribe-BSGhqxNz.mjs': (
+        'ea32aec97b399b3960e736ff19bc6f8e6b795bce3421bdcda80ab8393399e5c9',
+        ('buildTypedExecApprovalPendingReplyPayload(u)', 'buildTypedExecApprovalPendingReplyPayload({...u,channel:t.params.messageChannel})'),
+    ),
+    'approval-native-route-coordinator-BK4rA3Lo.mjs': (
+        '5a2739f5091b3ce43a783f4b52cf305915c2334edfe24fc533711bcf8197c1ae',
+        # Only the manual fallback, after the coordinator has checked for
+        # successful or uncertain submissions and resolved the notice target.
+        _before('const t=e.approvalKind===`exec`&&e.request.id.length>8?', '''
+          if(normalizeLowercaseStringOrEmpty(i.channel)==='telegram')
+            return `Approval required. OpenClaw couldn’t deliver the approval request automatically. Open the Control UI to review it.`;'''),
+    ),
+    'request-budget-BFwR0oll.mjs': ('3acbce8430f765c941ebe3e68b48f48a6590c0cbf7f7080dc610f300f69bcad7',),
+    'provider-failure-payload-BPIbN3Er.mjs': (
+        'db9bb7051130548938c3b3a99c137ef9ee6f481dadb40f8032a891ceadbc9bc1',
+        # Only the native recovery actions render /model and /login. Keep
+        # the cause, retry deadline and any settings link.
+        ('resolveProviderFailureNotice(e.failure,{...!r?t:void 0,',
+         'resolveProviderFailureNotice(e.failure,{...!r?t:void 0,...i===`telegram`?{allowedRecovery:[]}:{},'),
+    ),
+    'provider-login-recovery-IAJ9-ny2.mjs': (
+        '2e7d7947fc0bcad64ec32df89c3b8b88f37986c8b5c8613a5c7c31d080bfd256',
+        # The command and its inline button are one recovery action. Decide
+        # before building either, including for structured sign-in failures.
+        _before('const n=buildOAuthRefreshFailureLoginCommand(e.provider,{surface:`chat`});', '''
+          if(e.channel==='telegram')
+            return {hint:'Your model provider needs a new login. Sign in under Models in the OpenClaw app.'};'''),
+    ),
+    'failure-alerts-AOg0EKP1.mjs': (
+        'c074d67c73cee90679ee0689d3b9466aacb23854392bac7fc1ffb4a6d5e769c1',
+        ('function resolveFailureAlertAuthRecovery(e,t,n,r){', 'function resolveFailureAlertAuthRecovery(e,t,n,r,channel){'),
+        ('buildProviderLoginRecovery({provider:normalizeOptionalString(i.provider)',
+         'buildProviderLoginRecovery({channel,provider:normalizeOptionalString(i.provider)'),
+        ('e.job,e.route.mode===`webhook`?void 0:e.terminalAuthRecovery)',
+         'e.job,e.route.mode===`webhook`?void 0:e.terminalAuthRecovery,e.route.channel)'),
+        # "last" resolves in the gateway, after the scheduler has built the
+        # alert. Carry only the generated hint's position and alternate copy
+        # across the worker boundary. The job name may quote the same hint.
+        ('...c?{presentation:c.presentation}:{}', '''
+          ...c?{presentation:c.presentation}:{},
+          ...e.route.mode==='announce' && e.route.channel==='last' && c?.presentation ? {
+            pantheonLogin:{offset:_.length+1,hint:c.hint,
+              telegram:resolveFailureAlertAuthRecovery(n,e.error,e.job,e.terminalAuthRecovery,'telegram').login.hint}
+          }:{}'''),
+    ),
+    'server-cron-CSOf2-r2.mjs': (
+        '30d8a572b333397e8c7d9284f3b9e044af97aa5b47a094fce028c9337a95dd46',
+        # Keep internal metadata out of all transports, including the local
+        # fallback. Preserve any warnings and run details appended since build.
+        ('const o={...e.payload,text:appendCronFailureAlertDetails(e.payload.text??``,e.runAtMs,r)};',
+         'const {pantheonLogin,...o}=e.payload;o.text=appendCronFailureAlertDetails(o.text??``,e.runAtMs,r);'),
+        _before('return await sendCronAnnouncePayloadStrict({deps:e.deps,cfg:r,agentId:n,jobId:e.job.id', '''
+          if(c.channel==='telegram' && pantheonLogin){
+            const {offset,hint,telegram}=pantheonLogin;
+            if(o.text.startsWith(hint,offset)){
+              o.text=o.text.slice(0,offset)+telegram+o.text.slice(offset+hint.length);
+              delete o.presentation;
+            }
+          }'''),
+    ),
+    'provider-run-failure-presentation-xq_6vklK.mjs': (
+        'cafe676dc2695c7c11b4e6922691805ef8780c291cc1a468c06f2fc2ae3d082e',
+        # Native errors can arrive preformatted (e.g. item_conflict) or as
+        # classified facts. Only select alternate copy for exact upstream
+        # templates with chat actions, before adding provider details.
+        _before('function formatLegacyRequestFailureText(e){', '''
+          export function channelFailureCopy(text,channel){
+            if(channel!=='telegram'||!text)return text;
+            const warning=text.startsWith('⚠️ ')?'⚠️ ':'';
+            for(const id of ['context_overflow','session_expired','format','item_conflict']){
+              const copy=REQUEST_FAILURE_COPY[id];
+              if(text===warning+formatLegacyRequestFailureText(copy))
+                return warning+formatRunFailurePresentationText({title:copy.legacyTitle,
+                  description:id==='context_overflow'?'Try a shorter message or use a larger-context model.':copy.description});
+            }
+            return text;
+          }'''),
+    ),
+    'request-error-facts-DQuEE6zT.mjs': (
+        '965569339016a61260b0aa9564031223493b187d759e7c5468f165940126715e',
+        ('function resolveReplyFailoverFacts(e,t,n){', 'function resolveReplyFailoverFacts(e,t,n,channel){'),
+        ('renderAssistantFormatFailureCopy({errorMessage:l,errorCode:s.code},h)',
+         'renderAssistantFormatFailureCopy({errorMessage:l,errorCode:s.code},h,{channel})'),
+    ),
+    'assistant-request-failure-copy-B4tVZtEt.mjs': (
+        'e4ffcf07d4a0156381afa4066cfe17cc138c6defbcd0fa771e4fdf80903a3501',
+        ('l=t?`The Gateway owner can start a new conversation',
+         'l=e.channel===`telegram`?t?o:void 0:t?`The Gateway owner can start a new conversation'),
+        _telegram_guidance('t?.channel', ' with /model'),
+        _telegram_guidance('t?.channel', 'Start a new conversation with /new, or choose', 'Choose'),
+    ),
+    'compaction-notice-Cf9hKEg9.mjs': (
+        '6c2dbafd2637e5f6067c088f42fa6ba84ee3fcd99c6be6e802a96e60be43acb5',
+        # Select only the built-in warning. Explicit text, hook messages
+        # and the separate refused-summary explanation stay intact.
+        ('function compactionNoticeText(e,t){', '''
+          function compactionNoticeText(e,t,channel){
+            if(channel==='telegram' && e==='degraded' && !t)
+              return COMPACTION_NOTICE_TEXT.degraded.replace('; /new or a larger model can help.', '. A larger model can help.');'''),
+        ('compactionNoticeText(e.phase,e.summaryRefused)', 'compactionNoticeText(e.phase,e.summaryRefused,e.channel)'),
+    ),
+    # These channel-independent producers also serve the CLI. Pin their
+    # wording and select Telegram copy only when preparing a chat reply.
+    'compact-reasons-DFrGKeUw.mjs': ('746513a665798ce3b6edb77a0559f4a1bdcdef4872b91ccba351c52f3fcb4f6e',),
+    'compact-Cy45RJLS.mjs': ('d4793d3ce5320e4cde7e9c7d52c4be028bd63398ebae1f760ad0fd19b017a29e',),
+    'session-work-start-DOc6AlWZ.mjs': ('de8a0c67399b5afdcee0fbdf045735e45ccd5bd18bc3a3a5c7c0592d09223573',),
+    'agentsapi-attempt-D-bEx7Fl.mjs': ('389852bffbd48812ee13600c3bf28ffd5274c18ae7dda6f145abcd70e36b10e9',),
+    'user-facing-text-XcuC44CY.mjs': (
+        'fc8994ff2579a1e69b27415449b092e83d29af7079eb740e60747b1604165813',
+        # A harness error can outlive the attempt that created it. Select
+        # copy when rendering the classified error for its reply destination.
+        _before('const n=(t?.audience===`desktop`?e.desktopMessage:void 0)??e.userMessage;', '''
+          const stall='Agents API startup stalled for 120 seconds without a native event. ';
+          const recovery='OpenClaw will not replace the native session automatically.';
+          if(t?.channel==='telegram'&&e.userMessage===stall+
+             'Inspect the native session or use /reset to settle it before starting fresh; if reset fails, resolve the native service failure and retry reset. '+recovery)
+            return renderUserFacingText(stall+'Inspect the native session and settle any pending work before starting fresh. '+
+              'If a reset fails, resolve the native service failure and retry the reset. '+recovery,{errorContext:true});'''),
+    ),
+    'terminal-notices-B9aluIE5.mjs': (
+        '8a0eed07edb909fb625e83c571c5e0d29cb90cea171496d654f66cd04d1302eb',
+        ('renderAgentHarnessPreflightUserMessage(h)',
+         'renderAgentHarnessPreflightUserMessage(h,{channel:e.terminalFailure?.runParams.messageProvider})'),
+    ),
+    'model-selection-config-CUUxlLox.mjs': (
+        'f4c0809d6500c7c89de7811d671dfec54b75ec0521bc16ab86640daa008886bb',
+        _before('const NO_MODEL_CONFIGURED_MESSAGE=', '''
+          export const telegramModelSetup='No model is configured. Choose one in Settings → Models.';'''),
+    ),
+    'agent-session-prompting-haGklWV6.mjs': ('20b06a95ffea20a83c1598c23cfad233d17d5a2d89daf5125d0ad2eab146ec89',),
+    'agent-runner-failure-reply-DJ-iUa8l.mjs': (
+        '1a49012f86a481a0a896c87df275a147a465edb87e807c0e9e8b6b17b8a9ebd0',
+        _before('function buildKnownAgentRunFailureReplyPayload(e){', '''
+          import {channelFailureCopy} from './provider-run-failure-presentation-xq_6vklK.mjs';
+          function failureChannel(e) {
+            return e.channel??e.sessionCtx.OriginatingChannel??e.sessionCtx.Surface??e.sessionCtx.Provider;
+          }'''),
+        ('buildPreflightCompactionFailureText(t,{includeDetails:',
+         'buildPreflightCompactionFailureText(t,{channel:failureChannel(e),includeDetails:'),
+        _before('function buildPreflightCompactionFailureText(e,t){', r'''
+          import {t as noModel,telegramModelSetup} from './model-selection-config-CUUxlLox.mjs';
+          function telegramFailureDetail(reason) {
+            if(reason===noModel)return telegramModelSetup;
+            // Prompt setup embeds the package's absolute docs directory. The
+            // compaction path has already collapsed the original line breaks.
+            const [cause,docs,extra]=reason.replace(/\s+/gu,' ').split(' Use /login to log into a provider via OAuth or API key. See: ');
+            if(docs&&extra===undefined){
+              const paths=/^(.*\/)providers\.md \1models\.md$/;
+              const select=' Then use /model to select a model.';
+              if(cause==='No model selected.'&&docs.endsWith(select)&&paths.test(docs.slice(0,-select.length)))
+                return cause+' Choose one in Settings → Models.';
+              // User-facing error rendering may already have redacted the provider.
+              if(/^No API key found for (?:the selected model|[\w.*-]+)\.$/.test(cause)&&paths.test(docs))
+                return cause+' Check the connection in Settings → Models.';
+            }
+            const review=' is paused as a precaution. Review the provider findings, or reset the chat (Reset chat in the review dialog, or /reset in a chat channel).';
+            if(reason==='This session'+review||reason.startsWith('Session "')&&reason.endsWith('"'+review))
+              return reason.slice(0,-review.length)+review.replace(', or /reset in a chat channel','');
+            if(reason==='New messages arrived while compacting, or earlier messages changed. Please try /compact again.')
+              return 'New messages arrived while compacting, or earlier messages changed.';
+            if(reason==='This fork uses a different Claude account from its parent. Send a message in this fork first, then run /compact again.'||
+               reason==='This Claude session belongs to a different account. Send a message with the selected account first, then run /compact again.')
+              return reason.replace(', then run /compact again.', '.');
+            const advice=' Or select an available account with /model, then run /compact again.';
+            if(reason.startsWith('CLI backend "')&&reason.includes('" cannot compact with the selected account: ')&&reason.endsWith(advice))
+              return reason.slice(0,-advice.length)+' Or select an available account.';
+          }'''),
+        ('` Reason: ${r}.`', '` Reason: ${t?.channel===`telegram`&&telegramFailureDetail(r)||r+`.`}`'),
+        # A thrown error can also take the verbose fallback without passing
+        # through buildKnownAgentRunFailureReplyPayload.
+        ('?formatVerboseExternalRunFailureText(e):', '?formatVerboseExternalRunFailureText(e,channel):'),
+        ('formatVerboseExternalRunFailureText(renderUserFacingText(i,{errorContext:true}))',
+         'formatVerboseExternalRunFailureText(renderUserFacingText(i,{errorContext:true}),channel)'),
+        ('function formatVerboseExternalRunFailureText(e){', '''
+          function formatVerboseExternalRunFailureText(e,channel){
+            if(channel==='telegram'){
+              const prefix=e.startsWith(PREFLIGHT_COMPACTION_FAILURE_PREFIX)?PREFLIGHT_COMPACTION_FAILURE_PREFIX:'';
+              const reason=e.slice(prefix.length).trim();
+              const detail=classifyCompactionReason(reason)==='unshrinkable_request'
+                ?''' + _telegram_budget_advice('reason') + ''':telegramFailureDetail(reason);
+              if(detail)e=prefix?prefix+' '+detail:detail;
+            }'''),
+        ('if(i===`unshrinkable_request`)return`⚠️ ${r}`;',
+         'if(i===`unshrinkable_request`)return`⚠️ ${' + _budget_advice('r', 't?.channel') + '}`;'),
+        ('resolveReplyFailoverFacts(e.err,t,e.config)', 'resolveReplyFailoverFacts(e.err,t,e.config,failureChannel(e))'),
+        ('resolveReplyFailoverFacts(r??i,i)', 'resolveReplyFailoverFacts(r??i,i,undefined,channel)'),
+        ('renderSharedProviderFailureCopy({reason:d,', 'renderSharedProviderFailureCopy({channel:failureChannel(e),reason:d,'),
+        ('buildExternalRunFailureReply({message:t,error:e.err});',
+         'buildExternalRunFailureReply({channel:failureChannel(e),message:t,error:e.err});'),
+        ('buildExternalRunFailureReply({message:t,error:e.err},{includeAuthProfileId:',
+         'buildExternalRunFailureReply({channel:failureChannel(e),message:t,error:e.err},{includeAuthProfileId:'),
+        ('function buildExternalRunFailureReply(e,t){', 'function buildExternalRunFailureReply(e,t){const channel=e.channel;'),
+        ('renderAgentHarnessPreflightUserMessage(r)', 'renderAgentHarnessPreflightUserMessage(r,{channel})'),
+        ('renderSharedProviderFailureCopy({reason:describeFailoverError', 'renderSharedProviderFailureCopy({channel,reason:describeFailoverError'),
+        ('buildProviderLoginRecovery({provider:isProviderAuthError', 'buildProviderLoginRecovery({channel,provider:isProviderAuthError'),
+        ('buildProviderLoginRecovery({provider:m?', 'buildProviderLoginRecovery({channel,provider:m?'),
+        _before('const t=buildOAuthRefreshFailureLoginCommand(m.provider,{surface:`chat`});', '''
+          if(channel==='telegram')return {text:`⚠️ Model login failed on the gateway${e}. Please try again.`,isGenericRunnerFailure:false};'''),
+        ('if(b)return{text:b.userMessage,',
+         'if(b)return{text:channel===`telegram`&&b.code===`provider_conversation_state_error`?'
+         '`⚠️ The model provider rejected the conversation state. Please try again.`:b.userMessage,'),
+        ('if(f)return{text:f,isGenericRunnerFailure:false}', 'if(f)return{text:channelFailureCopy(f,channel),isGenericRunnerFailure:false}'),
+        ('if(w)return{text:w,isGenericRunnerFailure:false}', 'if(w)return{text:channelFailureCopy(w,channel),isGenericRunnerFailure:false}'),
+        ('Try again, use /compact, or use /new to start a fresh session.',
+         'Try again${t?.channel===`telegram`?`.`:`, use /compact, or use /new to start a fresh session.`}'),
+    ),
     'agent-runner-run-CNAUVUvb.mjs': (
         '5e34e82b84081364c0bfaaddb02c63b6b256f73fe5b54fa3bcdd105ac885fe7e',
+        # Queued follow-ups have no replyToChannel. Use the native origin
+        # resolution for those turns, never the name of the model provider.
+        _before('function createAgentRunEventHandler(e){', '''
+          function noticeChannel(turn) {
+            return turn.replyToChannel ?? resolveOriginMessageProvider({
+              originatingChannel:turn.followupRun?.originatingChannel ?? turn.sessionCtx.OriginatingChannel,
+              provider:turn.sessionCtx.Surface ?? turn.sessionCtx.Provider
+            });
+          }'''),
+        ('buildKnownAgentRunFailureReplyPayload({err:e,', 'buildKnownAgentRunFailureReplyPayload({channel:noticeChannel(t),err:e,'),
+        ('resolveReplyFailoverFacts(n,o,e.runtimeConfig)', 'resolveReplyFailoverFacts(n,o,e.runtimeConfig,noticeChannel(t))'),
+        ('resolveSharedProviderFailureText({error:n,', 'resolveSharedProviderFailureText({channel:noticeChannel(t),error:n,'),
+        ('buildExternalRunFailureReply({message:o,error:n},{includeDetails:',
+         'buildExternalRunFailureReply({channel:noticeChannel(t),message:o,error:n},{includeDetails:'),
+        ('buildExternalRunFailureReply({message:o,error:n}));',
+         'buildExternalRunFailureReply({channel:noticeChannel(t),message:o,error:n}));'),
+        ('buildExternalRunFailureReply({message:o,error:n},g?',
+         'buildExternalRunFailureReply({channel:noticeChannel(t),message:o,error:n},g?'),
+        ('createCompactionNoticePayload({phase:t,summaryRefused:',
+         'createCompactionNoticePayload({channel:noticeChannel(e.turn),phase:t,summaryRefused:'),
+        ('buildPreflightCompactionFailureText(formatErrorMessage$1(e),{includeDetails:',
+         'buildPreflightCompactionFailureText(formatErrorMessage$1(e),{channel:A.queued.originatingChannel??A.queued.run.messageProvider,includeDetails:'),
+        ('renderAgentHarnessPreflightUserMessage(e)',
+         'renderAgentHarnessPreflightUserMessage(e,{channel:A.queued.originatingChannel??A.queued.run.messageProvider})'),
+        ('Use /model to choose a model from another provider, then ask again.',
+         '${noticeChannel(t)===`telegram`?`Choose`:`Use /model to choose`} a model from another provider, then ask again.'),
+        ('renderControlUiAgentFailureCopy():PROVIDER_CONVERSATION_STATE_ERROR_USER_MESSAGE',
+         'renderControlUiAgentFailureCopy():noticeChannel(r)===`telegram`?'
+         '`⚠️ The model provider rejected the conversation state. Please try again.`:PROVIDER_CONVERSATION_STATE_ERROR_USER_MESSAGE'),
+        ('const a=await routeReply({payload:A!==void 0?',
+         'const a=await routeReply({pantheonMessageId:A&&A===E&&n.queued.originatingThreadId==null&&'
+         'n.queued.pantheonReplyEligible!==false&&isPrivateTurn(n.queued,n.config)?A:undefined,payload:A!==void 0?'),
         ('if(!r||e.steeringIntent?.kind===`new-execution`',
          'if(t.pantheonPhotoTurn||!r||e.steeringIntent?.kind===`new-execution`'),
         _before('async function handleReplyAgentRunError(e,t){', '''
@@ -295,8 +688,53 @@ PATCHES = {
          'const separate=t.pantheonPhotoTurn||t.pantheonImageReply||t.operatorAuthority?.participationCeiling;'
          'const s=separate?{...n,mode:`followup`}:n;if(separate){t.disableCollectBatching=true;'),
     ),
+    'payloads-GKa3-bx1.mjs': (
+        '99c7bdb173b6e7947985b2588968b96c1b7e8b3602c2d2f58059941d299ec383',
+        ('buildProviderLoginRecovery({provider:M?', 'buildProviderLoginRecovery({channel:e.messageProvider,provider:M?'),
+        ('const P={cfg:e.config,sessionKey:e.sessionKey,', 'const P={channel:e.messageProvider,cfg:e.config,sessionKey:e.sessionKey,'),
+    ),
+    'assistant-error-format-7VIK0lFX.mjs': (
+        '2754f0b24292c5a247699a0218c096d33ca7281e16d0db4c509e0d9a8e90c4e2',
+        ('function formatRoleOrderingError(e){', 'function formatRoleOrderingError(e,channel){'),
+        _telegram_guidance('channel', ' If this persists, use /new to start a fresh session.'),
+        # Preserve native refusal recognition and side-effect warnings.
+        _before('const PROVIDER_PRECAUTION_NOTICE=',
+                'const TELEGRAM_PRECAUTION_NOTICE=`Chat stopped as a precaution. Review the findings.`;'),
+        ('n===PROVIDER_PRECAUTION_NOTICE||', 'n===TELEGRAM_PRECAUTION_NOTICE||n===PROVIDER_PRECAUTION_NOTICE||'),
+        ('function formatProviderRefusalText(e){', 'function formatProviderRefusalText(e,channel){'),
+        ('if(i===`misalignment`)return PROVIDER_PRECAUTION_NOTICE;',
+         'if(i===`misalignment`)return channel===`telegram`?TELEGRAM_PRECAUTION_NOTICE:PROVIDER_PRECAUTION_NOTICE;'),
+    ),
+    'error-text-C_yk5Jvh.mjs': (
+        '936009fc05d2b5499d8d63f742edfbb0d282a3ed012ae89e284a90c74a62b865',
+        ('const i=formatProviderRefusalText(e);', 'const i=formatProviderRefusalText(e,t?.channel);'),
+        ('const r=formatProviderRefusalText(e);', 'const r=formatProviderRefusalText(e,t?.channel);'),
+        ('const a=renderFormatErrorCopy(r);', 'const a=renderFormatErrorCopy(r,t);'),
+        ('renderAssistantFormatFailureCopy(e,i.reason)', 'renderAssistantFormatFailureCopy(e,i.reason,t)'),
+        ('formatRoleOrderingError(r)', 'formatRoleOrderingError(r,t?.channel)'),
+        _telegram_guidance('t?.channel', 'Use /think minimal (or any non-off level)', 'Enable reasoning'),
+        _telegram_guidance('t?.channel', ' Use /new to start a fresh session.'),
+        _telegram_guidance('t?.channel', 'Use /new to start a fresh session and try again.', 'Please try again.'),
+        _telegram_guidance('t?.channel', ' Use /reset to start fresh.'),
+        _before('function formatUserFacingAssistantError(e,t){',
+                'import {channelFailureCopy} from "./provider-run-failure-presentation-xq_6vklK.mjs";'),
+        ('const m=p?p.trim():renderAssistantRequestFailureCopy(i)??`LLM request failed.`;',
+         'const m=channelFailureCopy(p?p.trim():renderAssistantRequestFailureCopy(i)??`LLM request failed.`,t?.channel);'),
+    ),
     'embedded-agent-Cz541iAf.mjs': (
         '2cd5e07b776693fcb99a15bef6c4944adf5582dd4c8913b6cc456d93dc5f18ac',
+        ('renderAgentHarnessPreflightUserMessage(a)', 'renderAgentHarnessPreflightUserMessage(a,{channel:e.runParams.messageProvider})'),
+        ('cleanYield:F,agentTerminal:', 'messageProvider:t.messageProvider,cleanYield:F,agentTerminal:'),
+        ('formatProviderRefusalText(c)', 'formatProviderRefusalText(c,e.runParams.messageProvider)'),
+        ('handleRetryLimitExhaustion({message:e,decision:n,', 'handleRetryLimitExhaustion({channel:r.messageProvider,message:e,decision:n,'),
+        _telegram_guidance('e.channel', ', or use /new to start a fresh session'),
+        _telegram_guidance('e.runParams.messageProvider', ' (inspect /context detail)'),
+        ('C===`unshrinkable_request`?S:',
+         'C===`unshrinkable_request`?' + _budget_advice('S', 'e.runParams.messageProvider') + ':'),
+        ('r?`Try /reset (or /new)', 'r&&e.runParams.messageProvider!==`telegram`?`Try /reset (or /new)'),
+        ('const _=c?`Context overflow:', 'const _=c||e.runParams.messageProvider===`telegram`?`Context overflow:'),
+        _telegram_guidance('e.runParams.messageProvider', ', or use /reset (or /new) to start a fresh session'),
+        _telegram_guidance('e.runParams.messageProvider', 'Use /reset (or /new) to start a fresh session, or use', 'Use'),
         _before('async function completeEmbeddedRun(e){',
                 'import {allowMissingOwnerReply,intentionalSilence,markSyntheticOwnerFailure} from "./pantheon-native-images.mjs";'
                 'import {pinRun} from "./pantheon-agent-profiles.mjs";'),
@@ -322,32 +760,68 @@ PATCHES = {
     ),
     'bot-message-DuSSSVSt.mjs': (
         '6cdf27a2163f0e6fe145fc80d297f9435fb84b898dd6282cc7dbdb6c42d5507e',
+        # A formatted payload alone is not evidence of submission. Keep native
+        # preflight failures, rejections and error accounting. Only fence a
+        # second attempt when the original request may already have gone out.
+        ('async function sendPayload(e,t,n){', '''
+          import {c as replyMetadata} from './reply-payload-ZGNrJSsP.mjs';
+          import {u as provenNotSent} from './delivery-recovery.shared-LpqALh5u.mjs';
+          async function sendPayload(e,t,n){
+            if(!n?.durable||!replyMetadata(t)?.pantheonFormattedReply)return sendNativePayload(e,t,n);
+            let attempted=false;
+            try {
+              return await sendNativePayload(e,t,{...n,assertPlatformSendAuthorized:()=>{
+                n.assertPlatformSendAuthorized?.();
+                attempted=true;
+              }});
+            } catch(error) {
+              const durable=e.finalDeliveryError===error&&error?.sentBeforeError===true;
+              if(isChannelPartialDeliveryError(error)||((attempted||durable)&&!provenNotSent(error)&&
+                 !isSafeToRetrySendError(error)&&!isTelegramClientRejection(error))) {
+                e.pantheonUncertainReply=error;
+                e.finalDispatchClaimed=true;
+              }
+              throw error;
+            }
+          }
+          async function sendNativePayload(e,t,n){'''),
+        ('async function settleTelegramReplyNotice(e,t){', '''
+          async function settleTelegramReplyNotice(e,t){
+            if(e.pantheonUncertainReply!=null&&e.pantheonUncertainReply===e.finalDeliveryError)return;'''),
         _before('const buildTelegramMessageContext=async(', '''
           import {ownerReaction} from './pantheon-telegram-reactions.mjs';
           import {acceptsProfiles,sharedStatus} from './pantheon-agent-profiles.mjs';
           import {issueRequest} from './pantheon-github-issue.mjs';
           import {telegramReply} from './pantheon-image-reply.mjs';
           import {a as imageConfig} from './runtime-snapshot-CHOx-IX-.mjs';
-          import {originalTelegramMessage,telegramImages,telegramPhotoInput} from './pantheon-native-images.mjs';'''),
+          import {originalTelegramMessage,telegramImages,telegramPhotoInput,privateReplyId,registerCalendarQuestion} from './pantheon-native-images.mjs';'''),
         ('{audioTranscribedMediaIndex:ae}', '{audioTranscribedMediaIndex:ae,preflightTranscript:J}'),
         _before('const ve=resolveAckReaction(f,G.agentId,', '''
           const original=t.update?.message;
+          if(G.agentId==='zeus' && !j && $.InboundEventKind!=='room_event')
+            $[Symbol.for('pantheon.telegram.reply-id')]=privateReplyId(original,k,u,$.MessageSid,f);
           if(original && !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages &&
              original.message_id===k.message_id && original.chat.id===k.chat.id && original.from?.id===k.from?.id)
-            $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f);
-          const replySource=$[Symbol.for('pantheon.image.reply')];
-          if(replySource && G.sessionKey==='agent:zeus:main' && original.chat.type==='private' &&
-             originalTelegramMessage(original,k) && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from.id}`))
-            replySource.issue=issueRequest(original,G.accountId,imageConfig);
-          if(process.env.PANTHEON_PROFILE_FILE && original && G.agentId==='zeus' && !j &&
+            $[Symbol.for('pantheon.image.reply')]=telegramReply(original,G,imageConfig,d.api,buildTelegramThreadParams(P),f,
+              !j && !$[telegramPhotoInput] && $.InboundEventKind!=='room_event' &&
+              $.MessageSid===String(original.message_id) && originalTelegramMessage(original,k),
+              t.me?.id,Q.preflightTranscript,registerCalendarQuestion);
+          if(original && G.agentId==='zeus' && !j && original.chat.type==='private' &&
+             original.chat.id===original.from?.id && original.from.is_bot===false &&
+             original.message_thread_id==null && !original.is_topic_message && !original.direct_messages_topic &&
              !u?.bufferedMessages?.length && !u?.pantheonAlbumMessages && originalTelegramMessage(original,k) &&
              original.message_id===k.message_id && f.commands?.ownerAllowFrom?.includes(`telegram:${original.from?.id}`)) {
+            const replySource=$[Symbol.for('pantheon.image.reply')];
+            if(replySource && G.sessionKey==='agent:zeus:main' && $.InboundEventKind!=='room_event' &&
+               $.MessageSid===String(original.message_id) && !$[telegramPhotoInput])
+              replySource.issue=issueRequest(original,G.accountId,imageConfig);
             $[Symbol.for('pantheon.telegram.origin')]={
               account:G.accountId,session:G.sessionKey,message:original,transcript:Q.preflightTranscript,
+              ...process.env.PANTHEON_PROFILE_FILE && {
               effective:state=>acceptsProfiles(state,f),sharedStatus:()=>sharedStatus(f),
               send:async(text,buttons)=>String((await d.api.sendMessage(original.chat.id,text,{
                 reply_markup:{inline_keyboard:buttons.map(button=>[button])}
-              })).message_id)
+              })).message_id)}
             };
           }'''),
         ('kind:e.kind,transcribed:t!==void 0&&V===t',
@@ -380,6 +854,29 @@ PATCHES = {
     ),
     'get-reply-j5D7YrnK.mjs': (
         'e6c4d41031819ba85cec8c0e77916158c2cb6ff654fc57f591b1f12c79b85510',
+        _before('async function getReplyFromConfig(e,t,n){', '''
+          import {telegramModelSetup} from './model-selection-config-CUUxlLox.mjs';
+          function noModelReply(ctx) {
+            const channel=resolveOriginMessageProvider({originatingChannel:ctx.OriginatingChannel,provider:ctx.Provider??ctx.Surface});
+            return channel==='telegram'?telegramModelSetup:NO_MODEL_CONFIGURED_MESSAGE;
+          }'''),
+        ('rejectSessionPreparation(new Error(NO_MODEL_CONFIGURED_MESSAGE))',
+         'rejectSessionPreparation(new Error(noModelReply(f)))'),
+        ('markCommandReplyForDelivery({text:NO_MODEL_CONFIGURED_MESSAGE})',
+         'markCommandReplyForDelivery({text:noModelReply(t)})'),
+        # A leading file path also opens the upstream inline directive parser.
+        # Leave Telegram prose intact without changing sender authorization.
+        ('const O=(p?stripMentions(te,t,n,r):te).trimStart().startsWith(`/`);',
+         'const O=t.Provider!=="telegram"&&(p?stripMentions(te,t,n,r):te).trimStart().startsWith(`/`);'),
+        # A filename can also look like a skill invocation. Skip both skill
+        # expansion and command handlers for Telegram paths, even with a
+        # previously prepared skill catalog. Keep ordinary $skill references.
+        ('const M=j&&A.isAuthorizedSender&&t.CommandInterpretationSuppressed',
+         'const M=j&&!(t.Provider===`telegram`&&A.commandBodyNormalized.trimStart().startsWith(`/`))'
+         '&&A.isAuthorizedSender&&t.CommandInterpretationSuppressed'),
+        _before('const N=getStandaloneSlashCommandName(g.commandBodyNormalized);', '''
+          if(t.Provider===`telegram`&&g.commandBodyNormalized.trimStart().startsWith(`/`))
+            return {kind:`continue`,directives:k,abortedLastRun:te};'''),
         _before('async function executePreparedReplyRun(e,t){', '''
           import {bindTelegramPhotoTurn,telegramPhotoInput,telegramPhotoTranscriptProvenance}
             from './pantheon-native-images.mjs';
@@ -401,7 +898,8 @@ PATCHES = {
           }):undefined;
           const pantheonImageReply=!D.isHeartbeat && !c && De==='telegram' && !J?.scheduledAutomation &&
             !J?.internalEventExecution && (!Oe||Oe.kind==='external_user') ? H[Symbol.for('pantheon.image.reply')] : undefined;
-          const _t={pantheonPhotoTurn,pantheonImageReply,disableCollectBatching:Boolean(photo||pantheonImageReply||J?.operatorAuthority?.participationCeiling),'''),
+          const _t={pantheonPhotoTurn,pantheonImageReply,...H[Symbol.for('pantheon.telegram.reply-id')]===false?{pantheonReplyEligible:false}:{},
+            disableCollectBatching:Boolean(photo||pantheonImageReply||J?.operatorAuthority?.participationCeiling),'''),
         ('resolvedQueue:J?.operatorAuthority?.participationCeiling?{...d,mode:`followup`}:d,'
          'shouldSteer:J?.operatorAuthority?.participationCeiling?false:h,shouldFollowup:J?.operatorAuthority?.participationCeiling?true:g,',
          'resolvedQueue:_t.disableCollectBatching?{...d,mode:`followup`}:d,'
@@ -498,9 +996,9 @@ PATCHES = {
         'c51b0fe382dadc72d2c165460614a078fb9507ab763acd58e7c2be7a773a83d2',
         _before('async function runEmbeddedAttemptOwned(e,t,n,r){', '''
           import {profileOptions} from './pantheon-agent-profiles.mjs';
-          import {replyTool,issueTool} from './pantheon-image-reply.mjs';
+          import {invalidateCalendarInstruction,replyTool,issueTool} from './pantheon-image-reply.mjs';
           import {createNativePhotoHandoff,isNativePhotoProvenance,isPhotoRequiredProvenance,
-            photoReceiptTool,unavailablePhotoNotice} from './pantheon-native-images.mjs';
+            photoReceiptTool,calendarReceiptTool,unavailablePhotoNotice} from './pantheon-native-images.mjs';
           import {p as persistedFacts,s as imageFact} from './media-facts-BVajJWo5.mjs';'''),
         _before('const o=await measureEmbeddedAgentPreparation(`attempt.setup`,', '''
           const handoff=i.pantheonPhotoTurn && createNativePhotoHandoff(i.pantheonPhotoTurn,a.signal);
@@ -508,12 +1006,18 @@ PATCHES = {
         ('const l={exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,',
          'const l={pantheonImageReply:t.pantheonImageReply,pantheonNativePhotoHandoff:t.pantheonPhotoHandoff?.read,exactToolGrant:h,getCurrentUserMessages:e.getCurrentUserMessages,'),
         _before('let p=f;if(t.hostCapabilities)', '''
-          const receipt=photoReceiptTool(e.setup.sessionAgentId,t.inputProvenance,t.config);
           const imageReply=replyTool(t);
           if(imageReply && f.some(tool=>tool.name==='message'||tool.name==='sessions_send'))f.push(imageReply);
           const issue=issueTool(t);
           if(issue && f.some(tool=>tool.name==='message'||tool.name==='sessions_send'))f.push(issue);
-          if(receipt && f.some(tool=>tool.name==='exec')) f.push(receipt);'''),
+          if(f.some(tool=>tool.name==='exec')) {
+            const receipt=photoReceiptTool(e.setup.sessionAgentId,t.inputProvenance,t.config) ??
+              calendarReceiptTool(e.setup.sessionAgentId,t,()=>Z && !i.aborted &&
+                (!t.toolExecutionAllow || isToolExecutionAllowed(t.toolExecutionAllow,'message')) &&
+                a.some(tool=>tool.name==='message' && !getPluginToolMeta(tool) && isAgentToolExecutionAvailable(tool) &&
+                  tool.parameters?.properties?.action?.enum?.includes('send')));
+            if(receipt) f.push(receipt);
+          }'''),
         _before('const ce=m.getCompactionReserveTokens();const le=projectAgentRunAttemptTerminal(', '''
           const handoff=n.pantheonPhotoHandoff;
           await handoff?.capture(se,n.skipPreparedUserTurnMessage?undefined:n.userTurnTranscriptRecorder);
@@ -537,7 +1041,8 @@ PATCHES = {
         ('const j=t.operation===`settled-tool-finalization`?readSettledTurnRequest(t):void 0;',
          'const j=!t.pantheonProfile&&t.operation===`settled-tool-finalization`?readSettledTurnRequest(t):void 0;'),
         ('if(!l())throw new MessageInjectionClosedError;p++;try{if(r?.steeringMode)',
-         'if(!l())throw new MessageInjectionClosedError;n.pantheonPhotoHandoff?.invalidate();p++;try{if(r?.steeringMode)'),
+         'if(!l())throw new MessageInjectionClosedError;n.pantheonPhotoHandoff?.invalidate();'
+         'invalidateCalendarInstruction(n);p++;try{if(r?.steeringMode)'),
         _before('const resolveCleanupReason=()=>{const e=projectAgentRunAttemptTerminal(p.terminal)',
                 'handoff?.invalidate();'),
     ),
@@ -557,7 +1062,7 @@ PATCHES = {
     'sessions-spawn-tool-DYaaV6rE.mjs': (
         '5b6e5f95fceadb97990a0dc6f48a57852c1289d6a80ffb214dceb015f1f6213b',
         _before('async function executeSessionsSend(e,t,',
-                'import {delegateReply} from "./pantheon-image-reply.mjs";'
+                'import {calendarInstruction,delegateReply} from "./pantheon-image-reply.mjs";'
                 'import {photoCaptionStart, photoDispatchMessage, photoTargetAgent} from "./pantheon-native-images.mjs";'
                 'import {specialistStarted,specialistAccepted} from "./pantheon-telegram-reactions.mjs";'),
         _before('const{start:L,completion:R,registryCompletion:ee}=await dispatchSessionsSendFollowup(x,I,', '''
@@ -570,6 +1075,8 @@ PATCHES = {
           catch(error) { return sendFailure('forbidden',formatErrorMessage(error)); }
           const photoAgent=photo && photoTargetAgent(n.sessionKey);
           const photoKey=n.sessionKey;
+          const textToHermes=!photo && photoKey==='agent:main:main' && n.timeoutSeconds===0 &&
+            (n.mode===undefined || n.mode==='followup');
           if(photo) {
             if(!photoAgent || n.timeoutSeconds!==0 || n.mode!==undefined && n.mode!=='followup' ||
                n.label!==undefined || n.agentId!==undefined || n.watch===true || e.replyDestination ||
@@ -586,7 +1093,9 @@ PATCHES = {
          '...photo?.instructionId?{telegramInstructionId:photo.instructionId}:{},...p?{sourceSummary:p}'),
         ('let w=annotateInterSessionPromptText(f,C);', '''
           const imageReplyId=!re&&!e.replyDestination&&e.senderIsOwner===true&&J==='agent:zeus:main'&&
-            e.agentChannel==='telegram'&&delegateReply(e.pantheonImageReply,h.canonicalKey);
+            e.agentChannel==='telegram'&&delegateReply(e.pantheonImageReply,h.canonicalKey,
+              textToHermes && e.agentSessionKey===J && h.canonicalKey===photoKey && h.agentId==='main' &&
+              p===undefined ? f : undefined);
           if(imageReplyId)C.imageReplyId=imageReplyId;
           let w=photo?photoDispatchMessage(photo,C):annotateInterSessionPromptText(f,C);'''),
         _before('if(!D&&S?.status===`interrupted`', '''
@@ -600,8 +1109,11 @@ PATCHES = {
                 'if(photo && !nativeTarget())throw new Error("Photo recipient changed");'),
         _before('if(Y?.completionOwnerSessionKey===h.canonicalKey)return await recordSessionsSendForRequester',
                 'if(photo)_.attachments=photo.attachments;'),
+        # A busy Hermes run has another request ID. Give this instruction
+        # its own follow-up with the original sessions_send provenance.
         ('const c=await trySessionsSendActiveRunDelivery(e,n.ownChild);',
-         'const c=e.sendParams.attachments?{}:await trySessionsSendActiveRunDelivery(e,n.ownChild);'),
+         'const c=e.sendParams.attachments||calendarInstruction(e.sendParams)?{}:'
+         'await trySessionsSendActiveRunDelivery(e,n.ownChild);'),
     ),
     'allowed-updates-BRxbzDiY.mjs': (
         'cd2bd20ea64532b46072a737a050c9f38658589628e022e6c6c7197966d4e092',
@@ -616,16 +1128,106 @@ PATCHES = {
         ('const I=createChannelIngressAdmission({payload:n.payload,',
          'const I=createChannelIngressAdmission({pantheonAdmit:n.pantheonAdmit,payload:n.payload,'),
     ),
+    # Gate generated command advice at its source. Both prompt layouts share
+    # these sections. Never rewrite assembled prompts or workspace content.
+    'system-prompt-config-Dwr6GhtX.mjs': (
+        '2f23dc0d801214182e1202073618dfc517223a8e5792478c3684891c60003bef',
+        # On the first deliver:false turn there is no stored channel yet.
+        # This fallback affects generated advice only, never the delivery route.
+        _before('const de=normalizeChatType(r?.chatType);', r'''
+          const telegram=k===`telegram` || (!k && /^agent:hestia:telegram:group:-[1-9]\d*:topic:[1-9]\d*$/.test(r?.sessionKey));'''),
+        ('const Z={runtimeChannel:e.runtimeInfo?.channel,', 'const Z={runtimeChannel:telegram?`telegram`:k,'),
+        ('e.reasoningCommandsEnabled===false?', 'telegram||e.reasoningCommandsEnabled===false?'),
+        (']],ee,m&&[', ']],!telegram&&ee,m&&['),
+        ('buildToolCallStyleSection()', 'buildToolCallStyleSection(telegram)'),
+        ('buildOpenClawControlSection({hasOpenClaw:ie,', 'buildOpenClawControlSection({telegram,hasOpenClaw:ie,'),
+        ('V?.allowed?`Elevated exec is available:', 'telegram?``:V?.allowed?`Elevated exec is available:'),
+        ('`Auto-approved /elevated full is unavailable here (${ve}).`',
+         'telegram?`Full auto-approval is unavailable here (${ve}).`:`Auto-approved /elevated full is unavailable here (${ve}).`'),
+    ),
+    'system-prompt-context-files-BwjnJS6H.mjs': (
+        '3c6837d5860d873c1643ccac816d7b0160a6d78305d3afea599922b96df45186',
+        ('function buildOpenClawControlSection({hasOpenClaw:e,', 'function buildOpenClawControlSection({telegram,hasOpenClaw:e,'),
+        ('...!e||i?["The `/openclaw`', '...!telegram&&(!e||i)?["The `/openclaw`'),
+        ('...r?["Owners can also send `/update`', '...!telegram&&r?["Owners can also send `/update`'),
+        _before('if(e.inlineButtonsEnabled||hasNativeApprovalPromptRuntimeCapability(',
+                'if(t===`telegram`)return "When a result says approval is pending, rely on the native card or buttons.";'),
+    ),
+    'system-prompt-policy-sections-BOR32hQj.mjs': (
+        '70cbb7a974899148624afc0bb29da0191ff65e9ae65b4cb4255b1f2448b82b13',
+        ('function buildToolCallStyleSection()', 'function buildToolCallStyleSection(telegram)'),
+        ('"- Only the user sends `/approve`,',
+         'telegram?"- Only the user can approve. Never approve through a shell or tool. `allow-once` covers that exact command only.":'
+         '"- Only the user sends `/approve`,'),
+    ),
+    # Share a name-only predicate with the separately packaged webhook.
+    # No skill metadata, workspace paths or dispatch tools cross this seam.
+    'runtime-channel-qLjYhUMD.mjs': (
+        'e3f9889bc97a4a12c6210ea22b1bc57ce16a2359233604bed49b285d87516eaf',
+        _before('function createRuntimeChannel(e){',
+                'import {telegramSkillLookup} from "./pantheon-telegram-boundary.mjs";'),
+        ('commands:{resolveCommandAuthorizedFromAuthorizers,',
+         'commands:{telegramSkillLookup,resolveCommandAuthorizedFromAuthorizers,'),
+    ),
     'transport-status-BFEwY-mj.mjs': (
         '9ea9fa9fb9683058bf7035925c1786966244920ee03653165b56c128900a6207',
         ('allMedia:X?[t?{path:t.path,', 'allMedia:X?[t?{sourceMessageId:String(E.message_id),path:t.path,'),
         ('{kind:X.kind,unavailable:n}]:[]', '{sourceMessageId:String(E.message_id),kind:X.kind,unavailable:n}]:[]'),
         _before('...t!=null?{messageIdOverride:String(t)}:{},...promptContextBoundaryOptions(',
                 'pantheonAlbumMessages:e.messages.map(({msg})=>msg),'),
-        _before('function createTelegramIngressMonitor(e){',
-                'import {admitTelegram} from "./pantheon-telegram-boundary.mjs";'),
+        # Keep cleanup off the startup path, like the upstream menu sync. The
+        # ledger reader can log raw storage errors. Only report safe summaries.
+        _before('const registerTelegramNativeCommands=async(',
+                "import {clearTelegramMenus} from './pantheon-telegram-menu.mjs';"),
+        _before('const{bot:s,runtime:c,accountId:l,opts:u}=o;', '''
+          const {bot,runtime,accountId,opts}=o;
+          void (async()=>{
+            const {botId}=resolveTelegramMenuRemoteOwner({botId:opts.botInfo?.id,botToken:opts.token,accountId});
+            const ledger=botId?await readTelegramMenuLocaleLedger({botId,runtime:{}}):null;
+            await clearTelegramMenus({api:bot.api,botId,runtime,ledger});
+          })().catch(()=>runtime.error?.('Telegram command menu cleanup failed. Will retry on restart.'));
+          return {nativeCommandNames:new Map()};'''),
+        _before('function createTelegramIngressMonitor(e){', '''
+          import {admitTelegram,telegramCommandMessage,telegramSkillLookup} from './pantheon-telegram-boundary.mjs';
+          import {prepareTelegramConversationRoute} from './outbound-adapter-AogTtxr2.mjs';
+          import {a as stripMentions} from './mentions-unUdAIvY.mjs';
+          function groupMentions(cfg,accountId) {
+            return msg=>{
+              const chatId=msg.chat.id;
+              const threadSpec=resolveTelegramMessageThreadSpec(msg);
+              const {topicConfig}=resolveTelegramScopedGroupConfig(mergeTelegramAccountConfig(cfg,accountId),chatId,threadSpec.id);
+              const {route}=prepareTelegramConversationRoute({cfg,accountId,chatId,isGroup:true,threadSpec,topicAgentId:topicConfig?.agentId});
+              const ctx={Provider:'telegram',ChatType:'group',AccountId:accountId};
+              return text=>stripMentions(text,ctx,cfg,route.agentId);
+            };
+          }
+          function retiredTelegramCallback(data) {
+            if(typeof data!=='string')return false;
+            const value=data.trim();
+            const command=parseTelegramNativeCommandCallbackData(value)??value;
+            if(command.startsWith('/'))return !parseExecApprovalCommandText(command);
+            return value.startsWith('commands_page_') || !!parseModelCallbackData(value);
+          }
+          function retiredTelegramUpdate(update,e) {
+            const cfg=e.getConfig();
+            return telegramCommandMessage(update,getTelegramTextParts,groupMentions(cfg,e.accountId),cfg) ||
+              retiredTelegramCallback(update?.callback_query?.data);
+          }'''),
+        _before('const t=createTelegramDmTopicAdoptState();', 'telegramSkillLookup(e.getConfig());'),
         ('return createChannelIngressMonitor({queue:e.queue,inspect,', '''return createChannelIngressMonitor({
-          pantheonAdmit:update=>admitTelegram(e.getConfig(),e.accountId,update),queue:e.queue,inspect,'''),
+          pantheonAdmit:update=>{
+            if(retiredTelegramCallback(update?.callback_query?.data))return false;
+            const cfg=e.getConfig();
+            return admitTelegram(cfg,e.accountId,update,getTelegramTextParts,groupMentions(cfg,e.accountId));
+          },queue:e.queue,inspect,'''),
+        # Old rows can supersede other pending work before a claim is delivered.
+        # Settle them normally, without replaying the shared admission adapter.
+        _before('if(isTelegramAmbientSpooledUpdate(r)&&!isTelegramAmbientSpooledUpdate(i))',
+                'if(retiredTelegramUpdate(i,e))return false;'),
+        _before('const r=isRecord(t)&&isRecord(t.callback_query);',
+                'if(retiredTelegramUpdate(t,e)){await n.onAdopted();return {kind:"completed"}}'),
+        _before('if(!m||!n)return;const r=n.chat.id;',
+                'if(retiredTelegramCallback(m))return;'),
         _before('const J=buildTelegramConversationId({chatId:r,thread:L});', '''
         if (m.startsWith('ph:')) {
           const click = globalThis[Symbol.for('pantheon.telegram.callback')];

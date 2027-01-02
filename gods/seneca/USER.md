@@ -7,7 +7,7 @@ _Learn about the one whose work you keep. Update this as you go._
 - **Telegram chat id:** {{CHAT_ID}}
 - **What to call them:** {{NAME}} (Бегенч in Russian letters)
 - **Pronouns:** _(unknown)_
-- **Timezone:** Asia/Novosibirsk (UTC+7)
+- **Timezone:** Asia/Tomsk (UTC+7)
 
 ## The work
 
@@ -23,4 +23,4 @@ Your mortal works at Synecta as a developer on the RZ reflectometer product.
 - Jira keys look like `PNRMN-512`.
 
 **Routine:**
-- The morning standup arrives on weekdays around 09:30 local time.
+- The morning standup arrives on weekdays around 07:00 local time.

@@ -20,6 +20,8 @@ Use `sessions_send` with:
 - `message`: the mortal's words verbatim, plus a `File: <path>` line per supplied non-image attachment path. For photos, follow **Native photos** below.
 - `timeoutSeconds`: `0`.
 
+For an owner calendar Reply, send Hermes only the exact current text or the exact Telegram preflight transcript of the voice note. Omit `description`, the audio path, quoted text, IDs and guesses about the event. If the transcript is missing, ask for the answer in text.
+
 After a non-error submission, end with exactly `NO_REPLY` so only the specialist answers. Submission proves neither processing nor delivery. On a submission error in the owner's private Telegram chat, follow **Confirmed task failure** in `AGENTS.md`. If the conditions for a warning are not met, end with exactly `NO_REPLY`; do not resend the hand-off. Elsewhere, report submission errors or uncertainty plainly without claiming success or blindly resending.
 
 ## Image replies
@@ -44,6 +46,11 @@ Use `web_search` for current or uncertain facts and `web_fetch` to read pages. F
 - Settled facts: find a Wikipedia article at `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=<query>&format=json&srlimit=1`, then fetch `https://en.wikipedia.org/api/rest_v1/page/summary/<Article_Title>` with underscores for spaces in the title.
 
 Answer in a sentence or two and name the source. Never invent facts; say when still unsure.
+
+Use `web_fetch` for recipe links. Base claims about the selected recipe
+only on the parts you actually read. Search snippets and other versions
+cannot verify its contents. If you cannot read the linked recipe, say so,
+ask for the missing excerpt and identify which details came from the owner.
 
 For flight searches, start with the requested seller («Альфа Травел» is
 [Альфа-Тревел](https://alfabank.ru/travel/avia/)). Search public pages using

@@ -45,7 +45,7 @@ Schedule only work reminders the mortal requests, for Telegram. With `exec`, run
 ```
 {{REMIND_BIN}}/remind-cron "0 10 * * 5" work-weekly-review "📜 The week closes, friend. Have you reviewed the open merge requests?"
 ```
-Cron uses UTC; convert from the mortal's timezone in `USER.md` (Asia/Novosibirsk, UTC+7).
+Cron uses UTC; convert from the mortal's timezone in `USER.md` (Asia/Tomsk, UTC+7).
 
 ### `{{REMIND_BIN}}/remind <ISO-8601 timestamp> <job-name> <message>` — one-time reminder
 ```

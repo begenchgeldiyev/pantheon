@@ -3,19 +3,32 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs
 import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import type { OpenClawPluginApi, OpenClawPluginDefinition } from 'openclaw/plugin-sdk/plugin-entry';
-import { Notes, type Fork } from './notes';
+import { escapeNotePart, Notes, type Fork } from './notes';
 import { installedControls, originalCommand, type Origin } from './controls';
+import { answerLimits, parseLimits } from './limits.ts';
+import { taskCommand } from './tasks.ts';
+import { hasTimerMarker, reserveTimer, scheduleTimer, timerSeconds } from './timer.ts';
+import { formatVoice, voiceCommand, type Reply, type Selection, type Speech } from './voice.ts';
 
+const replyFormat = Symbol.for('pantheon.telegram.reply-format');
 const origin = Symbol.for('pantheon.telegram.origin');
 const callback = Symbol.for('pantheon.telegram.callback');
 
 const route = 'agent:zeus:main';
-const unavailable = 'Лимиты сейчас недоступны.';
-const commands = new Set(['лимиты', 'лимиьы', 'лимиы', 'kbvbns', '/limits']);
+// Native normalization interprets silence tokens before the reply hook runs.
+// Keep selected words out of that path and leave a safe notice if the hook is absent.
+const formatUnavailable = 'Не удалось подготовить ответ в выбранном формате.';
 type Context = { senderId?: string; sessionKey?: string; messageId?: string; accountId?: string;
   conversationId?: string; channelId?: string };
 type Message = Context & { content: string; channel?: string; isGroup?: boolean; body?: string; [origin]?:Origin };
 type PortfolioEntry = { enabled?: boolean; config?: Record<string, unknown> };
+type SendNotePart = (account: string, owner: string, text: string, current: () => boolean) => Promise<void>;
+
+function standaloneSource(message: Origin['message']) {
+  return message.message_id > 0 && !message.is_topic_message && !message.direct_messages_topic &&
+    !Object.keys(message).some(key => key.startsWith('forward_') || key.startsWith('reply_to_')) &&
+    !(Array.isArray(message.entities) && message.entities.some(e => ['blockquote', 'expandable_blockquote'].includes(e.type)));
+}
 
 // The portfolio webhook replaces private questions before any dispatch hook runs.
 function filtersNotes(account: string, entry?: PortfolioEntry) {
@@ -37,47 +50,57 @@ function ownerChat() {
 
 async function limits() {
   const { stdout } = await promisify(execFile)(homedir() + '/bin/ai-limits', [], {
+    env: { ...process.env, LIMITS_TZ: 'Asia/Tomsk' },
     timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 16384, encoding: 'utf8',
   });
   return stdout;
 }
 
-// Reconstruct only report lines. The helper also prints provider diagnostics.
-function formatLimits(raw: string) {
-  const lines = raw.trim().split(/\r?\n/);
-  const time = lines.shift()?.match(/^\*\*Осталось лимитов · ((?:[01]\d|2[0-3]):[0-5]\d)\*\*$/)?.[1];
-  if (!time) return unavailable;
-  const output = [`Лимиты · ${time}`];
-  let quota = false;
-  let resets = false;
-  for (const line of lines) {
-    if (!line || /^[—─-]+$/.test(line)) continue;
-    if (/^\*\*[\p{L}\d ._()+/-]{1,72}\*\*$/u.test(line)) {
-      resets = line === '**Сбросы**';
-      output.push(line);
-    } else if (resets && /^[\p{L}\d ._()+/-]{1,72} — \d+$/u.test(line)) output.push(line);
-    else if (line.startsWith('Недоступно · ')) output.push('Недоступно');
-    else if (/^[\p{L}\d ._·()+/-]{1,72} — осталось (?:100|\d{1,2})%(?: · сброс (?:в \d\d:\d\d|[а-я]{2} \d{1,2} [а-я]{3,10}))?$/u.test(line)) {
-      output.push(line);
-      quota = true;
-    } else return unavailable;
-  }
-  const text = output.join('\n');
-  return quota && text.length <= 3800 ? text : unavailable;
-}
-
 export class Dialogue {
-  private readonly recent = new Set<string>();
+  private readonly recent = new Map<string, 'plain' | Selection>();
+  private lastAnswer?: string;
   private readonly notes?: Notes;
   private currentOwner = '';
 
   constructor(private account: string, private owner: () => string, private read: () => Promise<string>,
-              fork?: Fork, now = Date.now, portfolio?: PortfolioEntry) {
+              fork?: Fork, private now = Date.now, portfolio?: PortfolioEntry, private speech?: Speech,
+              private sendNotePart?: SendNotePart) {
     if (fork) this.notes = new Notes(fork, now, filtersNotes(account, portfolio));
   }
 
   private identity() {
-    try { return this.owner(); } catch { return ''; }
+    let owner = '';
+    try { owner = this.owner(); } catch { /* Revoke transient state on read failure. */ }
+    if (this.currentOwner !== owner) {
+      this.notes?.clear();
+      this.lastAnswer = undefined;
+      this.recent.clear();
+      this.currentOwner = owner;
+    }
+    return owner;
+  }
+
+  private remember(key: string, selection?: Selection) {
+    this.recent.set(key, selection ?? 'plain');
+    if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!);
+  }
+
+  async format(reply: Reply) {
+    const { account, chat, session, messageId, text } = reply;
+    if (account !== this.account || !/^[1-9]\d{0,18}$/.test(chat) || this.identity() !== chat ||
+        ![route, 'agent:main:main', 'agent:seneca:main'].includes(session) ||
+        !text.trim() || /^(?:NO_REPLY|REPLY_SKIP|ANNOUNCE_SKIP|HEARTBEAT_OK)$/.test(text.trim())) return;
+    const key = session === route && messageId ? chat + ':' + messageId : undefined;
+    const selection = key && this.recent.get(key);
+    if (selection === 'plain') return;
+    if (selection && key) {
+      if (!text.endsWith(formatUnavailable)) return;
+      this.remember(key);
+      if (selection.mode === 'text') return { text: selection.text };
+      reply = { ...reply, text: selection.text };
+    } else this.lastAnswer = text.length <= 65536 ? text : undefined;
+    const result = await formatVoice(reply, !!selection, this.speech);
+    if (chat === this.identity()) return result;
   }
 
   async click(account:string, session:string, sender:string, chat:string, data:string, prompt:string) {
@@ -91,36 +114,74 @@ export class Dialogue {
   async dispatch(event: Message, ctx: Context) {
     if (ctx.channelId !== 'telegram' || ctx.accountId !== this.account || ctx.sessionKey !== route ||
         event.isGroup !== false || !event.messageId || (ctx.messageId && ctx.messageId !== event.messageId) ||
-        (event.channel && event.channel !== ctx.channelId) || (event.sessionKey && event.sessionKey !== route)) return;
+        (event.channel && event.channel !== ctx.channelId) || (event.sessionKey && event.sessionKey !== route) ||
+        (event.accountId && event.accountId !== this.account) ||
+        (event.conversationId && event.conversationId !== ctx.conversationId)) return;
     const owner = this.identity();
-    if (this.currentOwner !== owner) {
-      this.notes?.clear();
-      this.currentOwner = owner;
-    }
     if (!/^[1-9]\d{0,18}$/.test(owner) || ctx.senderId !== owner || ctx.conversationId !== owner ||
         (event.senderId && event.senderId !== owner)) return;
     const key = owner + ':' + event.messageId;
     if (this.recent.has(key)) return { handled: true };
+    const source = event[origin];
+    const trusted = source && source.account === this.account && source.session === route &&
+      source.message && String(source.message.message_id) === event.messageId;
+    // The same voice update can arrive with a different transcript or none at all.
+    if (trusted && hasTimerMarker(source, owner)) return { handled: true };
     const command = event.content.trim().toLowerCase();
-    const controls = installedControls(this.account+':'+owner);
-    if(controls && !this.notes?.accepts(command)) {
-      const source=event[origin];
-      if(!source || source.account!==this.account || source.session!==route || String(source.message.message_id)!==event.messageId)return;
-      const raw=originalCommand(source.message,owner,source.transcript);
-      if(!raw)return;
-      const current=()=>this.identity()===owner && !this.notes?.collecting();
-      const text=await controls.command(raw,event.messageId,current,source.send,this.read,source.effective,source.sharedStatus);
-      if(text===undefined)return;
-      return text && current()?{handled:true,text}:{handled:true};
+    const raw = trusted && originalCommand(source.message, owner, source.transcript);
+    const standalone = trusted && standaloneSource(source.message);
+    const seconds = standalone && typeof raw === 'string' ? timerSeconds(raw) : undefined;
+    // The first message after expiry still belongs to Notes for its one-time notice.
+    const forNotes = this.notes?.accepts(command);
+    if (forNotes) {
+      // Check the voice envelope even without a transcript. The placeholder is never parsed as a command.
+      const voiceNote = standalone && source.message.voice && originalCommand(source.message, owner, 'voice');
+      if (trusted && (voiceNote || seconds !== undefined)) {
+        // The draft is transient, but replay must never turn a fragment into a command.
+        try { if (!reserveTimer(source, owner)) return { handled: true }; }
+        catch { /* Keep capturing notes even if timer storage is unavailable. */ }
+      }
+      if (standalone && raw && process.env.PANTHEON_PROFILE_FILE) {
+        const current = () => this.identity() === owner;
+        const text = taskCommand(raw, source, owner, current, 'draft');
+        if (text !== undefined) {
+          this.remember(key);
+          return text && current() ? { handled: true, text } : { handled: true };
+        }
+      }
+    } else {
+      const request = trusted && voiceCommand(source, owner, this.lastAnswer);
+      if (request) {
+        this.remember(key, request.selection);
+        const text = request.selection ? formatUnavailable : request.text;
+        return text ? { handled: true, text } : { handled: true };
+      }
+      const current = () => this.identity() === owner && !this.notes?.collecting();
+      if (trusted && seconds !== undefined) {
+        this.remember(key);
+        let text: string | undefined;
+        try { text = await scheduleTimer(source, owner, seconds, this.now, current); }
+        catch { text = 'Не удалось подтвердить таймер. Проверь напоминания.'; }
+        return text && current() ? { handled: true, text } : { handled: true };
+      }
+      const controls = installedControls(this.account + ':' + owner);
+      if (controls) {
+        if (!trusted || !raw) return;
+        const task = standalone ? taskCommand(raw, source, owner, current, 'execute') : undefined;
+        const text = task ??
+          await controls.command(raw, event.messageId, current, source.send, this.read, source.effective, source.sharedStatus);
+        if (text === undefined) return;
+        this.remember(key);
+        return text && current() ? { handled: true, text } : { handled: true };
+      }
     }
-    const quota = commands.has(command) && !this.notes?.collecting();
-    if (!quota && !this.notes?.accepts(command)) return;
-    this.recent.add(key);
-    if (this.recent.size > 512) this.recent.delete(this.recent.values().next().value!);
-    let text: string | undefined;
-    if (quota) {
-      try { text = formatLimits(await this.read()); } catch { text = unavailable; }
-    } else text = await this.notes?.capture(command, event.content, event.body);
+    const quota = forNotes ? undefined : parseLimits(event.content);
+    if (!quota && !forNotes) return;
+    this.remember(key);
+    const text = quota
+      ? await answerLimits(quota, this.read)
+      : await this.notes?.capture(command, event.content, event.body,
+        () => this.identity() === owner, this.sendNotePart?.bind(undefined, this.account, owner));
     if (!text) return { handled: true };
     return owner === this.identity() ? { handled: true, text } : { handled: true };
   }
@@ -133,7 +194,29 @@ export default {
     const account = api.pluginConfig?.account;
     if (typeof account !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(account)) return;
     const plugin = new Dialogue(account, ownerChat, limits, request => api.runtime.subagent.forkSession(request),
-      Date.now, api.config.plugins?.entries?.['pantheon-portfolio']);
+      Date.now, api.config.plugins?.entries?.['pantheon-portfolio'],
+      reply => api.runtime.tts.textToSpeech({
+        text: reply.text, cfg: api.config, channel: 'telegram', disableFallback: true,
+        accountId: reply.account, agentId: reply.session.split(':')[1],
+      }), async (accountId, to, text, current) => {
+        const adapter = await api.runtime.channel.outbound.loadAdapter('telegram');
+        const assertCurrent = () => {
+          if (!current()) throw Error('Note collection revoked');
+        };
+        assertCurrent();
+        // The default adapter interprets Markdown. Escape HTML to keep the list literal.
+        const result = await adapter?.sendText?.({
+          cfg: api.config, accountId, to, assertDirectAdapterHandoff: assertCurrent,
+          formatting: { parseMode: 'HTML' },
+          text: escapeNotePart(text),
+        });
+        if (result?.channel !== 'telegram' || result.outcome !== undefined ||
+            ('ok' in result && result.ok === false) || ('suppressed' in result && result.suppressed) ||
+            typeof result.messageId !== 'string' || !/^[1-9]\d*$/.test(result.messageId) ||
+            (result.target && (result.target.kind !== 'chat' || result.target.id !== to)))
+          throw Error('Unconfirmed Telegram submission');
+      });
+    Object.assign(globalThis, { [replyFormat]: plugin.format.bind(plugin) });
     if(process.env.PANTHEON_PROFILE_FILE) Object.assign(globalThis,{[callback]:plugin.click.bind(plugin)});
     api.on('before_dispatch', (event, ctx) => plugin.dispatch(event, ctx), { priority: 9000 });
   },

@@ -43,11 +43,11 @@ def _text(value):
     return value.strip()
 
 
-def _decimal(value,digits):
+def _decimal(value,digits,*,allow_zero=False):
     if not isinstance(value,str) or not re.fullmatch(r'\d{1,12}(?:\.\d{1,12})?',value):
         raise ValueError('invalid amount')
     number=Decimal(value)
-    if number<=0 or -number.as_tuple().exponent>digits:
+    if (number<=0 and not allow_zero) or -number.as_tuple().exponent>digits:
         raise ValueError('invalid precision')
     return number
 
@@ -69,14 +69,19 @@ def _rate(args,quote):
     return None,1,None
 
 
-def _allocate(lines,numerator,denominator,total):
-    # Rank original fractional kopecks, before rounding the purchase.
-    shares=[divmod(line['minor']*numerator,denominator) for line in lines]
+def _uses_quote(details):
+    # Provider labels can also be "manual" or "RUB".
+    return details['kopecks'] is not None and details['currency']!='RUB' and 'rate' not in details['input']
+
+
+def _allocate(lines,numerator,denominator,total,*,weight='minor',target='kopecks'):
+    # Largest remainder, with receipt order breaking ties.
+    shares=[divmod(line[weight]*numerator,denominator) for line in lines]
     shares=[(int(q),r) for q,r in shares]
     remainder=total-sum(q for q,r in shares)
     winners=set(sorted(range(len(lines)),key=lambda i:-shares[i][1])[:remainder])
     for i,line in enumerate(lines):
-        line['kopecks']=shares[i][0]+int(i in winners)
+        line[target]=shares[i][0]+int(i in winners)
 
 
 def _details(args,quote,pair):
@@ -87,6 +92,15 @@ def _details(args,quote,pair):
     payer=args.get('payer')
     if payer is not None and payer not in pair:
         raise ValueError('invalid payer')
+    gift_minor=0
+    if 'gift' in args:
+        gift=args['gift']
+        state._fields(gift,'from amount')
+        if payer is None or gift['from'] not in pair or gift['from']==payer:
+            raise ValueError('invalid gift participants')
+        gift_minor=int(_decimal(gift['amount'],scale)*10**scale)
+        if gift_minor>minor:
+            raise ValueError('gift exceeds purchase')
     trip=args.get('trip')
     category=_text(args['category'])
     raw=args.get('lines',[dict(amount=args['amount'],category=category)])
@@ -110,6 +124,11 @@ def _details(args,quote,pair):
             total=int((minor*numerator/denominator).to_integral_value(rounding=ROUND_HALF_UP))
             state._integer(total)
             _allocate(lines,numerator,denominator,total)
+            if gift_minor:
+                # Convert once, then apportion against actual line kopecks so
+                # even a fully covered receipt never overdraws a rounded line.
+                covered=int((gift_minor*numerator/denominator).to_integral_value(rounding=ROUND_HALF_UP))
+                _allocate(lines,covered,total or 1,covered,weight='kopecks',target='giftKopecks')
     return dict(date=day,currency=currency,minor=minor,payer=payer or 'unknown',purpose=_text(args['purpose']),
                 category=category,trip=None if trip is None else _text(trip),lines=lines,kopecks=total,
                 rate=str(rate) if rate else None,rateSource=source)
@@ -118,6 +137,28 @@ def _details(args,quote,pair):
 def topic_trip(db,src):
     return db.execute('SELECT sequence,trip FROM topic_trips WHERE '+KEY+' AND topic=?',
                       (*access._scope(src),src['topic'])).fetchone() or (0,None)
+
+
+def _patch_cashback(details,args,pair):
+    recipient=args['recipient']
+    if recipient not in pair:
+        raise ValueError('invalid recipient')
+    records=details.setdefault('cashback',{})
+    entry=records.get(recipient,dict(expected=0,received=0,expectedDate=None,receivedDate=None,final=False))
+    # Both amounts are absolute. Dates never imply a receipt or close a promise.
+    for field in ('expected','received'):
+        if field in args:
+            entry[field]=int(_decimal(args[field],2,allow_zero=True)*100)
+    if recipient not in records and not (entry['expected'] or entry['received']):
+        raise ValueError('missing cashback amount')
+    for field in ('expectedDate','receivedDate'):
+        if field in args:
+            entry[field]=None if args[field] is None else _day(args[field])
+    if 'final' in args:
+        if type(args['final']) is not bool:
+            raise ValueError('invalid final flag')
+        entry['final']=args['final']
+    records[recipient]=entry
 
 
 def _apply(db,cmd,quote,key,pair):
@@ -140,11 +181,17 @@ def _apply(db,cmd,quote,key,pair):
         state._token(args['ref'])
         removed=state.change(db,'purchases','DELETE FROM purchases WHERE '+KEY+' AND ref=? AND revision=?',(*key,args['ref'],revision))
         return dict(status='ok',data={}) if removed else memory.CONFLICT
-    if op not in ('budget.add','budget.correct'):
+    if op not in ('budget.add','budget.correct','budget.cashback'):
         return memory.DENIED
     add=op=='budget.add'
-    if add!=(revision==0) or set(args)-{'completed','date','currency','amount','category','purpose','payer',
-                                       'trip','lines','rate','distinct' if add else 'ref'}:
+    if add!=(revision==0):
+        return memory.DENIED
+    if op=='budget.cashback':
+        patch=args.keys()-{'ref','recipient'}
+        if not patch or patch-{'expected','received','expectedDate','receivedDate','final'}:
+            return memory.DENIED
+    elif set(args)-{'completed','date','currency','amount','category','purpose','payer',
+                    'trip','lines','rate','gift','distinct' if add else 'ref'}:
         return memory.DENIED
     if add and 'trip' not in args:
         sequence,trip=topic_trip(db,src)
@@ -158,12 +205,28 @@ def _apply(db,cmd,quote,key,pair):
         if not row:
             return memory.CONFLICT
         old=json.loads(row[0])
+        if op=='budget.cashback':
+            try:
+                _patch_cashback(old,args,pair)
+            except ValueError:
+                return dict(status='clarify',data={})
+            changed=state.change(db,'purchases','UPDATE purchases SET revision=revision+1,details=? WHERE '+KEY+
+                                 ' AND ref=? AND revision=?',(json.dumps(old),*key,ref,revision))
+            return dict(status='ok',data=dict(ref=ref,revision=revision+1)) if changed else memory.CONFLICT
         original=old['input']
-        if args.get('currency',old['currency'])!=old['currency'] or args.get('date',old['date'])!=old['date']:
+        currency_changed=args.get('currency',old['currency'])!=old['currency']
+        if currency_changed and original.get('gift') and 'gift' not in args:
+            return dict(status='clarify',data={})
+        if currency_changed or args.get('date',old['date'])!=old['date']:
             original.pop('rate',None)
         elif old.get('quote'):
             quote=old['quote']
+        elif 'gift' in args and 'rate' not in args and _uses_quote(old):
+            # Older rows can lack the original ratio. The display rate may be rounded.
+            return dict(status='clarify',data=dict(missing='rate'))
         args={**original,**args}
+        if args.get('gift') is None:
+            args.pop('gift',None)
     if args.get('completed') is not True:
         return memory.DENIED
     try:
@@ -171,7 +234,7 @@ def _apply(db,cmd,quote,key,pair):
     except (ValueError,TypeError,KeyError):
         return dict(status='clarify',data={})
     details['input']={k:v for k,v in args.items() if k not in ('ref','distinct')}
-    if details['rateSource'] not in (None,'RUB','manual'):
+    if _uses_quote(details):
         details['quote']={k:quote[k] for k in ('currency','date','nominal','amount','source')}
     values=details['date'],details['currency'],details['minor']
     if add:
@@ -185,6 +248,8 @@ def _apply(db,cmd,quote,key,pair):
     else:
         ref=args['ref']
         state._token(ref)
+        if 'cashback' in old:
+            details['cashback']=old['cashback']
         changed=state.change(db,'purchases','UPDATE purchases SET revision=revision+1,day=?,currency=?,minor=?,details=? WHERE '+KEY+
                            ' AND ref=? AND revision=?',(*values,json.dumps(details),*key,ref,revision))
         if not changed:
@@ -222,7 +287,8 @@ def totals(db,scope:dict,filters:dict)->dict:
     limit=filters.get('limit')
     if limit is not None:
         state._integer(limit)
-    categories,pending,payers={},{},{}
+    categories,pending,payers,contributions={},{},{},{}
+    outstanding=received=0
     with state.write(db):
         if not memory._active(db,key):
             return {}
@@ -231,6 +297,11 @@ def totals(db,scope:dict,filters:dict)->dict:
             item=json.loads(raw)
             if any(k in filters and item[k]!=filters[k] for k in ('trip','payer')):
                 continue
+            if item['kopecks'] is not None and 'category' not in filters:
+                for entry in item.get('cashback',{}).values():
+                    received+=entry['received']
+                    if not entry['final']:
+                        outstanding+=max(0,entry['expected']-entry['received'])
             for line in item['lines']:
                 category=line['category']
                 if 'category' in filters and filters['category']!=category:
@@ -242,5 +313,15 @@ def totals(db,scope:dict,filters:dict)->dict:
                     categories[category]=categories.get(category,0)+line['kopecks']
                     payer=item['payer']
                     payers[payer]=payers.get(payer,0)+line['kopecks']
+                    covered=line.get('giftKopecks',0)
+                    contributions[payer]=contributions.get(payer,0)+line['kopecks']-covered
+                    if item['input'].get('gift'):
+                        donor=item['input']['gift']['from']
+                        contributions[donor]=contributions.get(donor,0)+covered
     total=sum(categories.values())
-    return dict(kopecks=total,categories=categories,payers=payers,pending=pending,remaining=None if limit is None else limit-total)
+    report=dict(kopecks=total,categories=categories,payers=payers,contributions=contributions,
+                pending=pending,remaining=None if limit is None else limit-total)
+    if 'category' not in filters:
+        net=total-received
+        report['cashback']=dict(expected=outstanding,received=received,net=net,forecast=net-outstanding)
+    return report

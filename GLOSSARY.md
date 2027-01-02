@@ -49,6 +49,18 @@ _Avoid_: shared reminder, portfolio monitor
 The spending record for both participants, covering all purchases they report in the shared chat, including personal purchases. It tracks who paid and what they bought without implying that either participant owes the other money.
 _Avoid_: joint purchases only, debt ledger
 
+**Payer**:
+The participant who paid the seller, even when the other participant gave them money for that purchase.
+_Avoid_: message author, gift giver
+
+**Personal contribution**:
+The part of a purchase a participant funded. A gift explicitly made for that purchase counts towards the giver's contribution, leaving the remainder for the payer.
+_Avoid_: payment to the seller, balance owed
+
+**Outstanding cashback**:
+The part of a purchase's promised cashback a participant still expects to receive. It falls as money arrives and ends when the participant reports a final payment or cancellation.
+_Avoid_: original promise, received cashback, discount at checkout
+
 **Active trip**:
 The trip either participant has chosen for new purchases in one topic. Both participants' reported purchases there count towards it unless they specify otherwise. Changing or ending the active trip does not move previous purchases.
 _Avoid_: planned expense, booking
@@ -196,6 +208,6 @@ _Avoid_: live copy, credential store
 ## Naming hazards
 
 - `main` is the agent id of Hermes, not the git branch. Say which one you mean.
-- `workspace-template/` is the persona for a *non-owner* user's agent, not Hermes and not the owner's live workspace. Its current header still says Hermes (issue #3).
+- `workspace-template/` is a Hermes-style template for a *non-owner* user's own agent. The owner's Hermes (`main`) is a separate agent whose live workspace is outside this repository.
 - `god` is the household role, even though `gods/seneca/IDENTITY.md` calls Seneca mortal; the directory marks the role, not a claim of divinity (issue #4).
 - `submitted` (a stage) and `sent` (a delivery status) are different receipts; neither proves the owner read anything.

@@ -3,7 +3,7 @@ import type {Origin} from './contracts.ts';
 // Constructed from admitted messages and a versioned proposal by the trusted
 // adapter. The proposal revision changes on every edit, including itinerary edits.
 export type Proposal = {id:string;revision:number;op:'create'|'move'|'cancel';pair:readonly [string,string];
-  requester:string;issued:number;expires:number;now:number;complete:boolean;booking:boolean};
+  requester:string;issued:number;expires:number;now:number;complete:boolean;booking:boolean;alternative?:boolean};
 export type Evidence = {origin:Origin;id:string;revision:number;intent:'suggest'|'agree'|'request'|'confirm';
   at:number;original:boolean};
 export type Decision = 'allow'|'clarify';
@@ -25,7 +25,11 @@ export function authorizePlan(origin:Origin, evidence:Evidence[], plan:Proposal)
     return current.intent === 'confirm' && current.at > plan.issued &&
       (plan.op !== 'cancel' || origin.actor === plan.requester) ? 'allow' : 'clarify';
   }
-  if (current.intent === 'request') return 'allow';
+  if (plan.alternative && valid.some(e=>e.intent==='request' && e.origin.actor===plan.requester &&
+      e.origin.message!==origin.message)) {
+    return current.intent==='confirm' && origin.actor===plan.requester ? 'allow' : 'clarify';
+  }
+  if (current.intent === 'request' && !plan.alternative) return 'allow';
   return current.intent === 'agree' && valid.some(e => e.intent === 'agree' && e.at <= current.at &&
     e.origin.actor !== origin.actor && e.origin.message !== origin.message) ? 'allow' : 'clarify';
 }

@@ -3,10 +3,16 @@ import {isDeepStrictEqual} from 'node:util';
 
 // Only reviewed public labels may leave the shared forum. The model picks a
 // key, never a URL, a filename, a transcript excerpt or a Telegram recipient.
-export const meals={fried_rice:'egg fried rice',pasta:'pasta',carbonara:'spaghetti carbonara',
-  chicken_rice:'chicken with rice',baked_chicken:'roast chicken',salmon:'grilled salmon',
-  omelette:'omelette',pizza:'pizza',pilaf:'pilaf',borsch:'borscht',soup:'soup',
-  buckwheat:'buckwheat porridge',salad:'vegetable salad',pancakes:'pancakes',dumplings:'pelmeni'};
+const dishes={
+  fried_rice:['egg fried rice','жареный рис с яйцом'],pasta:['pasta','паста'],
+  carbonara:['spaghetti carbonara','паста карбонара'],chicken_rice:['chicken with rice','курица с рисом'],
+  baked_chicken:['roast chicken','запечённая курица'],salmon:['grilled salmon','лосось на гриле'],
+  omelette:['omelette','омлет'],pizza:['pizza','пицца'],pilaf:['pilaf','плов'],borsch:['borscht','борщ'],
+  soup:['soup','суп'],buckwheat:['buckwheat porridge','гречневая каша'],salad:['vegetable salad','овощной салат'],
+  pancakes:['pancakes','блины'],dumplings:['pelmeni','пельмени'],shrimp_pasta:['shrimp pasta','паста с креветками'],
+  chicken_teriyaki:['chicken teriyaki with rice','курица терияки с рисом'],shawarma:['shawarma','домашняя шаурма'],
+};
+export const meals=Object.fromEntries(Object.entries(dishes).map(([key,[,name]])=>[key,name]));
 
 function requested(message){
   if(message.forward_origin||message.forward_from||message.forward_date||message.is_automatic_forward||
@@ -22,9 +28,30 @@ export function imageRequest(args,message,terms){
   const {subject,count=1,generate=false}=args;
   if(typeof subject!=='string'||![1,2,3].includes(count)||typeof generate!=='boolean'||
      generate&&(count!==1||!requested(message)))return;
-  const label=terms===undefined?subject:Object.hasOwn(terms,subject)?terms[subject]:Object.hasOwn(meals,subject)?meals[subject]:null;
+  const dish=Object.hasOwn(dishes,subject)?dishes[subject]:undefined;
+  const label=terms===undefined?subject:Object.hasOwn(terms,subject)?terms[subject]:dish?.[0];
   if(typeof label!=='string'||!/^\p{L}[\p{L}\p{M}0-9 '-]{0,79}$/u.test(label))return;
-  return {label,count,generate};
+  if(terms===undefined)return {label,count,generate};
+  // Compare only within this key. Keep the reviewed query verbatim for lookup.
+  const display=label.trim().replace(/ +/g,' ');
+  const name=dish&&display.toLowerCase()===dish[0]?dish[1]:display;
+  return {label,count,generate,name};
+}
+
+// Only Hestia supplies a public catalogue. Resolve the entire selection before
+// allowing the first lookup, even when the result will be a clarification.
+export function photoRequests(args,message,terms){
+  if(!terms||!args||Object.getPrototypeOf(args)!==Object.prototype)return;
+  if(!Object.hasOwn(args,'subjects')){
+    const single=imageRequest(args,message,terms);
+    if(single)return [single];
+    return;
+  }
+  const {subjects}=args;
+  if(Object.keys(args).length!==1||!Array.isArray(subjects)||subjects.length<1||subjects.length>6||
+     new Set(subjects).size!==subjects.length)return;
+  const requests=Array.from(subjects,subject=>imageRequest({subject},message,terms));
+  if(requests.every(Boolean))return requests;
 }
 
 const maxBytes=5*1024**2;
@@ -48,7 +75,7 @@ function jpeg(data){
   return data.length<=maxBytes&&data[0]===255&&data[1]===216&&data[2]===255&&data.at(-2)===255&&data.at(-1)===217;
 }
 
-function candidate({title,imageinfo}){
+function candidate({title,imageinfo},subject){
   const info=imageinfo?.[0];
   const url=typeof info?.thumburl==='string'?info.thumburl.split('?')[0]:'';
   if(info?.mime!=='image/jpeg'||typeof title!=='string'||!/^File:[^\x00-\x1f/\\]{1,220}\.jpe?g$/iu.test(title)||
@@ -56,11 +83,11 @@ function candidate({title,imageinfo}){
      !/^https:\/\/(?:upload|thumb)\.wikimedia\.org\/wikipedia\/commons\/thumb\/[a-f0-9]\/[a-f0-9]{2}\/[^/?#\\]+\/\d+px-[^/?#\\]+\.jpe?g$/i.test(url))return;
   const name=title.slice(5).replaceAll(' ','_');
   if(decodeURIComponent(url.split('/').at(-2))!==name)return;
-  const caption='Пример · Wikimedia Commons\nhttps://commons.wikimedia.org/wiki/File:'+encodeURIComponent(name);
+  const caption=(subject?subject+' · ':'')+'Пример · Wikimedia Commons\nhttps://commons.wikimedia.org/wiki/File:'+encodeURIComponent(name);
   if(caption.length<=1024)return {url,caption};
 }
 
-export async function illustrate({label,count,generate},current,request=fetch,key=process.env.PANTHEON_IMAGE_API_KEY){
+export async function illustrate({label,name,count,generate},current,request=fetch,key=process.env.PANTHEON_IMAGE_API_KEY){
   const signal=AbortSignal.timeout(generate?90000:20000);
   async function get(url,limit,init){
     if(!await current())throw Error('Expired image request');
@@ -85,7 +112,7 @@ export async function illustrate({label,count,generate},current,request=fetch,ke
       if(!await current())return [];
       if(seen.size>=5||photos.length===count)break;
       try{
-        const item=candidate(page);
+        const item=candidate(page,name);
         if(!item||seen.has(item.url))continue;
         seen.add(item.url);
         const data=await get(item.url,maxBytes);
@@ -99,7 +126,110 @@ export async function illustrate({label,count,generate},current,request=fetch,ke
 // Carry an opaque, short-lived capability across sessions_send. No Telegram
 // credentials or destination are serialized, and a restart loses authority.
 const transfers=new Map();
-export function telegramReply(message,route,config,api,options={},admitted){
+// Only Telegram ingress can bind an instruction. Generic reply objects
+// and reconstructed provenance carry no calendar authority.
+const calendarInputs=new WeakMap();
+const telegramId=id=>Number.isSafeInteger(id)&&id>0;
+function originalPrivate(message,chat){
+  return message?.chat?.type==='private' && message.chat.id===chat && telegramId(message.message_id) &&
+    !Object.keys(message).some(key=>key.startsWith('forward_')) &&
+    !['is_automatic_forward','via_bot','edit_date','external_reply','quote','reply_to_story','sender_chat',
+      'business_connection_id','sender_business_bot','message_thread_id','direct_messages_topic','is_topic_message',
+      'media_group_id','photo','caption','document','audio','video','sticker'].some(key=>message[key]!==undefined);
+}
+
+function botQuestion(message,chat,botId){
+  return telegramId(botId) && originalPrivate(message,chat) && message.from?.id===botId &&
+    message.from.is_bot===true && typeof message.text==='string' && !!message.text.trim() && !message.voice;
+}
+
+function newCalendarRequest(text){
+  // Recognize a request independently of any proposed item. A copy of the
+  // question (even without an answer) must never supply its own authority.
+  const command=/^(?:добавь|запланируй|создай|поставь|внеси|запиши|перенеси|сдвинь|сократи|продли|измени|отмени|удали)$/iu;
+  const subject=/^(?:встречу|событие|созвон|календар[ье]|проект[ауе]?)$/iu;
+  const quote=/«[^«»\r\n]+»|“[^“”\r\n]+”|„[^„“\r\n]+“|"[^"\r\n]+"|‘[^‘’\r\n]+’|'[^'\r\n]+'/gu;
+  const line=text.trim();
+  if(/[\r\n\u0085\u2028\u2029]/u.test(line))return false;
+  const words=line.replace(quote,(span,index,body)=>{
+    const before=/(\p{L}+)[ \t]+$/u.exec(body.slice(0,index))?.[1];
+    if(/^[\p{L}\p{N}]/u.test(body.slice(index+span.length)))return span;
+    return command.test(before)||subject.test(before)||/^(?:названием|над)$/iu.test(before)?'название':span;
+  });
+  // Only one sentence can grant permission. Ignore punctuation in named
+  // titles and numeric dates, then reject any remaining sentence boundary.
+  const sentence=words.replace(/[.!]+$/u,'');
+  const plain=sentence.replace(/\b\d{1,2}\.\d{1,2}(?:\.\d{2}(?:\d{2})?)?\b/gu,'0')
+    .replace(/(?<=\d)[ \t]*[-–—][ \t]*(?=\d)|(?<=\p{L})-(?=\p{L})/gu,' ');
+  if (/[^\p{L}\p{N} \t,:\[\]]|\[(?:reply|ответ)|(?<!\d):|:(?!\d)/iu.test(plain))return false;
+  const request=sentence.replace(/^(?:(?:гермес|зевс|пожалуйста)[,\s]+)+/iu,'');
+  // A correction or refusal overrides every cue, including a leading time.
+  // «Отмени» and «Удали» can themselves start a direct deletion request.
+  const tokens=request.match(/[\p{L}\p{N}]+/gu)??[];
+  if(tokens.some((word,index)=>
+    /^(?:да|нет|не|отбой|стоп|передумал[аи]?|отказываюсь|забудь|пропусти|подожди|хотя|лучше)$/iu.test(word) ||
+    /^(?:стой|отставить|против|запрещаю)$/iu.test(word) ||
+    /^(?:оставь|согласен|согласна|ответ|цитата|reply)$/iu.test(word) ||
+    (index>0 && /^(?:отмен|удали)/iu.test(word))))return false;
+  // Even an imperative can just be an answer («Добавь всё равно»). Require
+  // an event, calendar, project or time cue in the owner's own words.
+  const [verb,...args]=request.split(/[,\s.]+/u);
+  if(command.test(verb)||/^(?:запомни|отмечай)$/iu.test(verb)){
+    const cue=word=>subject.test(word)||/^(?:название|правило|метку|\[\p{L}+\])$/iu.test(word) ||
+      /^(?:\d{1,4}(?::\d\d)?(?:[–—-]\d{1,4}(?::\d\d)?)?|сегодня|завтра|послезавтра|полчаса|часа?|минут)$/iu.test(word);
+    // A trailing aside cannot borrow the first clause's calendar cue.
+    // Keep compound actions, time details, project rules and courtesy.
+    return args.some(cue) && request.split(',').slice(1).every(part=>{
+      const clause=part.trim();
+      if(/^пожалуйста$/iu.test(clause))return true;
+      const [head,...rest]=clause.replace(/^(?:[иа]\s+)?(?:(?:потом|затем)\s+)?/iu,'').split(/[\s.]+/u);
+      return cue(head) || (command.test(head)||/^(?:в|на|с|до|к|у|для|над|ставь|отмечай)$/iu.test(head)) &&
+        rest.some(cue);
+    });
+  }
+  // Match the whole shorthand. Only a range can name a project, with
+  // multi-word names already masked above as a single title.
+  const time=request.replace(/,?\s+пожалуйста$/iu,'');
+  return /^до\s+\d{1,4}(?::\d\d)?$/iu.test(time) ||
+    /^с\s+\d{1,4}(?::\d\d)?\s+до\s+\d{1,4}(?::\d\d)?(?:\s+работа\s+над\s+[\p{L}\p{N}-]+)?$/iu.test(time) ||
+    /^(?:на полчаса (?:меньше|больше)|только сегодня это (?:личное|рабочее)|теперь всегда отмечай так)$/iu.test(request);
+}
+
+function calendarInput(message,account,botId,transcript,api,registerQuestion){
+  const chat=message.chat.id, id=message.message_id;
+  if(!originalPrivate(message,chat)||typeof account!=='string'||!account.trim())return;
+  const voice=message.voice!==undefined;
+  if(voice && (message.text!==undefined||!message.voice?.file_id))return;
+  const text=voice?transcript:message.text;
+  if(typeof text!=='string'||!text.trim()||message.entities?.some(e=>
+    ['blockquote','expandable_blockquote','pre','code'].includes(e.type)))return;
+  const reply=message.reply_to_message;
+  const telegram={account,chat:String(chat)};
+  if(reply!==undefined){
+    if(!originalPrivate(reply,chat)||reply.message_id===id)return;
+    if(botQuestion(reply,chat,botId)){
+      telegram.replyTo=String(reply.message_id);
+      telegram.question=reply.text;
+    }else if(reply.from?.is_bot!==false||reply.from.id!==chat)return;
+  }
+  const affirmative=/^да(?:(?:[,.!]\s*|\s+)оставь\s+пересечение)?[.!]*$/iu.test(text.trim());
+  const canPrepare=!voice&&!telegram.replyTo&&newCalendarRequest(text);
+  const instruction=Object.freeze({owner:String(chat),request:String(id),telegram:Object.freeze(telegram),
+    affirmative,canPrepare});
+  if(canPrepare&&telegramId(botId)&&typeof api?.sendMessage==='function'){
+    registerQuestion?.(instruction,async question=>{
+      const sent=await api.sendMessage(chat,question,{reply_parameters:{message_id:id,allow_sending_without_reply:false}});
+      const anchor=sent?.reply_to_message;
+      if(botQuestion(sent,chat,botId)&&sent.message_id!==id&&sent.text===question&&
+         anchor?.message_id===id && (!anchor.chat||anchor.chat.id===chat&&anchor.chat.type==='private') &&
+         (!anchor.from||anchor.from.id===chat&&anchor.from.is_bot===false) &&
+         (anchor.text===undefined||anchor.text===text))return String(sent.message_id);
+    });
+  }
+  return {text,instruction};
+}
+
+export function telegramReply(message,route,config,api,options={},admitted,original=false,botId,transcript,registerQuestion){
   const {agentId,sessionKey,accountId}=route;
   const chat=message.chat.id;
   const direct=message.chat.type==='private';
@@ -123,7 +253,7 @@ export function telegramReply(message,route,config,api,options={},admitted){
     return owner&&bindings.some(b=>!b.match.peer&&b.agentId===agentId);
   };
   if(!current())return;
-  return bindReply(message,sessionKey,current,async (photos,live=current)=>{
+  const source=bindReply(message,sessionKey,current,async (photos,live=current)=>{
     const {InputFile}=await import('grammy');
     if(!live())return false;
     const media=photos.map(({data,caption})=>({type:'photo',media:new InputFile(data,'example.jpg'),caption}));
@@ -133,6 +263,17 @@ export function telegramReply(message,route,config,api,options={},admitted){
       (options.direct_messages_topic_id!=null?row.direct_messages_topic?.topic_id===options.direct_messages_topic_id:
         (row.message_thread_id??1)===(options.message_thread_id??1)));
   });
+  const soleOwner=cfg=>Array.isArray(cfg?.commands?.ownerAllowFrom)&&cfg.commands.ownerAllowFrom.length===1&&
+    cfg.commands.ownerAllowFrom[0]===`telegram:${chat}`;
+  if(original && direct && chat>0 && sessionKey==='agent:zeus:main' && soleOwner(admitted)){
+    const input=calendarInput(message,accountId,botId,transcript,api,registerQuestion);
+    // Snapshot the admitted words and Reply. Telegram objects can change later.
+    if(input)calendarInputs.set(source,{text:input.text,current:()=>{
+      const live=config();
+      if(live?.agents?.entries?.main && soleOwner(live) && source.current(true))return input.instruction;
+    }});
+  }
+  return source;
 }
 
 export function bindReply(message,session,current,send){
@@ -140,25 +281,43 @@ export function bindReply(message,session,current,send){
   return {message,session,send,current:delegated=>Date.now()<expires&&current(delegated),used:false};
 }
 
-export function delegateReply(source,session){
+export function delegateReply(source,session,forwardedText){
   if(source?.session!=='agent:zeus:main'||source.message.chat.type!=='private'||!source.current(true)||source.used||
      !['agent:main:main','agent:seneca:main'].includes(session))return;
   const id=randomUUID();
-  transfers.set(id,{session,source});
+  const admitted=calendarInputs.get(source);
+  transfers.set(id,{session,source,instruction:admitted && admitted.text===forwardedText?admitted.current:undefined});
   setTimeout(()=>transfers.delete(id),600000).unref();
   return id;
+}
+
+function delegatedTicket({inputProvenance:p,sessionKey}){
+  const ticket=transfers.get(p?.imageReplyId);
+  if(ticket && ticket.session===sessionKey && p.kind==='inter_session' && p.sourceSessionKey==='agent:zeus:main' &&
+     p.sourceTool==='sessions_send' && p.sourceChannel==='telegram')return ticket;
+}
+
+export function calendarInstruction(turn){
+  const p=turn.inputProvenance;
+  if(turn.sessionKey!=='agent:main:main'||(turn.agentId && turn.agentId!=='main')||
+     p?.sourceRole==='subagent'||p?.sourcePromptPrefix!==undefined||p?.sourceSummary!==undefined||
+     p?.telegramInstructionId!==undefined)return;
+  return delegatedTicket(turn)?.instruction?.();
+}
+
+// A new input in the same attempt cannot reuse the previous owner's request ID.
+export function invalidateCalendarInstruction(turn){
+  const ticket=delegatedTicket(turn);
+  if(ticket)ticket.instruction=undefined;
+  if(turn.pantheonImageReply)calendarInputs.delete(turn.pantheonImageReply);
 }
 
 function sourceFor(turn){
   const {inputProvenance:p,sessionKey}=turn;
   let source=turn.pantheonImageReply;
   const delegated=p?.kind==='inter_session';
-  if(delegated){
-    const ticket=transfers.get(p.imageReplyId);
-    if(!ticket||ticket.session!==sessionKey||p.sourceSessionKey!=='agent:zeus:main'||
-       p.sourceTool!=='sessions_send'||p.sourceChannel!=='telegram')return;
-    source=ticket.source;
-  }else if(p&&p.kind!=='external_user'||source?.session!==sessionKey)return;
+  if(delegated)source=delegatedTicket(turn)?.source;
+  else if(p&&p.kind!=='external_user'||source?.session!==sessionKey)return;
   if(!source||!source.current(delegated))return;
   return source;
 }

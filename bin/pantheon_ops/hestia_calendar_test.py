@@ -165,6 +165,104 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(self.call(self.cmd('busy',13,0,start=120,end=150))['data'],{'busy':[[120,150]]})
         self.assertEqual(self.provider.writes,[])
 
+    def test_checked_conflict_merges_and_clips_private_and_pending_ranges(self):
+        with patch.object(self.provider,'write',side_effect=TimeoutError):
+            self.assertEqual(self.call(self.create)['status'],'unknown')
+        self.provider.events.update(late=dict(id='late',start=86500,end=99999,title='PRIVATE'),
+                                    bridge=dict(id='bridge',start=190,end=300,etag='secret'))
+        blocked=self.cmd('create',13,0,**dict(self.create['args'],start=150,end=250))
+        with patch.object(self.provider,'occupied',wraps=self.provider.occupied) as scan:
+            answer=self.call(blocked)
+            scan.assert_called_once_with(150,86650)
+            self.assertEqual(self.call(blocked),answer)
+            self.assertEqual(scan.call_count,1)
+        self.assertEqual(answer,dict(status='clarify',data=dict(start=150,end=86650,busy=[[150,400],[86500,86650]])))
+        self.assertEqual(self.call(self.cmd('busy',14,0,start=300,end=320))['data'],dict(busy=[[300,320]]))
+        self.assertNotIn('PRIVATE','\n'.join(self.db.iterdump()))
+
+    def test_conflict_horizon_is_capped_and_excess_ranges_never_truncated(self):
+        end=253402300799
+        self.provider.events['private'].update(start=end-90,end=end+40)
+        cmd=self.cmd('create',15,0,**dict(self.create['args'],start=end-100,end=end-30))
+        self.assertEqual(self.call(cmd)['data'],dict(start=end-100,end=end,busy=[[end-90,end]]))
+        self.provider.occupied=lambda start,end: (
+            dict(id=str(i),start=start+2*i,end=start+2*i+1) for i in range(hestia_calendar.MAX_BUSY+1))
+        self.assertEqual(self.call(self.create),dict(status='clarify',data={}))
+        self.assertEqual(self.provider.writes,[])
+
+    def test_move_conflict_excludes_only_its_own_event_and_rechecks(self):
+        ref=self.call(self.create)['data']['ref']
+        move=self.cmd('move',13,1,ref=ref,start=150,end=350,zone='Asia/Tomsk')
+        self.assertEqual(self.call(move),dict(status='clarify',data=dict(start=150,end=86750,busy=[[150,200]])))
+        self.assertFalse(event(self.db,self.scope,ref)['fenced'])
+        self.provider.events['new']=dict(id='new',start=220,end=240,title='PRIVATE')
+        next_move=self.cmd('move',14,1,**dict(move['args'],start=200,end=400))
+        self.assertEqual(self.call(next_move)['data']['busy'],[[220,240]])
+        self.assertEqual(self.provider.writes,['create'])
+
+    def test_unverified_or_incomplete_conflict_never_offers_a_window(self):
+        good=dict(start=300,end=86800,busy=[[300,320]],title='PRIVATE')
+        for i,invalid in enumerate([{},dict(good,start=299),dict(good,end=86799),
+                *(dict(good,busy=b) for b in ([],[[400,420]],[[300,False]],[[310,320,330]],
+                    [[300,330],[330,350]],[[300,350],[310,340]],[[300,86801]],[[299,310]]))]):
+            cmd=self.cmd('create',30+i,0,**self.create['args'])
+            self.assertEqual(calendar(self.db,cmd,lambda _:dict(status='clarify',data=invalid)),
+                             dict(status='clarify',data={}))
+        self.assertEqual(calendar(self.db,self.create,lambda _:dict(status='clarify',data=good)),
+                         dict(status='clarify',data=dict(start=300,end=86800,busy=[[300,320]])))
+        self.assertNotIn('PRIVATE','\n'.join(self.db.iterdump()))
+        def incomplete(start,end):
+            yield dict(id='private',start=start,end=start+50)
+            raise TimeoutError()
+        self.provider.occupied=incomplete
+        self.assertEqual(self.call(self.cmd('create',50,0,**self.create['args'])),dict(status='failed',data={}))
+        self.assertEqual(self.provider.writes,[])
+
+    def test_strict_reminder_envelope_and_private_provider_fields(self):
+        for extra in [dict(reminder=v) for v in (None,{},[1],dict(offset=1,at=2),dict(at=True),
+                dict(offset=True),dict(offset=-1),dict(offset=366*86400+1),dict(at=253402300800))]+[
+                dict(kind='other',originalAt=10),dict(reminder=dict(at=20),originalAt=10),
+                dict(reminder=dict(offset=60),originalAt=240),dict(reminder=dict(offset=60),originalAt=True)]:
+            self.assertEqual(self.call(self.cmd('create',12,0,**dict(self.create['args'],**extra)))['status'],'denied')
+        args=dict(self.create['args'],reminder=dict(offset=60),originalAt=180)
+        result=self.call(self.cmd('create',12,0,**args))
+        self.assertEqual(set(result['data']),{'ref','revision'})
+        saved=event(self.db,self.scope,result['data']['ref'])
+        self.assertEqual(saved['reminder'],dict(offset=60))
+        self.assertNotIn('originalAt',saved)
+        written=next(v for k,v in self.provider.events.items() if k!='private')
+        self.assertFalse({'reminder','originalAt'} & written.keys())
+
+    def test_default_alternative_reuses_original_manual_without_explicit_rule(self):
+        now=jobs.local('2027-01-01T10:00')
+        original=jobs.local('2027-01-01T17:00')
+        start=jobs.local('2027-01-01T18:30')
+        manual=dict(self.create,op='reminder.create',args=dict(at=original,text='Кино'))
+        ref=jobs.manual(self.db,manual,now)['data']['ref']
+        args=dict(self.create['args'],start=start,end=start+3600,originalAt=original)
+        cmd=self.cmd('create',13,0,**args)
+        with patch('hestia_jobs.time.time',return_value=now):
+            saved=self.call(cmd)
+            self.assertEqual(saved['status'],'ok')
+            self.assertEqual(self.call(cmd),saved)
+        plan=saved['data']['ref']
+        self.assertFalse({'originalAt','reminder'} & event(self.db,self.scope,plan).keys())
+        row,=jobs.manual(self.db,dict(manual,op='reminder.list',args={}),now)['data']['items']
+        self.assertEqual((row['ref'],row['plan'],row['at']),(ref,plan,original+1800))
+        self.assertEqual(self.provider.writes,['create'])
+
+    def test_default_original_time_requires_a_single_offset_and_earlier_instant(self):
+        base=dict(self.create['args'],start=10000,end=11000)
+        for kind,offset in [('cinema',3600),('restaurant',7200),('task',0)]:
+            args=dict(base,kind=kind,originalAt=10000-offset)
+            self.assertEqual(calendar(self.db,self.cmd('create',12,0,**args),self.fail)['status'],'denied')
+            args['originalAt']-=1
+            with patch.object(hestia_calendar,'_jobs',side_effect=AssertionError):
+                self.assertEqual(hestia_calendar.validate(self.cmd('create',12,0,**args)),'create')
+        for kind in ('other','flight','birthday'):
+            with self.assertRaises(ValueError):
+                hestia_calendar.validate(self.cmd('create',12,0,**dict(base,kind=kind,originalAt=10)))
+
     def test_write_timeout_readback(self):
         self.provider.timeout = True
         self.assertEqual(self.call(self.create),{'status':'unknown','data':{}})

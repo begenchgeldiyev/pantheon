@@ -88,10 +88,127 @@ test('all operations wired: installed helper, authenticated turns, replay, scope
   assert.equal(await b.admit('test',update(4,'гость',44)),null);
 });
 
+test('ticket gifts preserve seller payments and personal contributions for both participants after restart',async t=>{
+  const {bridge:b,load,rpc}=await fixture(t);
+  const date='2026-12-24';
+  const ticket={date,currency:'RUB',amount:'1200',purpose:'билет',category:'кино',completed:true};
+  function message(id,text,actor,day=date){
+    const input=update(id,text,actor);
+    input.message.date=Date.parse(day+'T12:00:00+07:00')/1000;
+    return input;
+  }
+  const anna=await b.admit('test',message(1,'Я купила билет за 1200 ₽',11));
+  const first=await b.invoke(anna,'budget.add',{...ticket,payer:'11'});
+  assert.equal(first.status,'ok');
+  const ivan=await b.admit('test',message(2,'Я купил второй билет за 1200 ₽',22));
+  const second=await b.invoke(ivan,'budget.add',{...ticket,payer:'22',distinct:[first.data.ref]});
+  assert.equal(second.status,'ok');
+  const {ref,revision}=second.data;
+  const clarification=message(3,'Я подарила Ивану 1200 ₽ на его билет',11);
+  const turn=await b.admit('test',clarification);
+  const gift={from:'11',amount:'1200'};
+  const correct=()=>b.invoke(turn,'budget.correct',{ref,revision,gift});
+  const saved=await correct();
+  assert.equal(saved.status,'ok');
+  assert.deepEqual(await correct(),saved);
+
+  const {Bridge}=await load('bridge');
+  const restarted=new Bridge(rpc);
+  await restarted.setup(settings);
+  assert.equal(await restarted.admit('test',clarification),null);
+  const nextDay=(id,text,actor)=>restarted.admit('test',message(id,text,actor,'2026-12-25'));
+  const report={kopecks:240000,categories:{кино:240000},payers:{'11':120000,'22':120000},
+    contributions:{'11':240000,'22':0},pending:{},remaining:null,
+    cashback:{expected:0,received:0,net:240000,forecast:240000}};
+  const totals=ctx=>restarted.invoke(ctx,'budget.totals',{start:date,end:date});
+  const listed={date,currency:'RUB',amount:'1200',purpose:'билет',category:'кино',trip:null,
+    kopecks:120000,rate:'1',rateSource:'RUB',cashback:{}};
+  const own={...listed,ref:first.data.ref,revision:1,payer:'11',gift:null};
+  const covered={...listed,ref,revision:2,payer:'22',gift};
+  for(const [id,actor] of [[4,11],[6,22]]){
+    const paid=await nextDay(id,'Кто платил продавцу?',actor);
+    assert.deepEqual(await totals(paid),{status:'ok',data:report});
+    const list=await restarted.invoke(paid,'budget.list',{});
+    assert.deepEqual(list.data.items.sort((a,b)=>a.payer.localeCompare(b.payer)),[own,covered]);
+    const shares=await nextDay(id+1,'Какой вклад каждого?',actor);
+    assert.deepEqual((await totals(shares)).data.contributions,report.contributions);
+  }
+
+  const change=await nextDay(8,'Уточняю, я подарила только 500,25 ₽',11);
+  const partial=await restarted.invoke(change,'budget.correct',{ref,revision:covered.revision,gift:{from:'11',amount:'500.25'}});
+  assert.equal(partial.status,'ok');
+  assert.deepEqual((await totals(change)).data,{...report,contributions:{'11':170025,'22':69975}});
+  const remove=await nextDay(9,'Удали мой билет',22);
+  assert.equal((await restarted.invoke(remove,'budget.delete',{ref,revision:partial.data.revision})).status,'ok');
+  assert.deepEqual((await restarted.invoke(remove,'budget.list',{})).data.items,[own]);
+  assert.deepEqual((await totals(remove)).data,{...report,kopecks:120000,categories:{кино:120000},
+    cashback:{expected:0,received:0,net:120000,forecast:120000},
+    payers:{'11':120000},contributions:{'11':120000}});
+});
+
+test('cashback keeps trip purchases gross and shares promised and final amounts across restarts',async t=>{
+  const {bridge:b,load,rpc}=await fixture(t);
+  const trip='Томск',expectedDate='2025-12-25',receivedDate='2025-12-26';
+  const ticket={trip,date:'2025-12-24',currency:'RUB',amount:'1500',purpose:'билет',category:'кино',completed:true};
+  const promise={expected:'200',expectedDate};
+  const refs=[];
+  for(const actor of [11,22]){
+    const turn=await b.admit('test',update(refs.length+1,'Мой билет в Томске стоил 1500 ₽, обещали 200 ₽ к 25 декабря',actor));
+    const payer=String(actor);
+    const saved=await b.invoke(turn,'budget.add',{...ticket,payer,distinct:refs});
+    assert.equal(saved.status,'ok');
+    const {ref,revision}=saved.data;
+    refs.push(ref);
+    assert.deepEqual(await b.invoke(turn,'budget.cashback',{ref,revision,recipient:payer,...promise}),
+      {status:'ok',data:{ref,revision:2}});
+  }
+  const report={kopecks:300000,categories:{кино:300000},payers:{'11':150000,'22':150000},
+    contributions:{'11':150000,'22':150000},pending:{},remaining:null};
+  const payment=update(3,'Мне начислили только 150, это всё',11);
+  const turn=await b.admit('test',payment);
+  assert.deepEqual(await b.invoke(turn,'budget.totals',{trip}),{status:'ok',data:{...report,
+    cashback:{expected:40000,received:0,net:300000,forecast:260000}}});
+  const paid={ref:refs[0],revision:2,recipient:'11',received:'150',receivedDate,final:true};
+  const result=await b.invoke(turn,'budget.cashback',paid);
+  assert.deepEqual(result,{status:'ok',data:{ref:refs[0],revision:3}});
+  assert.deepEqual(await b.invoke(turn,'budget.cashback',paid),result);
+  assert.equal((await b.invoke(turn,'budget.cashback',{...paid,received:'200'})).status,'conflict');
+
+  const {Bridge}=await load('bridge');
+  const restarted=new Bridge(rpc);
+  await restarted.setup(settings);
+  assert.equal(await restarted.admit('test',payment),null);
+  const pending={expected:20000,received:0,expectedDate,receivedDate:null,final:false};
+  for(const [id,actor] of [[4,11],[5,22]]){
+    const query=await restarted.admit('test',update(id,'Что с кешбэком за поездку в Томск?',actor));
+    assert.deepEqual(await restarted.invoke(query,'budget.totals',{trip}),{status:'ok',data:{...report,
+      cashback:{expected:20000,received:15000,net:285000,forecast:265000}}});
+    const {items}= (await restarted.invoke(query,'budget.list',{})).data;
+    assert.deepEqual(items.map(p=>[p.ref,p.revision,p.cashback]).sort(),[
+      [refs[0],3,{'11':{...pending,received:15000,receivedDate,final:true}}],
+      [refs[1],2,{'22':pending}]].sort());
+  }
+  const change=await restarted.admit('test',update(6,'За второй билет мне ничего не начислят, а Анне обещали 50 ₽',22));
+  const call=args=>restarted.invoke(change,'budget.cashback',args);
+  const ref=refs[1],cancel={ref,revision:2,recipient:'22',final:true};
+  const cancelled=await call(cancel);
+  assert.deepEqual(cancelled,{status:'ok',data:{ref,revision:3}});
+  assert.deepEqual(await call({ref,revision:3,recipient:'11',expected:'50'}),{status:'ok',data:{ref,revision:4}});
+  assert.deepEqual(await call(cancel),cancelled);
+  assert.deepEqual((await restarted.invoke(change,'budget.totals',{trip})).data.cashback,
+    {expected:5000,received:15000,net:285000,forecast:280000});
+  assert.deepEqual((await restarted.invoke(change,'budget.totals',{trip:'Омск'})).data.cashback,
+    {expected:0,received:0,net:0,forecast:0});
+  assert.deepEqual((await restarted.invoke(change,'reminder.list',{})).data.items,[]);
+});
+
 function calendarFixture(home){
   // Keep the installed Hermes authority, mapping and conditional operations;
   // only the Google transport is replaced, in the disposable provider process.
   writeFileSync(join(home,'.config/pantheon/hermes-calendar.token'),'fixture-only',{mode:0o600});
+  const busy=join(home,'busy'),writes=join(home,'writes');
+  writeFileSync(busy,'[]');
+  writeFileSync(writes,'');
   writeFileSync(join(home,'hermes-calendar/pantheon-hermes-calendar'),`#!/usr/bin/python3
 import sys,json
 sys.dont_write_bytecode=True
@@ -100,8 +217,10 @@ from pantheon_ops import hermes_calendar as adapter
 def fake(token,method,path,headers,data):
     assert token=='fixture-only'
     store=Path.home()/'events'
-    if '?' in path: return {'items':[]}
+    if '?' in path: return {'items':json.loads((Path.home()/'busy').read_text())}
     if method=='GET':return json.loads(store.read_text())
+    with (Path.home()/'writes').open('a') as log:
+        print(json.dumps([method,data]),file=log)
     row=data if method=='POST' else json.loads(store.read_text())
     if method!='POST':assert headers['If-Match']==row['etag']
     row.update(data or {'status':'cancelled'})
@@ -112,6 +231,13 @@ def fake(token,method,path,headers,data):
 adapter._google=fake
 adapter.main()
 `);
+  return {
+    occupy:(...intervals)=>writeFileSync(busy,JSON.stringify(intervals.map(([start,end],i)=>({
+      id:String(i+1).padStart(32,'a'),summary:'Секретный осмотр',organizer:{email:'private@example.org'},
+      start:{dateTime:new Date(start*1000).toISOString()},end:{dateTime:new Date(end*1000).toISOString()}
+    })))),
+    writes:()=>readFileSync(writes,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))
+  };
 }
 
 test('restart between move and reminder: read back once without a second provider write',async t=>{
@@ -253,10 +379,15 @@ async function questions(t,status,names){
     {settings,ready:async()=>true,check:async()=>({count:3,members:['11','22','33']}),synthesize:async()=>Buffer.from('voice'),
       status,send:async(target,part)=>{sent.push({target,part});return 'sent';}},bridge);
   t.after(()=>gateway.stop());
-  async function begin(input,research){
+  async function begin(input,research,deferPayload=false){
+    const previous=ctx;
     await globalThis[Symbol.for('pantheon.telegram.admission')]('test',input,research);
     await gateway.idle();
+    if(ctx===previous)return null; // Rejected updates never get the previous turn's tool.
     const active=ctx;
+    return deferPayload?()=>payload(active):payload(active);
+  }
+  async function payload(active){
     assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](active,{input:[{role:'user',content:'x'}]}));
     const tool=gateway.tool(active);
     assert.equal(gateway.tool({...active,sessionKey:'agent:zeus:main'}),undefined);
@@ -532,8 +663,19 @@ test('observation failures, legacy numbers and replaced rules never produce aler
   await b.poll(provider);assert.equal(count,3);
 });
 
-async function stagedGateway(t,research=false,status,names){
+async function stagedGateway(t,research=false,status,names,afterSubmit){
   const {bridge,load,home}=await fixture(t,names);
+  if(afterSubmit){
+    const delivery=bridge.delivery.bind(bridge);
+    bridge.delivery=send=>{
+      const io=delivery(send);
+      return {...io,submit:async(...args)=>{
+        const submitted=await io.submit(...args);
+        if(submitted)afterSubmit(args[2]);
+        return submitted;
+      }};
+    };
+  }
   let start;
   const sent=[],requests=[];
   let gateway;
@@ -640,6 +782,405 @@ test('model-visible forum tool resolves Tomsk time and schedules one reminder fo
   assert.deepEqual(sent,[]);
 });
 
+async function walkDialogue(t,{fixed=false,cinema=false,afterSubmit}={}){
+  const {gateway,bridge,home,requests,incoming,toolFor,provider,sent,root,native}=
+    await stagedGateway(t,false,undefined,undefined,afterSubmit);
+  const google=calendarFixture(home);
+  const tomorrow=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tomsk'}).format(Date.now()+86400000);
+  const start=Date.parse(tomorrow+'T18:00:00+07:00')/1000,end=start+3600;
+  const event=cinema?{title:'Кино',kind:'cinema'}:
+    {title:'Прогулка',kind:'other',reminder:fixed?{at:start-3600}:{offset:3600}};
+  const plan={...event,start,end,zone:'Asia/Tomsk'};
+  const request=cinema?'Запланируй кино завтра с 18:00 до 19:00':
+    'Запланируй прогулку завтра с 18:00 до 19:00 и напомни здесь '+(fixed?'в 17:00':'за час');
+  const shifted=seconds=>({...plan,start:start+seconds,end:end+seconds});
+  google.occupy([start,start+1200],[start+900,start+1800]);
+  let sequence=1200;
+  provider.send=async(target,part)=>{
+    sent.push({target,part});
+    return {sent:++sequence};
+  };
+  async function begin(text,research){
+    const id=++sequence,previous=sent.length,requestCount=requests.length;
+    await incoming('test',update(id,text),research);await gateway.idle();
+    assert.equal(requests.length,requestCount+1);
+    const {sessionKey,idempotencyKey:runId}=requests.at(-1);
+    const ctx={sessionKey,runId,agentId:'hestia'};
+    const body={input:[{role:'user',content:text}]};
+    assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,body));
+    const {proposal}=JSON.parse(body.input[0].content.at(-1).text);
+    const tool=await toolFor(ctx);
+    async function call(op,args={}){
+      const reply=JSON.parse((await tool.execute(crypto.randomUUID(),{op,args})).content[0].text);
+      assert.doesNotMatch(JSON.stringify(reply),/Секретный|private@example|a{31}\d/iu);
+      return reply;
+    }
+    async function endTurn(standaloneReply){
+      await gateway.end({success:true,runId,messages:[{role:'assistant',
+        content:standaloneReply??'Подмена: поставила поверх занятого времени, напомню дважды!'}]},ctx);
+      return sent.slice(previous);
+    }
+    async function finish(standaloneReply){
+      const replies=await endTurn(standaloneReply);
+      assert.equal(replies.length,1,JSON.stringify(replies));
+      const [{target,part}]=replies;
+      assert.deepEqual(target,{...scope,topic:'34',message:String(id)});
+      assert.equal(part.kind,'text');
+      assert.doesNotMatch(part.text,/Подмена|поверх|несмотря на|Секретный|private@example|a{31}\d|(?:ты|он|она|вы) занят/iu);
+      if(standaloneReply)assert.equal(part.text,standaloneReply);
+      else assert.match(part.text,/событи|календар|прогулк/iu);
+      assert.match(part.text,/напом/iu);
+      return part.text;
+    }
+    return {call,proposal,finish,endTurn,reminders:async()=>(await call('reminder.list')).data.items};
+  }
+  async function offer(turn){
+    turn??=await begin(request);
+    assert.equal((await turn.call('calendar.create',plan)).status,'clarify');
+    assert.deepEqual(google.writes(),[]);
+    const text=await turn.finish();
+    assert.match(text,/занят/iu);
+    assert.match(text,/не (?:добав|созд|запис|став|постав|меня)/iu);
+    assert.match(text,/18:00.*18:30/s);
+    assert.match(text,/18:30.*19:30/s);
+    assert.match(text,/19:00/);
+    assert.match(text,/Asia\/Tomsk|Томск/iu);
+    const dates=new Intl.DateTimeFormat('ru-RU',{timeZone:plan.zone,dateStyle:'short'});
+    for(const bound of [start,end+86400])assert.ok(text.includes(dates.format(bound*1000)),text);
+    return text;
+  }
+  async function agree(delay=1800){
+    const turn=await begin('да');
+    assert.deepEqual(turn.proposal,{op:'calendar.create',args:shifted(delay)});
+    return turn;
+  }
+  async function confirm(turn,delay=1800){
+    const {op,args}=turn.proposal;
+    const saved=await turn.call(op,args);
+    assert.equal(saved.status,'ok');
+    const writes=google.writes();
+    assert.deepEqual(writes.map(([method])=>method),['POST']);
+    const event=writes[0][1];
+    assert.equal(event.summary,plan.title);
+    assert.equal(Date.parse(event.start.dateTime)/1000,start+delay);
+    assert.equal(Date.parse(event.end.dateTime)/1000,end+delay);
+    const rows=await turn.reminders();
+    assert.deepEqual(rows.filter(r=>r.plan).map(r=>[r.plan,r.topic,r.text,r.at]),
+      [[saved.data.ref,'34',plan.title,start-3600+(fixed?0:delay)]]);
+    return rows;
+  }
+  return {google,bridge,plan,request,shifted,begin,offer,agree,confirm,root,native};
+}
+
+test('calendar conflict: the requester accepts 18:30 and the one-hour reminder follows the walk',async t=>{
+  const {begin,plan,request,google,agree,confirm}=await walkDialogue(t);
+  const {start,end}=plan;
+  const turn=await begin(request);
+  const manual={at:start-3600,text:plan.title};
+  assert.notEqual((await turn.call('reminder.create',manual)).status,'ok');
+  assert.deepEqual((await turn.call('calendar.busy',{start,end})).data.busy,[[start,start+1800]]);
+  assert.equal((await turn.call('calendar.create',plan)).status,'clarify');
+  assert.notEqual((await turn.call('reminder.create',manual)).status,'ok');
+  assert.deepEqual(await turn.reminders(),[]);
+  assert.deepEqual(google.writes(),[]);
+  const question=await turn.finish();
+  assert.match(question,/Прогулка/iu);
+  assert.match(question,/18:00.*18:30/s);
+  assert.match(question,/18:30.*19:30/s);
+  assert.match(question,/17:30/);
+  const yes=await agree();
+  assert.notEqual((await yes.call('reminder.create',manual)).status,'ok');
+  assert.equal((await confirm(yes)).length,1);
+  assert.notEqual((await yes.call('reminder.create',manual)).status,'ok');
+  assert.equal((await yes.reminders()).length,1);
+  const answer=await yes.finish();
+  assert.match(answer,/добав|запис|создан/iu);
+  assert.match(answer,/запланир|назнач|постав|напомню/iu);
+  assert.match(answer,/18:30/);
+  assert.match(answer,/17:30/);
+  assert.doesNotMatch(answer,/17:00/);
+});
+
+test('calendar conflict: a second sentence about a reminder still belongs to the walk',async t=>{
+  const {begin,plan,offer,agree}=await walkDialogue(t);
+  const turn=await begin('Запланируй прогулку завтра с 18:00 до 19:00. Напоминание за час.');
+  assert.equal((await turn.call('reminder.create',{text:plan.title,at:plan.start-3600})).status,'denied');
+  assert.deepEqual(await turn.reminders(),[]);
+  assert.match(await offer(turn),/17:30/);
+  const yes=await agree();
+  assert.deepEqual(await yes.reminders(),[]);
+});
+
+test('calendar conflict: a fixed 17:00 reminder stays fixed when the walk moves',async t=>{
+  const {offer,agree,confirm}=await walkDialogue(t,{fixed:true});
+  assert.match(await offer(),/17:00/);
+  const yes=await agree();
+  assert.equal((await confirm(yes)).length,1);
+  const answer=await yes.finish();
+  assert.match(answer,/18:30/);
+  assert.match(answer,/17:00/);
+  assert.doesNotMatch(answer,/17:30/);
+});
+
+test('calendar conflict: fresh occupancy requires a new offer and another confirmation',async t=>{
+  const {google,plan,offer,agree,confirm}=await walkDialogue(t);
+  await offer();
+  google.occupy([plan.start,plan.start+3600]);
+  const first=await agree();
+  assert.equal((await first.call(first.proposal.op,first.proposal.args)).status,'clarify');
+  assert.deepEqual(google.writes(),[]);
+  assert.deepEqual(await first.reminders(),[]);
+  assert.match(await first.finish(),/19:00.*20:00/s);
+  const second=await agree(3600);
+  assert.equal((await confirm(second,3600)).length,1);
+  assert.match(await second.finish(),/18:00/);
+});
+
+test('calendar conflict: fresh occupancy keeps the 17:30 reminder until the second confirmation',async t=>{
+  const {begin,google,plan,offer,agree,confirm}=await walkDialogue(t);
+  const seed=await begin('Напомни завтра в 17:30 про прогулку');
+  const manual=await seed.call('reminder.create',{text:plan.title,at:plan.start-1800});
+  assert.equal(manual.status,'ok');
+  const before=await seed.reminders();
+  assert.match(await offer(),/17:30/);
+  google.occupy([plan.start,plan.end]);
+  const first=await agree();
+  assert.deepEqual(await first.reminders(),before);
+  assert.equal((await first.call(first.proposal.op,first.proposal.args)).status,'clarify');
+  assert.deepEqual(google.writes(),[]);
+  assert.deepEqual(await first.reminders(),before);
+  const question=await first.finish();
+  assert.match(question,/19:00.*20:00/s);
+  assert.match(question,/18:00/);
+  const second=await agree(3600);
+  const rows=await confirm(second,3600);
+  assert.deepEqual(rows.map(r=>r.ref),[manual.data.ref]);
+  assert.match(await second.finish(),/18:00/);
+});
+
+test('calendar conflict: refusal prevents a separate reminder but a later explicit request works',async t=>{
+  const {plan,google,begin,offer,shifted}=await walkDialogue(t);
+  const manual={text:plan.title,at:plan.start-3600};
+  const first=await begin('Поставь напоминание за час и запланируй прогулку завтра с 18:00 до 19:00');
+  assert.equal((await first.call('reminder.create',manual)).status,'denied');
+  await offer(first);
+  const no=await begin('Нет');
+  assert.equal(no.proposal,undefined);
+  assert.notEqual((await no.call('reminder.create',manual)).status,'ok');
+  assert.notEqual((await no.call('calendar.create',shifted(1800))).status,'ok');
+  assert.notEqual((await no.call('reminder.create',manual)).status,'ok');
+  assert.deepEqual(await no.reminders(),[]);
+  assert.match(await no.finish(),/не |нет|без |отказ/iu);
+  assert.deepEqual(google.writes(),[]);
+  const later=await begin('Поставь на завтра в 17:00 напоминание о прогулке');
+  assert.equal((await later.call('reminder.create',manual)).status,'ok');
+  assert.deepEqual((await later.reminders()).map(r=>[r.text,r.at,r.plan]),[[manual.text,manual.at,null]]);
+  await later.finish('Напомню о прогулке в 17:00.');
+});
+
+for(const replayFirst of [true,false]){
+  test(`calendar conflict: a discarded offer cannot override a standalone reminder (${replayFirst?'calendar':'reminder'} first)`,async t=>{
+    const {begin,offer,plan,shifted,google}=await walkDialogue(t);
+    await offer();
+    const turn=await begin('Поставь на завтра в 17:00 напоминание о прогулке');
+    assert.equal(turn.proposal,undefined);
+    const replay=async()=>assert.equal((await turn.call('calendar.create',shifted(1800))).status,'denied');
+    if(replayFirst)await replay();
+    const manual={text:plan.title,at:plan.start-3600};
+    assert.equal((await turn.call('reminder.create',manual)).status,'ok');
+    if(!replayFirst)await replay();
+    assert.deepEqual((await turn.reminders()).map(r=>[r.text,r.at,r.plan]),[[manual.text,manual.at,null]]);
+    await turn.finish('Напомню о прогулке в 17:00.');
+    assert.deepEqual(google.writes(),[]);
+  });
+}
+
+test('calendar conflict: «Да, отменяем» withdraws the offer and a later yes cannot revive it',async t=>{
+  const {begin,offer,shifted,google}=await walkDialogue(t);
+  await offer();
+  for(const text of ['Да, отменяем','да']){
+    const turn=await begin(text);
+    assert.notEqual((await turn.call('calendar.create',shifted(1800))).status,'ok');
+    assert.equal(turn.proposal,undefined);
+    assert.deepEqual(await turn.reminders(),[]);
+    assert.match(await turn.finish(),/без изменений|не добав|не созд/iu);
+    assert.deepEqual(google.writes(),[]);
+  }
+});
+
+for(const question of [true,false]){
+  test(`calendar conflict: revoking the binding on submission suppresses the ${question?'question':'final status'}`,async t=>{
+    const submitted=[];
+    const {begin,plan,request,google,root,native}=await walkDialogue(t,{afterSubmit:part=>{
+      submitted.push(part.text);
+      setConfig?.({bindings:[]});
+    }});
+    // Packaged admission reads the runtime snapshot. Direct admission takes the same guard as input.
+    const setConfig=root?(await native('runtime-snapshot-CHOx-IX-')).O:undefined;
+    if(!question)google.occupy();
+    const turn=await begin(request,{current:()=>submitted.length===0});
+    assert.equal((await turn.call('calendar.create',plan)).status,question?'clarify':'ok');
+    assert.equal(submitted.length,question?1:0);
+    assert.deepEqual(await turn.endTurn(),[]);
+    assert.equal(submitted.length,1);
+    assert.match(submitted[0],question?/18:30.*19:30.*\?/s:/добавлено.*17:00/s);
+    assert.equal(google.writes().length,question?0:1);
+  });
+}
+
+test('calendar conflict: a reaction cannot replace the final status for cinema with its default reminder',async t=>{
+  const {begin,plan,request,google}=await walkDialogue(t,{cinema:true});
+  google.occupy();
+  const turn=await begin(request);
+  assert.equal((await turn.call('reaction',{emoji:'👍'})).status,'denied');
+  const saved=await turn.call('calendar.create',plan);
+  assert.equal(saved.status,'ok');
+  assert.deepEqual((await turn.reminders()).map(r=>[r.plan,r.at]),[[saved.data.ref,plan.start-3600]]);
+  assert.match(await turn.finish(),/Кино.*добавлено.*18:00.*17:00/is);
+  assert.equal(google.writes().length,1);
+});
+
+test('calendar conflict: an earlier flight needs a reminder before the new departure',async t=>{
+  const {begin,plan,google}=await walkDialogue(t);
+  google.occupy();
+  const {start,end,zone}=plan;
+  const args={start,end,zone,kind:'flight',title:'Рейс',reminder:{at:start-60}};
+  const first=await begin('Добавь рейс завтра в 18:00 и напомни в 17:59');
+  assert.equal((await first.call('calendar.create',args)).status,'clarify');
+  assert.match(await first.finish(),/Добавляем в календарь.*17:59/);
+  const yes=await begin('да');
+  assert.deepEqual(yes.proposal,{op:'calendar.create',args});
+  const saved=await yes.call('calendar.create',args);
+  assert.equal(saved.status,'ok');
+  const before=await yes.reminders();
+  assert.deepEqual(before.map(r=>r.at),[start-60]);
+  await yes.finish();
+  const move=await begin('Перенеси вылет на 17:30');
+  assert.equal((await move.call('calendar.move',{...saved.data,start:start-1800,end:end-1800,zone})).status,'clarify');
+  assert.deepEqual(await move.reminders(),before);
+  assert.match(await move.finish(),/Событие.*без изменений.*Напоминание не меняла.*до вылета/);
+  assert.equal((await begin('да')).proposal,undefined);
+  assert.deepEqual(google.writes().map(([method])=>method),['POST']);
+});
+
+test('calendar conflict: refusal leaves an existing reminder untouched until a separate request',async t=>{
+  const {begin,plan,offer,google}=await walkDialogue(t);
+  const seed=await begin('Напомни завтра в 17:00 про прогулку');
+  const manual=await seed.call('reminder.create',{text:plan.title,at:plan.start-3600});
+  assert.equal(manual.status,'ok');
+  const before=await seed.reminders();
+  const change={...manual.data,text:plan.title,at:plan.start-1800};
+  await offer();
+  const no=await begin('Нет, не надо');
+  assert.equal((await no.call('reminder.change',change)).status,'denied');
+  assert.equal((await no.call('reminder.cancel',manual.data)).status,'denied');
+  assert.deepEqual(await no.reminders(),before);
+  assert.match(await no.finish(),/Напоминание не меняла/);
+  assert.deepEqual(google.writes(),[]);
+  const later=await begin('Перенеси на 17:30 напоминание о прогулке');
+  assert.equal((await later.call('reminder.change',change)).status,'ok');
+  assert.deepEqual((await later.reminders()).map(r=>r.at),[change.at]);
+  await later.finish('Напомню о прогулке в 17:30.');
+});
+
+test('calendar conflict: a move inherits the walk reminder and reuses the manual row after timeout',async t=>{
+  const {begin,plan,shifted,google,bridge}=await walkDialogue(t);
+  const first=await begin('Запланируй прогулку завтра с 15:00 до 16:00 и напомни за час');
+  const created=await first.call('calendar.create',shifted(-10800));
+  assert.equal(created.status,'ok');
+  assert.match(await first.finish(),/14:00/);
+  const seed=await begin('Напомни завтра в 17:00 про прогулку');
+  const manual=await seed.call('reminder.create',{at:plan.start-3600,text:plan.title});
+  assert.equal(manual.status,'ok');
+  const before=await seed.reminders();
+  const move=await begin('Перенеси прогулку на завтра с 18:00 до 19:00');
+  const args={...created.data,start:plan.start,end:plan.end,zone:plan.zone};
+  assert.equal((await move.call('reminder.rules',{...created.data,offsets:[1800]})).status,'denied');
+  assert.equal((await move.call('calendar.move',args)).status,'clarify');
+  const question=await move.finish();
+  const yes=await begin('да');
+  assert.deepEqual(yes.proposal,{op:'calendar.move',args:{...args,start:args.start+1800,end:args.end+1800}});
+  const change={...manual.data,text:plan.title,at:plan.start-1800};
+  assert.equal((await yes.call('reminder.change',change)).status,'denied');
+  assert.deepEqual(await yes.reminders(),before);
+  assert.equal((await yes.call(yes.proposal.op,yes.proposal.args)).status,'unknown');
+  assert.match(await yes.finish(),/не удалось подтвердить.*неизвестен/iu);
+  assert.equal(await bridge.reconcile(),1);
+  assert.equal(await bridge.reconcile(),0);
+  const check=await begin('Когда напомнишь про прогулку?');
+  assert.deepEqual((await check.reminders()).map(r=>[r.ref,r.plan,r.at]),
+    [[manual.data.ref,created.data.ref,plan.start-1800]]);
+  assert.match(question,/уже есть.*17:00.*17:30.*18:30.*19:30/iu);
+  assert.deepEqual(google.writes().map(([method])=>method),['POST','PATCH']);
+});
+
+for(const [clock,cinema] of [['17:00',false],['17:30',false],['17:00',true]]){
+  test(`calendar conflict: existing ${clock} reminder is linked only on acceptance (${cinema?'cinema default':'walk'})`,async t=>{
+    const {begin,plan,offer,agree,confirm}=await walkDialogue(t,{cinema});
+    const at=plan.start-(clock==='17:00'?3600:1800);
+    const seed=await begin(`Напомни завтра в ${clock} про ${cinema?'кино':'прогулку'}`);
+    const existing=await seed.call('reminder.create',{text:plan.title,at});
+    assert.equal(existing.status,'ok');
+    const other=await begin('Напомни завтра в 17:30 купить хлеб');
+    const unrelated=await other.call('reminder.create',{text:'Купить хлеб',at:plan.start-1800});
+    assert.equal(unrelated.status,'ok');
+    const before=await other.reminders();
+    const question=await offer();
+    const yes=await agree();
+    assert.deepEqual(await yes.reminders(),before);
+    const rows=await confirm(yes);
+    assert.equal(rows.length,2);
+    assert.equal(rows.find(r=>r.plan).ref,existing.data.ref);
+    assert.deepEqual(rows.filter(r=>!r.plan),before.filter(r=>r.ref===unrelated.data.ref));
+    assert.match(question,/уже|существу/iu);
+    assert.ok(question.includes(clock),question);
+    assert.match(await yes.finish(),/17:30/);
+  });
+}
+
+test('calendar conflict: changing the reminder on a yes cannot authorize the proposal',async t=>{
+  const {google,offer,agree}=await walkDialogue(t);
+  await offer();
+  const yes=await agree();
+  const {op,args}=yes.proposal;
+  assert.notEqual((await yes.call(op,{...args,reminder:{offset:30}})).status,'ok');
+  assert.deepEqual(await yes.reminders(),[]);
+  await yes.finish();
+  assert.deepEqual(google.writes(),[]);
+});
+
+test('calendar conflict: a private calendar item cannot be cancelled through the topic',async t=>{
+  const {google,offer,begin}=await walkDialogue(t);
+  await offer();
+  const cancel=await begin('Отмени личную встречу в 18:00');
+  assert.equal((await cancel.call('calendar.cancel',{ref:'1'.padStart(32,'a'),revision:1})).status,'denied');
+  assert.deepEqual(await cancel.reminders(),[]);
+  await cancel.finish();
+  assert.deepEqual(google.writes(),[]);
+});
+
+for(const busyOnly of [true,false]){
+  test(`calendar conflict: ${busyOnly?'busy-only lookup':'no free hour'} gives no actionable proposal`,async t=>{
+    const {google,plan,request,begin,shifted}=await walkDialogue(t);
+    const {start,end}=plan;
+    if(!busyOnly)google.occupy([start,end+86400]);
+    const turn=await begin(request);
+    if(busyOnly)assert.equal((await turn.call('calendar.busy',{start,end})).status,'ok');
+    else assert.equal((await turn.call('calendar.create',plan)).status,'clarify');
+    const answer=await turn.finish();
+    assert.match(answer,/занят/iu);
+    assert.match(answer,/18:00/);
+    assert.match(answer,/19:00/);
+    if(busyOnly)assert.match(answer,/18:30/);
+    assert.doesNotMatch(answer,/19:30/);
+    const yes=await begin('да');
+    assert.equal(yes.proposal,undefined);
+    assert.notEqual((await yes.call('calendar.create',shifted(1800))).status,'ok');
+    assert.deepEqual(await yes.reminders(),[]);
+    assert.deepEqual(google.writes(),[]);
+  });
+}
+
 test('scheduled transport checks live binding and admission after the final persisted grant',async t=>{
   const {bridge,scheduled,gateway,sent,native,search}=await stagedGateway(t,true);
   const {O:set}=await native('runtime-snapshot-CHOx-IX-');
@@ -700,6 +1241,16 @@ test('Alfa: a budget-only turn still checks the exact public flight once and kee
   const next=await begin(update(911,'Итого?',22));
   assert.equal((await next.call('context',{})).data.trip,'Тайное название');
   assert.equal((await next.call('budget.totals',{trip:'Тайное название'})).data.kopecks,0);
+  await next.end('NO_REPLY');
+  for(const [i,label] of ['«Юг»','«Из Томска на 19 мая 2028, с багажом»',"'Юг'",'‘Юг’'].entries()){
+    const trip=label.slice(1,-1);
+    const mixed=await begin(update(912+i,'Веди расходы на поездку '+label+'. '+tickets),async q=>{queries.push(q);return null});
+    assert.equal((await mixed.call('budget.trip',{trip})).status,'ok');
+    await mixed.end('NO_REPLY');
+    assert.deepEqual(queries,Array(i+2).fill(queries[0]));
+    assert.match(sent.at(-1).part.text,/расходы/iu);
+    assert.ok(!sent.at(-1).part.text.includes(trip));
+  }
 });
 
 test('Alfa: explicit tool search uses trusted route and source, not a model fare or second lookup',async t=>{
@@ -715,15 +1266,392 @@ test('Alfa: explicit tool search uses trusted route and source, not a model fare
 });
 
 test('Alfa: missing or quoted route needs clarification; quoted intent and negation do not trigger search',async t=>{
-  const {begin,sent}=await questions(t,undefined,publicNames);
+  const {begin,sent}=await questions(t,undefined,{...publicNames,'л акуила':['city_qaq','Л’Акуила']});
   const queries=[];
-  for(const [i,quoted] of ['Коломбо','Альфа Травел',tickets,null].entries()){
+  // Check negation before the quoted destination opens a draft.
+  for(const [i,quoted] of ['Альфа Травел',tickets,null,'Коломбо'].entries()){
     const u=update(920+i,quoted?tickets:'Не '+tickets);
     if(quoted)u.message.entities=[{type:'blockquote',offset:tickets.indexOf(quoted),length:quoted.length}];
     const turn=await begin(u,async q=>{queries.push(q);return null});
     await turn.end('NO_REPLY');
   }
-  assert.deepEqual(queries,[]);assert.equal(sent.length,1);assert.match(sent[0].part.text,/откуда/iu);
+  const prefix='Веди расходы на поездку «Юг». ';
+  for(const [i,text] of [prefix+'«'+tickets+'»',prefix+tickets.replace('Коломбо','«Коломбо»'),'Веди расходы на поездку «'+tickets+'».',
+    "Он написал: '"+tickets+".'",'Он написал: ‘'+tickets+'.’','Он написал: „'+tickets+'.“'].entries()){
+    const turn=await begin(update(924+i,text),async q=>{queries.push(q);return null});
+    assert.ok(['denied','clarify'].includes((await turn.call('search',museum)).status));
+    await turn.end('NO_REPLY');
+  }
+  assert.deepEqual(queries,[]);assert.equal(sent.length,1);
+  assert.equal(sent[0].part.text,'Вылет — Новосибирск, Альфа-Тревел, 2027-04-15, взрослых: 2, эконом, без багажа. Куда летим?');
+  for(const [i,city] of ["Л'Акуила",'Л’Акуила'].entries()){
+    const turn=await begin(update(930+i,tickets.replace('Коломбо',city)),async q=>{queries.push(q);return null});
+    await turn.end('NO_REPLY');
+    assert.equal(queries.length,i+1);
+    assert.match(queries[i],/Новосибирск Л’Акуила/u);
+  }
+});
+
+const kazan='Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых, эконом, без багажа';
+const sochiQuery='авиабилеты Казань Сочи Альфа-Тревел 2027-05-19 взрослых: 2 эконом без багажа';
+const ticketExpense=(actor=11)=>({date:'2026-12-24',currency:'RUB',amount:'5000',purpose:'билеты',category:'транспорт',completed:true,payer:String(actor)});
+async function alfaFlow(t){
+  const {begin,sent}=await questions(t,undefined,{...publicNames,
+    'казани':['city_kzn','Казань'],'сочи':['city_aer','Сочи']});
+  const queries=[];
+  const research=async(q,g)=>{queries.push(q);return evidence(g,'air')};
+  let id=940;
+  const open=(text,{actor=11,topic=34,extra={},deferPayload=false}={})=>{
+    const input=update(++id,text,actor,topic);
+    Object.assign(input.message,extra);
+    return begin(input,research,deferPayload);
+  };
+  async function reply(text,options){
+    const before=sent.length;
+    const turn=await open(text,options);
+    await turn.end('NO_REPLY');
+    assert.equal(sent.length,before+1);
+    assert.equal(sent.at(-1).target.topic,options?.topic===1?'general':'34');
+    return sent.at(-1).part.text;
+  }
+  async function blocked(text,options){
+    const before=queries.slice();
+    const turn=await open(text,options);
+    // Both calls would be valid on an ordinary turn.
+    assert.equal((await turn.call('budget.add',ticketExpense(options?.actor))).status,'denied',text);
+    assert.ok(['denied','clarify'].includes((await turn.call('search',museum)).status),text);
+    await turn.end('NO_REPLY');
+    assert.deepEqual(queries,before);
+  }
+  return {open,reply,blocked,sent,queries};
+}
+
+function confirmation(summary){
+  const match=summary.match(/Подтверждаю поиск [a-f0-9]{8}\b/iu);
+  assert.ok(match,summary);
+  return match[0];
+}
+
+test('Alfa: collect only the destination, revise the date and search exactly the confirmed public fields',async t=>{
+  const {open,blocked,sent,queries}=await alfaFlow(t);
+  async function rejectWrites(turn){
+    const booking={title:'Рейс',kind:'flight',start:now()+9000,end:now()+11000,zone:'Asia/Tomsk'};
+    const watch={criteria:flight,threshold:150,once:true,deadline:now()+1200};
+    for(const [op,args] of [['budget.add',ticketExpense()],['calendar.create',booking],['watch.start',watch]])
+      assert.equal((await turn.call(op,args)).status,'denied',op);
+  }
+  const first=await open(kazan);
+  await rejectWrites(first);
+  assert.ok(['denied','clarify'].includes((await first.call('search',museum)).status));
+  await first.end('В Коломбо. Билеты куплены за 5000.');
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].part.text,'Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+  await blocked('В Сочи');
+  await blocked('Нет, на 19 мая');
+  assert.equal(sent.length,3);
+  const [,original,revised]=sent.map(s=>s.part.text);
+  for(const [summary,date] of [[original,'2027-05-18'],[revised,'2027-05-19']]){
+    assert.match(summary,/Казань.*Сочи/su);
+    assert.ok(summary.includes(date),summary);
+    assert.match(summary,/взрослых:? 2|(?:2|двое) взрослых/iu);
+    assert.match(summary,/эконом/iu);assert.match(summary,/без багажа/iu);
+    assert.doesNotMatch(summary,/Коломбо|5000|https?:/iu);
+  }
+  assert.notEqual(confirmation(original),confirmation(revised));
+  assert.deepEqual(queries,[]);
+  const approved=await open(confirmation(revised));
+  await rejectWrites(approved);
+  await approved.end('Взяла билеты за 5000.');
+  assert.deepEqual(queries,[sochiQuery]);
+  assert.equal(sent.length,4);
+  assert.match(sent.at(-1).part.text,/example.org\/air/);
+  assert.doesNotMatch(sent.at(-1).part.text,/5000|Коломбо/);
+  const check=await open('Какие записи есть?');
+  for(const op of ['budget.list','calendar.list','watch.list'])
+    assert.deepEqual((await check.call(op,{})).data.items,[],op);
+  await check.end('NO_REPLY');
+});
+
+test('Alfa: overlapping numeric passenger and date edits produce one proposal in either completion order',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  const expected=[];
+  for(const [actor,dateFirst] of [[11,false],[22,true]]){
+    await reply(kazan,{actor});
+    const old=confirmation(await reply('В Сочи',{actor}));
+    const before=sent.length;
+    const count=await open('3',{actor,deferPayload:true});
+    const date=await open('Нет, на 19 мая',{actor,deferPayload:true});
+    for(const payload of dateFirst?[date,count]:[count,date])await (await payload()).end('NO_REPLY');
+    assert.equal(sent.length-before,1,dateFirst?'date first':'count first');
+    const summary=sent.at(-1).part.text;
+    assert.match(summary,/Казань → Сочи.*2027-05-19.*взрослых: 3.*эконом.*без багажа/u);
+    const current=confirmation(summary);
+    assert.notEqual(current,old);
+    await blocked(old,{actor});
+    assert.deepEqual(queries,expected);
+    await reply(current,{actor});
+    expected.push(sochiQuery.replace('взрослых: 2','взрослых: 3'));
+    assert.deepEqual(queries,expected);
+  }
+});
+
+test('Alfa: a quoted destination leaves a guarded draft with only the new request’s public fields',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  const request=kazan.replace('из Казани','из Казани в Сочи');
+  const entities=[{type:'blockquote',offset:request.indexOf('Сочи'),length:'Сочи'.length}];
+  for(const replace of [false,true]){
+    const before=queries.slice();
+    if(replace)await reply(tickets.replace(' в Коломбо',''));
+    const old=replace&&confirmation(await reply('В Коломбо'));
+    const pending=old&&await open(old);
+    await blocked(request,{extra:{entities}});
+    assert.equal(sent.at(-1).part.text,'Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+    if(pending){
+      await pending.end('NO_REPLY');
+      await blocked(old);
+    }
+    await blocked('В Сочи');
+    const current=confirmation(sent.at(-1).part.text);
+    assert.deepEqual(queries,before);
+    await reply(current);
+    assert.deepEqual(queries,[...before,sochiQuery.replace('05-19','05-18')]);
+  }
+});
+
+test('Alfa: a multiword country revokes pending approval and requires a destination city',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const old=confirmation(await reply('В Сочи'));
+  const pending=await open(old);
+  await blocked('В Шри Ланку');
+  assert.equal(sent.at(-1).part.text,'Вылет — Казань, Альфа-Тревел, 2027-05-18, взрослых: 2, эконом, без багажа. Куда летим?');
+  await pending.end('NO_REPLY');
+  await blocked(old);
+  await blocked('В Коломбо');
+  const current=confirmation(sent.at(-1).part.text);
+  assert.notEqual(current,old);
+  assert.deepEqual(queries,[]);
+  await reply(current);
+  assert.deepEqual(queries,[sochiQuery.replace('Сочи','Коломбо').replace('05-19','05-18')]);
+  const check=await open('Покажи расходы');
+  assert.deepEqual((await check.call('budget.list',{})).data.items,[]);
+  await check.end('NO_REPLY');
+});
+
+for(const bare of [false,true])test(`Alfa: a bare country keeps collection guarded and two flight edits revoke pending approval (${bare?'bare':'explicit'} city)`,async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  const question=await reply(kazan);
+  const before=sent.length;
+  await blocked('Шри Ланку');
+  assert.equal(sent.length,before+1);
+  assert.equal(sent.at(-1).part.text,question);
+  const old=confirmation(await reply('В Сочи'));
+  const pending=await open(old);
+  await blocked(bare?'Трое взрослых, Коломбо':'Трое взрослых. В Коломбо');
+  let summary=sent.at(-1).part.text;
+  await pending.end('NO_REPLY');
+  await blocked(old);
+  assert.deepEqual(queries,[]);
+  if(bare){
+    assert.match(summary,/\?$/u);
+    assert.doesNotMatch(summary,/Подтверждаю поиск/iu);
+    await blocked('В Коломбо');
+    summary=sent.at(-1).part.text;
+  }
+  assert.match(summary,/Казань → Коломбо, Альфа-Тревел, 2027-05-18, взрослых: 3, эконом, без багажа/u);
+  const current=confirmation(summary);
+  assert.notEqual(current,old);
+  assert.deepEqual(queries,[]);
+  await reply(current);
+  assert.deepEqual(queries,['авиабилеты Казань Коломбо Альфа-Тревел 2027-05-18 взрослых: 3 эконом без багажа']);
+  const check=await open('Покажи расходы');
+  assert.deepEqual((await check.call('budget.list',{})).data.items,[]);
+  await check.end('NO_REPLY');
+});
+
+test('Alfa: a ticket gift, shopping list and dated purchase preserve the pending flight proposal',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  async function run(text,op,args,actor=11){
+    const turn=await open(text,{actor});
+    const result=await turn.call(op,args);
+    assert.equal(result.status,'ok',text);
+    await turn.end('NO_REPLY');
+    return result.data;
+  }
+  const expense={date:'2026-12-24',currency:'RUB',completed:true};
+  const {ref,revision}=await run('Я купил второй билет за 1200 ₽','budget.add',
+    {...expense,amount:'1200',purpose:'билет',category:'кино',payer:'22'},22);
+  await reply(kazan);
+  const original=confirmation(await reply('В Сочи'));
+  const before=sent.length;
+  await (await open('Возьми только томаты и маленькую упаковку сыра')).end('NO_REPLY');
+  assert.equal(sent.length,before);
+  await run('Я подарила Ивану 1200 ₽ на его билет','budget.correct',{ref,revision,gift:{from:'11',amount:'1200'}});
+  const list=await run('Вместо пасты омлет из яиц, зелень по желанию. Что купить?','shopping.list',
+    {ingredients:[{name:'яйца'},{name:'зелень',optional:true}]});
+  assert.deepEqual(list,{required:[{name:'яйца'}],optional:[{name:'зелень'}]});
+  await run('24 декабря 2026 за сыр заплатил 150 ₽','budget.add',
+    {...expense,amount:'150',purpose:'сыр',category:'еда',payer:'11'});
+  assert.deepEqual(queries,[]);
+  await reply(original);
+  await blocked(original);
+  assert.deepEqual(queries,[sochiQuery.replace('05-19','05-18')]);
+  const totals=await run('Какой вклад каждого?','budget.totals',{});
+  assert.deepEqual(totals.payers,{'11':15000,'22':120000});
+  assert.deepEqual(totals.contributions,{'11':135000,'22':0});
+});
+
+test('Alfa: deleting a cinema expense preserves the other participant’s flight proposal',async t=>{
+  const {open,reply,blocked,queries}=await alfaFlow(t);
+  const seed=await open('Я купил билет за 1200 ₽',{actor:22});
+  const saved=await seed.call('budget.add',{...ticketExpense(22),amount:'1200',purpose:'билет',category:'кино'});
+  assert.equal(saved.status,'ok');
+  const {ref,revision}=saved.data;
+  await seed.end('NO_REPLY');
+  await reply(kazan);
+  const original=confirmation(await reply('В Сочи'));
+  const remove=await open('Удали расход за билет',{actor:22});
+  assert.equal((await remove.call('budget.delete',{ref,revision})).status,'ok');
+  assert.deepEqual((await remove.call('budget.list',{})).data.items,[]);
+  await remove.end('NO_REPLY');
+  assert.deepEqual(queries,[]);
+  await reply(original);
+  await blocked(original);
+  assert.deepEqual(queries,[sochiQuery.replace('05-19','05-18')]);
+});
+
+test('Alfa: foreign replies and incomplete confirmations cannot search or write records',async t=>{
+  const {open,reply,blocked,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const current=confirmation(await reply('В Сочи'));
+  const code=current.split(' ').at(-1);
+  for(const [actor,text] of [[22,'Да, подтверждаю'],[22,'Ок, давай искать!'],[22,code],
+    [22,'Не ищи'],[22,'Отмена'],[22,'Отмени поиск'],[22,'Да, но мне не подходит этот день'],
+    [22,'Отмена, пожалуйста'],[22,'Пожалуйста, отмени этот поиск!'],[22,'А лучше на 19 мая'],
+    [22,'Да, если на 19 мая'],[22,'Мне эта дата не подходит'],[11,'Да, подтверждаю этот маршрут'],
+    [11,'Да'],[11,'Маршрут подтверждаю!'],[11,'Не ищи музеи Томска'],
+    [22,'Да, подтверждаю маршрут'],[22,'Да, с этими условиями всё отлично'],[22,'Маршрут подтверждаю!'],
+    [22,'Да, проверь эти билеты'],[22,'Подходит, вот код '+code],[11,'Согласен со всеми условиями'],
+    [22,'В Коломбо'],[22,'Нет, маршрут мне совсем не подходит'],[22,'Да, ищи в Сочи'],
+    [22,'Ищи Сочи'],[22,'Да, ищи на 19 мая'],[22,'Ищи эконом'],[22,'Вылет: позже'],[22,'Да, ищи как договорились'],
+    [11,'Подтверждаю '+code],[22,'Подтверждаю, код: '+code.slice(1)]]){
+    await blocked(text,{actor});
+  }
+  for(const [actor,text] of [[22,'Да, проверь музеи Томска'],[11,'Да, но проверь музеи Томска на 19 мая']]){
+    const other=await open(text,{actor});
+    assert.deepEqual((await other.call('budget.list',{})).data.items,[]);
+    assert.equal((await other.call('search',museum)).status,'ok');
+    await other.end('NO_REPLY');
+  }
+  await reply(current);
+  assert.deepEqual(queries,['информация Томск','информация Томск',sochiQuery.replace('05-19','05-18')]);
+});
+
+test('Alfa: malformed search approvals stay silent outside their topic and after consumption',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const current=confirmation(await reply('В Сочи'));
+  const malformed=current.replace('поиск','этот поиск');
+  const before=sent.length;
+  for(const text of [malformed,malformed+'!',current.replace('поиск','поиск билетов, код:')]){
+    await blocked(text,{topic:1});
+    assert.equal(sent.length,before);
+  }
+  const other=await open('Проверь музеи Томска. Код '+current.split(' ').at(-1),{topic:1});
+  assert.deepEqual((await other.call('budget.list',{})).data.items,[]);
+  assert.equal((await other.call('search',museum)).status,'ok');
+  await other.end('NO_REPLY');
+  await reply(current);
+  await blocked(malformed);
+  assert.deepEqual(queries,['информация Томск',sochiQuery.replace('05-19','05-18')]);
+  const independent=await open('Запиши расход на билеты, 5000 рублей');
+  assert.deepEqual((await independent.call('budget.list',{})).data.items,[]);
+  assert.equal((await independent.call('budget.add',ticketExpense())).status,'ok');
+  await independent.end('NO_REPLY');
+});
+
+test('Alfa: corrections and polite cancellation revoke pending and repeated approval',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  for(const edit of ['А лучше на 19 мая','Да, если на 19 мая','Отмена, пожалуйста']){
+    await reply(kazan);
+    const old=confirmation(await reply('В Сочи'));
+    const pending=await open(old);
+    await blocked(edit);
+    const summary=sent.at(-1).part.text;
+    if(edit.startsWith('Отмена'))assert.equal(summary,'Поиск отменён.');
+    else{
+      assert.match(summary,/Казань → Сочи.*2027-05-19.*взрослых: 2.*эконом.*без багажа/u);
+      assert.notEqual(confirmation(summary),old);
+    }
+    await pending.end('NO_REPLY');
+    await blocked(old);
+  }
+  const count=sent.length;
+  await (await open('В Сочи')).end('NO_REPLY');
+  assert.equal(sent.length,count);
+  const check=await open('Покажи расходы');
+  assert.deepEqual((await check.call('budget.list',{})).data.items,[]);
+  await check.end('NO_REPLY');
+  assert.deepEqual(queries,[]);
+});
+
+test('Alfa: invalid confirmations block general search and overlapping confirmations dispatch once',async t=>{
+  const {open,reply,blocked,queries}=await alfaFlow(t);
+  await reply(kazan);
+  const stale=confirmation(await reply('В Сочи'));
+  const current=confirmation(await reply('Нет, на 19 мая'));
+  await blocked(stale);
+  await blocked(current,{actor:22});
+  await blocked(current,{extra:{entities:[{type:'blockquote',offset:0,length:current.length}]}});
+  await blocked(current,{extra:{quote:{text:current}}});
+  assert.equal(await open(current,{extra:{forward_origin:{type:'user',date:now()}}}),null);
+  assert.deepEqual(queries,[]);
+  const a=await open(current),b=await open(current);
+  await Promise.all([a.end('NO_REPLY'),b.end('NO_REPLY')]);
+  assert.deepEqual(queries,[sochiQuery]);
+  await blocked(current);
+});
+
+test('Alfa: the same initiator can collect and confirm two routes in separate topics',async t=>{
+  const {reply,blocked,queries}=await alfaFlow(t);
+  const general={topic:1};
+  await reply(kazan);
+  await reply(tickets.replace(' в Коломбо',''),general);
+  const sochi=confirmation(await reply('В Сочи'));
+  const colombo=confirmation(await reply('В Коломбо',general));
+  await blocked(sochi,general);
+  assert.deepEqual(queries,[]);
+  await reply(colombo,general);
+  await reply(sochi);
+  assert.deepEqual(queries,['авиабилеты Новосибирск Коломбо Альфа-Тревел 2027-04-15 взрослых: 2 эконом без багажа',
+    'авиабилеты Казань Сочи Альфа-Тревел 2027-05-18 взрослых: 2 эконом без багажа']);
+});
+
+test('Alfa: correction and cancellation supersede admitted confirmations before dispatch',async t=>{
+  const {open,reply,blocked,sent,queries}=await alfaFlow(t);
+  await reply(kazan);
+  for(const correction of ['Нет, маршрут мне совсем не подходит','Вылет: позже','Да, но мне не подходит этот день',
+    'Да, если получится позже','Мне эта дата не подходит','Мне удобнее на 19 мая']){
+    const old=confirmation(await reply('В Сочи'));
+    const rejected=await open(old);
+    await blocked(correction);
+    assert.equal(sent.at(-1).part.text,'Что изменить в параметрах перелёта?',correction);
+    await rejected.end('NO_REPLY');
+    await blocked(old);
+  }
+  const summary=await reply('Давай на 19 мая');
+  assert.match(summary,/Казань → Сочи.*2027-05-19.*взрослых: 2.*эконом.*без багажа/u);
+  const pending=await open(confirmation(summary));
+  const revised=confirmation(await reply('Нет, на 20 мая'));
+  await pending.end('NO_REPLY');
+  const next=await open(revised);
+  await (await open('Отмени поиск')).end('NO_REPLY');
+  await next.end('NO_REPLY');
+  await blocked(revised);
+  const count=sent.length;
+  await (await open('Нет, на 20 мая')).end('NO_REPLY');
+  assert.equal(sent.length,count);
+  assert.deepEqual(queries,[]);
 });
 
 test('public names cannot be added by replacing the optional plugin dictionary',async t=>{
@@ -906,6 +1834,74 @@ test('staged research and watch isolation',async t=>{
   unbind();await incoming('test',update(806,'Ещё вопрос'));await gateway.idle();
   assert.equal(requests.length,6);assert.equal(sent.length,3);
   assert.equal(readFileSync(process.env.PANTHEON_PROFILE_FILE,'utf8'),snapshot);
+});
+
+test('shopping.list reconciles both participants’ dinner updates without recording planned purchases',async t=>{
+  const {gateway,requests,incoming,toolFor,sent}=await stagedGateway(t);
+  const fetch=t.mock.method(globalThis,'fetch',assert.fail);
+  async function begin(id,actor,text,topic=34){
+    const count=requests.length;
+    await incoming('test',update(id,text,actor,topic));await gateway.idle();
+    assert.equal(requests.length,count+1);
+    const {sessionKey,idempotencyKey:runId,message,extraSystemPrompt}=requests[count];
+    assert.equal(sessionKey,`agent:hestia:telegram:group:-100111:topic:${topic}`);
+    const input=JSON.parse(message);
+    assert.deepEqual([input.actor,input.text],[String(actor),text]);
+    assert.match(extraSystemPrompt,/shopping\.list/);
+    const ctx={sessionKey,runId,agentId:'hestia'};
+    assert.ok(await globalThis[Symbol.for('pantheon.hestia.payload')](ctx,{input:[{role:'user',content:message}]}));
+    let tool;
+    return {
+      async call(op,args={}){
+        tool??=await toolFor(ctx);
+        const result=JSON.parse((await tool.execute(crypto.randomUUID(),{op,args})).content[0].text);
+        assert.equal(result.status,'ok',op);
+        return result.data;
+      },
+      end:content=>gateway.end({success:true,runId,messages:[{role:'assistant',content}]},ctx),
+    };
+  }
+  // The simulated model chooses the current recipe, interprets updates and decides
+  // when to stay quiet. The installed tool computes every list from those inputs.
+  const quiet=async(id,actor,text)=>(await begin(id,actor,text)).end('NO_REPLY');
+  const question='Что в итоге купить?';
+  async function list(id,actor,args,text=question,topic=34){
+    const turn=await begin(id,actor,text,topic);
+    const data=await turn.call('shopping.list',args);
+    await turn.end(JSON.stringify(data));
+    return data;
+  }
+  await quiet(250,11,'Для пасты нужны макароны, томаты и сыр');
+  await quiet(251,11,'Макароны дома есть');
+  await quiet(252,22,'Возьми только томаты и маленькую упаковку сыра');
+  assert.deepEqual(sent,[]);
+  const ingredients=[{name:'макароны'},{name:'томаты'},{name:'сыр'}];
+  const updates=[{name:'макароны',covered:true},{name:'сыр',quantity:'маленькая упаковка'}];
+  const first=await list(253,11,{ingredients,updates});
+  assert.deepEqual(first,{required:[{name:'томаты'},{name:'сыр',quantity:'маленькая упаковка'}],optional:[]});
+  await incoming('test',update(253,question));await gateway.idle();
+  assert.equal(requests.length,4);
+  assert.deepEqual(await list(254,22,{ingredients,updates}),first);
+  await quiet(255,11,'Сыр уже взял');
+  assert.deepEqual(await list(256,22,{ingredients,updates:[...updates,{name:'сыр',covered:true}]}),
+    {required:[{name:'томаты'}],optional:[]});
+  assert.deepEqual(await list(257,11,{ingredients:[{name:'макароны'}]},'Для супа нужны макароны. Что купить?',1),
+    {required:[{name:'макароны'}],optional:[]});
+  assert.deepEqual(await list(258,22,{ingredients:[{name:'яйца'},{name:'зелень',optional:true}]},
+    'Вместо пасты омлет из яиц, зелень по желанию. Что купить?'),
+    {required:[{name:'яйца'}],optional:[{name:'зелень'}]});
+  assert.deepEqual(sent.map(({target})=>[target.message,target.topic]),
+    [['253','34'],['254','34'],['256','34'],['257','general'],['258','34']]);
+  assert.equal(fetch.mock.callCount(),0);
+
+  const purchase=await begin(259,11,'24 декабря 2026 за сыр заплатил 150 ₽');
+  assert.deepEqual((await purchase.call('context')).facts,[]);
+  for(const op of ['budget.list','reminder.list'])assert.deepEqual((await purchase.call(op)).items,[]);
+  const expense={date:'2026-12-24',currency:'RUB',amount:'150',purpose:'сыр',category:'еда',completed:true,payer:'11'};
+  const saved=await purchase.call('budget.add',expense);
+  assert.deepEqual(await purchase.call('budget.add',expense),saved);
+  assert.equal((await purchase.call('budget.totals')).kopecks,15000);
+  await purchase.end('NO_REPLY');
 });
 
 test('dinner follow-up produces one receipted photo in the same topic; misses remain text',async t=>{

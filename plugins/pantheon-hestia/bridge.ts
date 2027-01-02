@@ -5,13 +5,13 @@ import {isDeepStrictEqual} from 'node:util';
 import {active,admit,membershipChange} from './admission.ts';
 import {command,result,type Access,type Data,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
 import {topicContext} from './context.ts';
-import {Plans,type Message} from './plans.ts';
+import {calendarIntent,Plans,type Message} from './plans.ts';
 import type {MediaContext} from './media.ts';
 import {deliver,type DeliveryIO} from './outbound.ts';
 import {historicalRate} from './rates.ts';
 import {publicQuery,citedAnswer,sourcesFor,loadPublicNames,questionTerms,type PublicCriteria,type Research} from './research.ts';
 import {priceOffer,type WatchRow,type PriceResearch} from './offers.ts';
-import {flightRequest} from './flights.ts';
+import {FlightDrafts} from './flight-drafts.ts';
 import type {Providers,Rule} from './providers.ts';
 
 export type Settings=Scope & {pair:[string,string];bot:string;topics:Record<string,string>;terms:Record<string,string>;
@@ -24,11 +24,11 @@ const now=()=>Math.floor(Date.now()/1000);
 export const operations=['context','clock','memory.add','memory.correct','memory.forget','calendar.busy',
   'calendar.list','budget.list','budget.trip','watch.list',
   'reminder.create','reminder.change','reminder.list','reminder.cancel','reminder.rules',
-  'watch.start','watch.stop','watch.change','budget.add','budget.correct','budget.delete','budget.totals'] as const;
+  'watch.start','watch.stop','watch.change','budget.add','budget.correct','budget.cashback','budget.delete','budget.totals'] as const;
 type Operation=typeof operations[number];
 const writes=['calendar.create','calendar.move','calendar.cancel'] as const;
 const reserved=['actor','account','forum','topic','source','update','epoch','message','grant','policy','scope',
-  'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote'];
+  'path','helper','worker','capability','sessionKey','item','job','approved','evidence','target','booking','quote','originalAt','effectiveReminder'];
 
 function words(text:string):string[]{
   return text.toLowerCase().replaceAll('ё','е').match(/[\p{L}\p{N}]+/gu)??[];
@@ -78,6 +78,7 @@ function participantText({text='',entities=[]}:Message & {entities?:unknown}){
 
 function logicalItem(msg:Message,op:string,args:Data){
   if(op==='calendar.busy')return `range:${args.start}:${args.end}`;
+  if(op==='budget.cashback')return `${args.ref}:${args.recipient}`;
   if(typeof args.ref==='string')return args.ref;
   const items=sourceItems(msg.text??msg.caption??'',op);
   if(items.length<=1)return 'first';
@@ -120,8 +121,10 @@ export function helper(home:string,key:string,path='/usr/bin:/bin'):RPC {
 export class Bridge {
   private rpc:RPC;
   private settings!:Settings;
-  private turns=new WeakMap<TrustedTurn,Message>();
+  private turns=new WeakMap<TrustedTurn,Message & {entities?:unknown}>();
   private plans=new Plans();
+  private decisions=new WeakMap<TrustedTurn,{op:string;args:Data;result:Promise<Result>}>();
+  private flights=new FlightDrafts();
   private rate:ReturnType<typeof historicalRate>;
   scope!:Scope;
   private readonly names:ReturnType<typeof loadPublicNames>;
@@ -154,7 +157,7 @@ export class Bridge {
     const saved=await this.call('controls',{paused,calendarEnabled});
     return saved.ownerPaused===paused && saved.calendarEnabled===calendarEnabled;
   }
-  async admit(account:string,update:Record<string,unknown>):Promise<TrustedTurn|null> {
+  async admit(account:string,update:Record<string,unknown>,numberedChoice?:(text:string)=>boolean):Promise<TrustedTurn|null> {
     const input={account,update};
     const evidence=membershipChange(input,this.scope);
     if(evidence){await this.call('observe',{evidence});return null}
@@ -178,6 +181,7 @@ export class Bridge {
     const sessionKey=`agent:hestia:telegram:group:${origin.forum}:topic:${topic==='general'?'1':topic}`;
     const turn=Object.freeze({origin:Object.freeze(origin),sessionKey});
     this.turns.set(turn,structuredClone(msg));
+    this.flights.observe(turn,msg,participantText(msg),this.names,{numberedChoice});
     return turn;
   }
   bindVoice(turn:TrustedTurn,media:MediaContext){
@@ -187,10 +191,18 @@ export class Bridge {
        msg.quote || msg.reply_to_message || media.clarify || media.items.length!==1 || item.expires<=now() ||
        !item.transcript.trim() || Object.entries(turn.origin).some(([k,v])=>item.origin[k as keyof Origin]!==v))return false;
     msg.text=item.transcript;
+    this.flights.observe(turn,msg,participantText(msg),this.names,{verifiedVoice:true});
     this.plans.observe(turn.origin,msg);
     return true;
   }
-  close(turn:TrustedTurn){this.turns.delete(turn)}
+  resolvePhotoChoice(turn:TrustedTurn,selected:boolean){
+    if(this.turns.has(turn))this.flights.resolveChoice(turn,selected);
+  }
+  close(turn:TrustedTurn){
+    this.resolvePhotoChoice(turn,false);
+    this.flights.deferReply(turn,true);
+    this.turns.delete(turn);
+  }
   async current(turn:TrustedTurn,research?:Research){
     try {
       if(!this.turns.has(turn)||research?.current && await research.current()!==true)return false;
@@ -206,17 +218,18 @@ export class Bridge {
     const price=priceOffer(matches[0],this.settings.terms);
     if(price)return {rule:price.rule,price};
   }
-  private async execute(turn:TrustedTurn,op:string,input:Data,rule?:Rule):Promise<Result>{
+  private async execute(turn:TrustedTurn,op:string,input:Data,rule?:Rule,originalAt?:number):Promise<Result>{
     if(!this.turns.has(turn)||!input || Object.getPrototypeOf(input)!==Object.prototype ||
        Object.keys(input).some(k=>reserved.includes(k)))return denied;
     const {revision=0,...args}=structuredClone(input);
+    if(originalAt!==undefined)args.originalAt=originalAt;
     const item=logicalItem(this.turns.get(turn)!,op,args);
     if(item===null)return {status:'clarify',data:{}};
     const cmd=command({v:1,source:turn.origin,op,item,revision,args});
     if(!await this.current(turn))return denied;
     const quote=(op==='budget.add'||op==='budget.correct')&&!args.rate?
       await this.rate(args.currency as string,args.date as string):undefined;
-    if(!this.turns.has(turn))return denied;
+    if(!this.turns.has(turn)||writes.some(write=>write===op) && !this.plans.current(turn.origin))return denied;
     const outcome=result(await this.call('invoke',{command:cmd,quote,rule}));
     if(op==='context' && outcome.status==='ok') {
       const {facts}=topicContext(turn.origin,outcome.data.facts as Parameters<typeof topicContext>[1]);
@@ -225,10 +238,17 @@ export class Bridge {
     return outcome;
   }
   async invoke(ctx:TrustedTurn|JobRef,op:Operation,args:Data):Promise<Result>{
-    if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx))return denied;
+    if(!operations.includes(op)||!('origin' in ctx)||!this.turns.has(ctx)||!this.allowed(ctx,op))return denied;
     try {
+      const msg=this.turns.get(ctx)!;
+      if(op.startsWith('reminder.') && op!=='reminder.list' &&
+         (this.decisions.has(ctx)||this.plans.blocksReminder(ctx.origin,msg)))return denied;
+      if(op==='calendar.busy'){
+        const outcome=await this.execute(ctx,op,args).catch(():Result=>({status:'unknown',data:{}}));
+        if(!this.decisions.has(ctx))this.plans.busy(ctx.origin,msg,args,outcome);
+        return outcome;
+      }
       if(op==='watch.start') {
-        const msg=this.turns.get(ctx)!;
         if(msg.quote || !/^(?:гестия[, ]+)?(?:следи|отслеживай|проверяй|сообщи когда|уведоми)\s/iu.test(msg.text?.trim()??''))return denied;
         if('rule' in args||msg.reply_to_message||msg.document||msg.video||msg.photo)return denied;
         const rule=this.watch(args.criteria as PublicCriteria)?.rule;
@@ -238,28 +258,71 @@ export class Bridge {
       return await this.execute(ctx,op,args);
     } catch {return {status:'unknown',data:{}}}
   }
+  calendarReply(turn:TrustedTurn){
+    const reply=this.plans.reply(turn.origin)??(this.decisions.has(turn)?
+      'Не удалось проверить результат записи события и напоминания.':undefined);
+    // A flight edit can also withdraw a calendar offer. The calendar reply
+    // owns the output, so include the revised summary and confirmation here.
+    const clarification=reply&&this.flight(turn)?.clarify;
+    return clarification?reply+'\n\n'+clarification:reply;
+  }
+  blocksReaction(turn:TrustedTurn):boolean{
+    const msg=this.turns.get(turn);
+    return this.calendarReply(turn)!==undefined||!!msg&&calendarIntent(msg)==='schedule';
+  }
   async plan(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
-    if(!writes.includes(op)||!await this.current(turn))return denied;
-    const decision=await this.plans.decide(turn.origin,this.turns.get(turn)!,await this.grant(),
-      op.split('.')[1] as 'create'|'move'|'cancel',args,
-      text=>deliver(turn.origin,[{kind:'text',text}],io,'question'),ref=>this.call('event',{source:turn.origin,ref}));
-    if(decision!=='allow')return {status:decision,data:{}};
-    return this.execute(turn,op,args);
+    const msg=this.turns.get(turn);
+    if(!writes.includes(op)||!msg||!args||Object.getPrototypeOf(args)!==Object.prototype||!this.allowed(turn,op,args))return denied;
+    // A discarded proposal must not claim the reminder's decision or reply.
+    if(calendarIntent(msg)==='reminder')return denied;
+    const previous=this.decisions.get(turn);
+    if(previous)return previous.op===op && isDeepStrictEqual(previous.args,args) && await this.current(turn)?previous.result:denied;
+    const input=structuredClone(args);
+    const result=this.decide(turn,op,input,io).catch(():Result=>({status:'unknown',data:{}}));
+    this.decisions.set(turn,{op,args:input,result});
+    return result;
+  }
+  private async decide(turn:TrustedTurn,op:typeof writes[number],args:Data,io:DeliveryIO):Promise<Result>{
+    if(!await this.current(turn))return denied;
+    const grant=await this.grant();
+    const msg=this.turns.get(turn);
+    if(!msg)return denied;
+    return this.plans.decide(turn.origin,msg,grant,op.split('.')[1] as 'create'|'move'|'cancel',args,{
+      question:text=>deliver(turn.origin,[{kind:'text',text}],io,'question'),
+      describe:ref=>this.call('event',{source:turn.origin,ref}),
+      reminders:()=>this.invoke(turn,'reminder.list',{}),
+      write:originalAt=>this.execute(turn,op,args,undefined,originalAt),
+    });
   }
   searchTerms(turn:TrustedTurn){
     const msg=this.turns.get(turn);
     return questionTerms(this.settings.terms,this.names,msg?participantText(msg):'');
   }
-  flight(turn:TrustedTurn){
+  allowed(turn:TrustedTurn,op:string,args?:Data){
+    if(this.flights.allows(turn,op))return true;
+    if(op!=='reminder.list'&&!writes.some(write=>write===op))return false;
     const msg=this.turns.get(turn);
-    return msg?flightRequest(participantText(msg),this.names):undefined;
+    if(!msg?.text||msg.quote||msg.reply_to_message||msg.caption||msg.document||msg.photo||msg.video||msg.media_group_id||
+       participantText(msg)!==msg.text||Array.isArray(msg.entities)&&msg.entities.some(e=>e?.type==='code'||e?.type==='pre')||
+       !this.plans.current(turn.origin))return false;
+    // Plans retains a proposal only for assent. Once consumed, its decision
+    // still needs the reminder read and may answer the same call again.
+    const proposal=this.decisions.get(turn)??this.plans.context(turn.origin).proposal;
+    return !!proposal&&typeof proposal==='object'&&'op' in proposal&&
+      (op==='reminder.list'||op===proposal.op&&(!args||isDeepStrictEqual(args,proposal.args)));
+  }
+  flight(turn:TrustedTurn,ending=false){
+    if(!this.turns.has(turn))return;
+    if(ending)this.flights.deferReply(turn);
+    return this.flights.flight(turn);
   }
   async search(turn:TrustedTurn,criteria:PublicCriteria,research:Research|undefined,signal:AbortSignal):Promise<Result>{
     if(!await this.current(turn,research))return denied;
-    const flight=this.flight(turn);
+    const flight=this.flights.flight(turn,!signal.aborted);
     const query=flight?flight.query:publicQuery(criteria,new Map(Object.entries(this.searchTerms(turn))));
     if(!query)return {status:'clarify',data:{}};
-    const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted;
+    if(signal.aborted)return {status:'failed',data:{}};
+    const current=async()=>!signal.aborted&&await this.current(turn,research)&&!signal.aborted&&this.flights.current(turn);
     let evidence=null;
     if(research&&!signal.aborted){
       const deadline=Promise.withResolvers<null>();
@@ -269,7 +332,7 @@ export class Bridge {
       catch { /* No fallback, even for a transient provider failure. */ }
       finally {signal.removeEventListener('abort',cancel)}
     }
-    if(!await this.current(turn,research))return denied;
+    if(!this.flights.finish(turn)||!await this.current(turn,research))return denied;
     return evidence&&!signal.aborted?{status:'ok',data:evidence}:{status:'failed',data:{}};
   }
   async poll(provider:PollProvider,dispatch?:()=>Promise<void>){

@@ -96,9 +96,15 @@ def listing(db, scope, src, op, args, now):
             rows = db.execute('SELECT ref,revision,details FROM purchases WHERE '+access.KEY+
                               ' ORDER BY day DESC,ref LIMIT 21 OFFSET ?', page)
             items = []
+            cashback_fields = ('expected','received','expectedDate','receivedDate','final')
             for ref,rev,detail in rows:
                 item = json.loads(detail)
-                items.append(dict(ref=ref, revision=rev, amount=item['input']['amount'], **{
+                gift = item['input'].get('gift')
+                cashback = {recipient:{k:entry[k] for k in cashback_fields}
+                            for recipient,entry in item.get('cashback',{}).items()}
+                items.append(dict(ref=ref, revision=rev, amount=item['input']['amount'],
+                    cashback=cashback,
+                    gift=None if gift is None else {k:gift[k] for k in ('from','amount')}, **{
                     k:item[k] for k in ('date','purpose','category','currency','payer','trip','kopecks','rate','rateSource')}))
         return state.outcome('ok', items=items[:20], next=offset+20 if len(items)>20 else None)
 
@@ -182,8 +188,14 @@ def dispatch(db, scope, request):
         if not memory.lookup(db, scope, topic):
             memory.topic(db, scope, topic, request['sequence'], name=topic, opened=True)
         return None
-    if action == 'event' and grant['calendarEnabled'] and route(db, scope, request['source'], now):
-        return calendar.event(db, scope, request['ref'])
+    if action == 'event':
+        from . import hestia_jobs as jobs
+        with state.write(db):
+            if access.current(db, scope)['calendarEnabled'] and route(db, scope, request['source'], now):
+                event = calendar.event(db, scope, request['ref'])
+                if event:
+                    event['effectiveReminder'] = jobs.effective_reminder(db, scope, event)
+                return event
     if action == 'admit':
         cmd = state.command(admission(request['source']))
         src = cmd['source']

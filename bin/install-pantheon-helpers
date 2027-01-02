@@ -26,7 +26,7 @@ case "$MODE" in
     ;;
   hestia-plugin)
     [ "$#" -eq 2 ] || usage
-    DATA=(plugins/pantheon-hestia/{index,bridge,plans,providers,admission,agreements,context,contracts,media,outbound,rates,research,flights,offers,scheduler}.ts
+    DATA=(plugins/pantheon-hestia/{index,bridge,plans,providers,admission,agreements,context,contracts,media,outbound,tables,rates,research,flights,flight-drafts,offers,scheduler,limits}.ts
           plugins/pantheon-hestia/{package,openclaw.plugin}.json)
     ;;
   server)
@@ -55,7 +55,7 @@ case "$MODE" in
     ;;
   dialogue-plugin)
     [ "$#" -eq 2 ] || usage
-    DATA=(plugins/pantheon-dialogue/index.ts plugins/pantheon-dialogue/notes.ts plugins/pantheon-dialogue/controls.ts
+    DATA=(plugins/pantheon-dialogue/{index,notes,controls,limits,voice,timer,tasks}.ts
           plugins/pantheon-dialogue/package.json plugins/pantheon-dialogue/openclaw.plugin.json)
     ;;
   portfolio-plugin)

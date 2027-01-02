@@ -13,8 +13,25 @@ Stage the gateway and plugin together. `hestia` operation `photo` takes
 `{subject:"fried_rice"}` for a public example, or adds `count:2` or `count:3`
 for an album. The subject must name a reviewed `terms` key or a built-in
 [dish](../deploy/image-reply.mjs). Add missing dishes to `terms` using public
-names only. If the meal is ambiguous, ask which one. The tool prepares the
-attachment; a successful tool result is not delivery evidence.
+names only. If the meal is ambiguous, ask which one. Tool success confirms
+preparation only.
+
+After a list of dishes, resolve «Дай фотографии» from the current topic.
+Use `photo` with `{subjects:["shrimp_pasta","chicken_teriyaki","shawarma"]}`
+for «паста с креветками», «курица терияки с рисом» and «домашняя шаурма».
+`subjects` accepts 1–6 distinct reviewed keys and no other arguments.
+
+- For 4–6 dishes, skip lookup and number the original choices. Ask for 1–3
+  by number or name. Resolve «2 и 5» against that list in the same topic.
+  For longer lists or unsupported dishes, ask a specific question using
+  names from the list.
+- For 1–3 dishes, look up one Wikimedia Commons example per dish. Reply
+  in the original topic with one Telegram photo or an album for multiple
+  matches. Caption each example with the dish name and original file page
+  link. Name any missing dishes or briefly say if none were found.
+
+Never substitute generated images or search URLs. Omit link lists from
+both the reply text and any appended sources.
 
 Allow HTTPS to `commons.wikimedia.org`, `thumb.wikimedia.org` and `upload.wikimedia.org` for public
 examples. No search key is needed. The optional `generate:true` path needs
@@ -158,14 +175,34 @@ the admitted turn. Unrecognized keys require clarification. Scheduled checks
 and watch creation still use `terms` alone. Public pages cannot establish an
 account-specific price or book a flight.
 
-**Alfa Travel.** With the pinned catalogue installed, an explicit request such
-as «Найди билеты из Новосибирска в Коломбо на 15 апреля 2027 через Альфа
-Травел, двое взрослых, эконом, без багажа» uses the two city names and seller
-from this question. The bridge can also add a calendar date, adult count,
-economy class and baggage condition from those words. These are not new
-model parameters or watch criteria. Missing or ambiguous cities need clarification.
-The gateway can finish the single lookup if the model stopped after recording
-the trip. It keeps the result of `budget.trip` separate from flight evidence.
+**Alfa Travel.** With the pinned catalogue installed, a complete, explicit
+one-way request in one message authorizes one lookup immediately. An explicit
+`budget.trip` request in the same message has its own result. The gateway can
+finish the lookup if the model stops after recording the trip. A flight search
+never records expenses, books tickets or creates a shared watch.
+
+If the origin, destination, departure date with year, adult count, economy
+class or baggage choice is missing or ambiguous, ask only for those details.
+Keep the [draft](adr/0019-alfa-travel-confirmation.md) in memory for ten
+minutes, scoped to the account, forum, topic, initiating participant and
+access epoch. Rehearse the following exchange offline.
+
+1. «Найди билеты из Казани через Альфа-Тревел на 18 мая 2027, двое взрослых,
+   эконом, без багажа» → Ask only «Куда летим?»
+2. «В Сочи» → Summarize the flight and show an eight-digit hexadecimal code.
+3. «Нет, на 19 мая» → Keep the explicit year and unchanged details. Show a
+   fresh summary and code, for example «Казань → Сочи, Альфа-Тревел, 19 мая
+   2027, двое взрослых, эконом, без багажа. Для поиска ответьте
+   „Подтверждаю поиск a1b2c3d4“».
+4. «Подтверждаю поиск a1b2c3d4» from the initiator → Make one lookup for
+   19 May. Verify that no earlier step made an external request.
+
+Use only the initiator's admitted original text. Quotes, forwards, another
+participant or topic, and expired, superseded or reused codes cannot authorize
+a lookup. «Отмени поиск» clears the draft. Recheck the version before sending
+so a correction or cancellation also stops a pending lookup. Neither collection
+nor a rejected confirmation can trigger a generic model lookup. Repeat with
+parallel topics and verify that each accepts only its own current code.
 
 The public Alfa form link preselects the route, departure, adults and economy
 when all four are known. Check baggage in the fare details. The link is a way
@@ -180,10 +217,53 @@ the shared default for new purchases. `context` reports `trip`. Pass a different
 trip or `null` on a purchase to override it, or `budget.trip {trip:null}` to
 stop grouping. Changes do not relabel old purchases. The label is the forum-wide
 grouping key: use distinct labels for separate journeys. `budget.totals` with
-that `trip` includes both participants, with category and payer subtotals in
-kopecks. Unconverted purchases remain in `pending` in original minor units.
+that `trip` includes both participants, with category, payer and contribution
+subtotals in kopecks. Unconverted purchases remain in `pending` in original minor units.
 Price inquiries are not purchases. Recovery checks `topic_trips` when present
 and accepts older databases without trip settings.
+
+**Payers and personal contributions.** If a transfer is unclear, ask only
+which purchase it covered or whether it must be repaid, whichever is missing.
+Only record a gift with `budget.add` or `budget.correct` when the transfer
+explicitly covers all or part of that purchase without repayment.
+In `gift:{from:"11",amount:"1200"}`, `from` identifies the participant other
+than the known payer. The amount is a positive decimal string in the purchase
+currency, up to the purchase price. Use the current `ref` and `revision` from
+`budget.list` to replace the gift or clear it with `gift:null`. The list shows
+`gift` or `null`. Other edits preserve the fixed amount. If a change conflicts
+with the gift, ask whether to replace or clear it. Deleting the purchase also
+removes its gift.
+
+In `budget.totals`, `payers` shows who paid the seller and `contributions`
+credits the gift to the giver and the remainder to the payer. Both views sum
+to the same filtered total in kopecks. The `payer` filter selects purchases
+by who paid the seller. If Anna and Ivan each pay ₽1,200 for a ticket and
+Anna gives Ivan ₽1,200 for his ticket, spending stays at ₽2,400 across two
+purchases. Each paid the seller ₽1,200. Anna contributed ₽2,400 and Ivan ₽0.
+
+**Cashback.** Record the price paid after checkout discounts. Match the
+purchase, trip and recipient in `budget.list`. Ask if the match or a repeated
+report is unclear. Each purchase's `cashback` is keyed by participant ID.
+Use `budget.cashback` with its `ref`, current purchase `revision`, `recipient`
+and only the fields that changed. Amounts are decimal RUB strings on input
+and kopecks on readback. `expected` is the original promise and `received`
+is the cumulative amount, even without a promise. Correct either down to
+zero. Set `final:true` to close the balance without losing receipts or
+`final:false` to reopen it. Use the returned revision for the next edit.
+Recheck the list before retrying. Purchase edits retain cashback and deletion
+removes it.
+
+`expectedDate` and the latest `receivedDate` take `YYYY-MM-DD` or `null` to
+clear. Dates never confirm a credit. Use participant reports only. Never
+access the bank or collect banking details. Set reminders only on request.
+
+In `budget.totals`, `cashback.expected` sums outstanding cashback on converted
+purchases by purchase date, payer and trip. Category-filtered reports omit
+`cashback`. Gross spending, limits and breakdowns stay unchanged. For two
+₽1,500 purchases with ₽200 promised to each participant, gross and `net` are
+₽3,000, ₽400 is outstanding and `forecast` is ₽2,600. After one reports a
+final ₽150 credit, gross stays ₽3,000, `received` is ₽150, `net` is ₽2,850,
+₽200 remains outstanding and `forecast` is ₽2,650.
 
 For the first release set `PANTHEON_RESEARCH_PROVIDER=duckduckgo` and leave
 `PANTHEON_RESEARCH_KEY` unset. [DuckDuckGo Lite](adr/0016-keyless-zeus-search.md)

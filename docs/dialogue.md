@@ -603,6 +603,12 @@ The Tuesday–Friday rule runs from 29 December through 31 March, skipping
    read matching cancelled instance alone in `events`. Never change the
    item or advance to another Tuesday on replay.
 
+If «Отмени встречу в ближайший вторник» identifies a standalone meeting,
+use ordinary `prepare` with `operation:"delete"`, `ask:true`, the event and
+fresh conflicts. Wait for the owner's Reply. The bare «Отмени только
+ближайший вторник» applies only to a managed occurrence. If the target is
+unclear, clarify before choosing either path. Never try both for one request.
+
 For series and cancellations, always include the original `calendar`, `item`
 and `receiptRef` on `status` and `resolve`. Use the bound Reply or a current
 non-Reply owner instruction on the same account and chat. A mismatched Reply

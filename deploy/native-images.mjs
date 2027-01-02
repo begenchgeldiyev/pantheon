@@ -361,7 +361,10 @@ function validReceiptArgs(args,properties,instruction) {
   if (args.action==='remember')
     return canPrepare && only('item','project','classification','ambiguous') &&
       (args.ambiguous===true || (nonempty(args.project) && !!args.classification));
-  if (telegram && args.action==='prepare' && !canPrepare) return false;
+  if (telegram && args.action==='prepare' && !canPrepare)
+    return instruction.canAskDelete && only('item','operation','event','ask','conflicts') &&
+      args.operation==='delete' && args.ask===true && Array.isArray(args.conflicts) && record(args.event) &&
+      !['recurrence','recurringEventId','originalStartTime'].some(key=>key in args.event);
   if ('ask' in args && (args.action!=='prepare' || typeof args.ask!=='boolean')) return false;
   if (telegram && (args.ask ? !Array.isArray(args.conflicts) : 'conflicts' in args)) return false;
   if ('label' in args || 'classification' in args) return false;
@@ -397,7 +400,7 @@ function receiptTool(file,instruction,current,canMessage,submit) {
       (current?' Use remember only on explicit original owner text requesting a future project rule. For other labels use verify_label. For a dependent create, set dependsOn to the move item. Stop on skipped.'+
         ' For approval use prepare with ask:true and conflicts. After questionStatus accepted or unknown end with NO_REPLY, never resend. For an answer use context, then confirm with fresh conflicts and the current event for updates/deletes. Omit item for context and ordinary Replies.'+
         ' For a bounded series use schedule with summary, timeZone, startDate, through, rules (item per rule only), years and conflicts for the entire schedule. Report missing source years and stop. The tool asks for approval. On questionStatus not_submitted report the reason and that nothing changed. Never ask manually or retry. Only on a later affirmative Reply use context, then confirm_rule per item and receiptRef with fresh full conflicts.'+
-        ' To cancel just the next requested weekday use prepare_occurrence with operation delete, scope occurrence, a new item, seriesRef, asOf, weekday and the actual instance in event. For rule and occurrence status or resolve use item and receiptRef, with one read-back in events for verification.':''),
+        ' For the next requested weekday of a managed series use prepare_occurrence with operation delete, scope occurrence, a new item, seriesRef, asOf, weekday and the actual instance in event. For an explicitly named standalone meeting on that weekday use prepare with delete, ask:true and conflicts. For rule and occurrence status or resolve use item and receiptRef, with one read-back in events for verification.':''),
     parameters:{type:'object',required:current?['action','calendar']:['action','calendar','item'],properties,additionalProperties:false},
     async execute(_callId,args,signal) {
       if (!actions.includes(args?.action)) throw Error('Unsupported calendar action');
@@ -412,7 +415,8 @@ function receiptTool(file,instruction,current,canMessage,submit) {
       if (unavailable && !schedule) throw Error('Calendar question unavailable');
       const readbackToken = args.action==='resolve' ? randomUUID() : undefined;
       const helper = (payload,verifiedLabel) => runCalendarHelper(join(homedir(),'bin','pantheon-dialogue','pantheon-calendar'),
-        ['--state-dir',join(dirname(file),'calendar')],{...payload,owner,request,telegram,photoReceipt,requireLabel:true,readbackToken,verifiedLabel},signal);
+        ['--state-dir',join(dirname(file),'calendar')],{...payload,owner,request,telegram,photoReceipt,requireLabel:true,readbackToken,verifiedLabel,
+          ...instruction.canAskDelete && payload.action==='prepare' && {weekdayCancellation:true}},signal);
       // Without conflicts the helper checks year evidence but cannot save a Telegram proposal.
       let result = args.action==='verify_label' ? await verifyLabel(args,signal) :
         await helper(unavailable ? {...args,conflicts:undefined} : args);

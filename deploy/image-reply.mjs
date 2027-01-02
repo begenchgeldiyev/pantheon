@@ -252,9 +252,12 @@ function calendarInput(message,account,botId,transcript,api,registerQuestion){
   const affirmative=/^да(?:(?:[,.!]\s*|\s+)оставь\s+пересечение)?[.!]*$/iu.test(text.trim());
   const series=!voice&&reply===undefined&&seriesRequest(text);
   const canPrepare=!voice&&!telegram.replyTo&&!series&&newCalendarRequest(text);
+  // A named meeting can also be a standalone event. Bare weekday shorthand
+  // has no ordinary calendar cue and remains exclusive to the managed path.
+  const canAskDelete=series?.cancelWeekday&&newCalendarRequest(text);
   const instruction=Object.freeze({owner:String(chat),request:String(id),telegram:Object.freeze(telegram),
-    affirmative,canPrepare,unboundReply:reply!==undefined&&!telegram.replyTo,...series});
-  if((canPrepare||instruction.canSchedule)&&telegramId(botId)&&typeof api?.sendMessage==='function'){
+    affirmative,canPrepare,canAskDelete,unboundReply:reply!==undefined&&!telegram.replyTo,...series});
+  if((canPrepare||canAskDelete||instruction.canSchedule)&&telegramId(botId)&&typeof api?.sendMessage==='function'){
     registerQuestion?.(instruction,async question=>{
       const sent=await api.sendMessage(chat,question,{reply_parameters:{message_id:id,allow_sending_without_reply:false}});
       const anchor=sent?.reply_to_message;

@@ -456,7 +456,12 @@ def resolve(db, key, item, now, status, plan):
     if isinstance(event, dict) and schedules.protected(
             db, key[:2], event.get('id'), event.get('recurringEventId'),
             private_properties(event).get('pantheonRequest')):
-        return UNKNOWN
+        # A parent can become known after an ordinary occurrence write was
+        # granted. Reconcile only the identity frozen at that grant.
+        if not (plan.get('originalStartTime') and matches_identity(plan, event)
+                and schedules.valid_event(event, key[1])
+                and schedules.matches_parent(db, key[:2], plan['series'], private_properties(event))):
+            return UNKNOWN
     # A newer matching readback replaces the token under the same lock as its evidence.
     # A late verifier must neither overwrite that readback nor repeat its own stale checks.
     pending_token = plan.pop('readbackToken', None)
@@ -555,7 +560,7 @@ def event_evidence(event):
 
 
 def schedule_conflict(event, calendar):
-    if (not schedules.same_calendar(event, calendar) or 'rejected' in event or event.get('failed')
+    if (not schedules.valid_event(event, calendar)
             or event.get('status', 'confirmed') not in ('confirmed', 'tentative')
             or event.get('endTimeUnspecified') or 'recurrence' in event):
         raise ValueError('invalid schedule conflict')
@@ -746,6 +751,8 @@ def handle_operation(db, key, item, now):
             return {'status': 'remembered'}
         if action != 'prepare':
             return UNKNOWN
+        if item.get('weekdayCancellation') is True and schedules.telegram_reserved(db, key[:3], account):
+            return {'ask': 'target'}
         if 'dependsOn' in item:
             reason = dependency_error(db, key, item)
             if reason:

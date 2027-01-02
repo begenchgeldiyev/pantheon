@@ -135,6 +135,7 @@ class ScheduleTest(unittest.TestCase):
         for evidence in (dict(event=event), dict(events=[]), dict(events=[event, event]),
                          dict(events=[event], rejected=True), dict(events=[event], error='timeout'),
                          dict(events=[event], event=event), dict(rejected=True, error='timeout'),
+                         dict(events=[dict(event, failed=True)]), dict(events=[dict(event, rejected=True)]),
                          dict(events=[dict(event, calendarId='other')]),
                          dict(events=[dict(event, recurrence=event['recurrence'][:1])]),
                          dict(events=[dict(event, recurringEventId='another')])):
@@ -183,6 +184,7 @@ class ScheduleTest(unittest.TestCase):
                        dict(event=dict(instance, recurringEventId='master-mon')),
                        dict(event=dict(instance, originalStartTime=self.instance('05')['start'])),
                        dict(event=dict(instance, start=self.instance('19')['start'])),
+                       dict(event=dict(instance, failed=True)), dict(event=dict(instance, rejected=True)),
                        dict(event=dict(instance, status='cancelled')), dict(event=dict(instance, recurrence=[])),
                        dict(action='prepare'), dict(asOf='2027-01-12T11:15:00+07:00')):
             with self.subTest(change=change):
@@ -212,10 +214,35 @@ class ScheduleTest(unittest.TestCase):
                 self.assertEqual(self.call('resolve', **ref, **evidence)['status'], 'unknown')
         self.assertEqual(self.call('status', **ref, at=5000)['lookup'], {'eventId': 'jan12'})
         del tombstone['start'], tombstone['end']
+        for flag in ('failed', 'rejected'):
+            with self.subTest(flag=flag):
+                bad = dict(tombstone, **{flag: True})
+                self.assertEqual(self.call('resolve', **ref, events=[bad])['status'], 'unknown')
         self.assertEqual(self.call('resolve', **ref, at=5001, events=[tombstone])['status'], 'verified')
         self.assertEqual(self.call('resolve', **ref, at=5002, rejected=True)['status'], 'verified')
         self.assertNotIn('fields', self.call(**dict(cancel, event=self.instance('19')), at=5003))
         self.assertEqual(self.call(**self.schedule, at=5004), before)
+
+    def test_only_a_new_instruction_can_retry_a_rejected_cancellation(self):
+        ref = self.refs()['rest']
+        self.call('resolve', events=[self.master(ref)], **ref)
+        cancel = self.deletion(ref)
+        first = self.call(**cancel)
+        key = dict(item=cancel['item'], receiptRef=first['receiptRef'])
+        retry = dict(cancel, request='retry')
+        self.assertNotIn('fields', self.call(**retry))
+        failed = self.call('resolve', rejected=True, **key)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertEqual(self.call(**cancel), failed)
+        self.assertNotIn('fields', self.call(**dict(cancel, item='renamed')))
+        second = self.call(**retry)
+        self.assertEqual(second['status'], 'ready')
+        self.assertNotEqual(second['receiptRef'], first['receiptRef'])
+        self.assertEqual(self.call(**cancel), failed)
+        tombstone = dict(self.instance(), status='cancelled')
+        result = self.call('resolve', item=retry['item'], receiptRef=second['receiptRef'], events=[tombstone])
+        self.assertEqual(result['status'], 'verified')
+        self.assertNotIn('fields', self.call(**dict(cancel, request='again')))
 
     def test_numeric_local_ids_require_a_later_confirmation_and_cancellation(self):
         self.assertEqual(self.call(**dict(self.schedule, request='0101')), {'ask': 'schedule'})
@@ -341,6 +368,24 @@ class ScheduleTest(unittest.TestCase):
         for request in ('31', '031'):
             self.assertEqual(self.call(**dict(late, request=request)), {'ask': 'target'})
         self.assertEqual(self.call(**dict(late, request='32'))['fields'], {'eventId': 'jan19'})
+
+    def test_weekday_cancellation_reserves_one_telegram_instruction_across_both_paths(self):
+        reply, refs = self.linked()
+        ref = refs['rest']
+        grant = self.call('confirm_rule', request='103', telegram=reply, conflicts=[], **ref)
+        master = dict(grant['fields'], id='master-rest')
+        self.assertEqual(self.call('resolve', telegram=self.peer, events=[master], **ref)['status'], 'verified')
+        event = dict(id='standalone', summary='Врач', start=self.instance()['start'], end=self.instance()['end'])
+        ordinary = dict(action='prepare', request='104', item='visit', calendar='other', telegram=self.peer,
+                        operation='delete', event=event, weekdayCancellation=True, ask=True, conflicts=[])
+        cancel = dict(self.deletion(ref), request='104', telegram=self.peer)
+        self.assertIn('question', self.call(**ordinary))
+        self.assertNotIn('question', self.call(**ordinary))
+        self.assertNotIn('question', self.call(**dict(ordinary, item='renamed', calendar='third')))
+        self.assertNotIn('fields', self.call(**cancel))
+        self.assertEqual(self.call(**dict(cancel, request='105'))['status'], 'ready')
+        self.assertNotIn('question', self.call(**dict(ordinary, request='105')))
+        self.assertIn('question', self.call(**dict(ordinary, request='105', telegram=self.other)))
 
     def test_telegram_proposal_requires_canonical_message_ids(self):
         for request in ('0101', '0', 'local'):
@@ -504,6 +549,33 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.call('resolve', events=[self.master(ref)], **ref)['status'], 'verified')
         self.assertNotIn('fields', self.call('confirm', request='before', item='move'))
         self.assertNotIn('fields', self.call(**self.deletion(ref)))
+
+    def test_granted_ordinary_delete_reconciles_before_or_after_parent_verification(self):
+        for calendar in ('before', 'after'):
+            with self.subTest(calendar=calendar):
+                ref = self.refs(calendar=calendar)['rest']
+                master = dict(self.call('confirm_rule', calendar=calendar, **ref)['fields'], id='master-rest')
+                key = dict(calendar=calendar, request='ordinary', item='delete')
+                delete = dict(operation='delete', event=self.instance(), scope='occurrence')
+                self.assertEqual(self.call('prepare', **key, **delete)['status'], 'ready')
+                verify = dict(action='resolve', calendar=calendar, events=[master], **ref)
+                if calendar == 'after':
+                    self.assertEqual(self.call(**verify)['status'], 'verified')
+                tombstone = dict(self.instance(), status='cancelled')
+                del tombstone['start'], tombstone['end']
+                changes = [dict(id='jan19'), dict(recurringEventId='master-mon'),
+                           dict(originalStartTime=self.instance('19')['start'])]
+                if calendar == 'after':
+                    changes.extend([dict(calendarId='other'), dict(failed=True),
+                                    dict(extendedProperties={'private': {'pantheonRequest': 'wrong'}})])
+                for change in changes:
+                    wrong = dict(tombstone, **change)
+                    self.assertEqual(self.call('resolve', **key, event=wrong)['status'], 'unknown')
+                self.assertEqual(self.call('resolve', **key, event=tombstone)['status'], 'verified')
+                if calendar == 'before':
+                    self.assertEqual(self.call(**verify)['status'], 'verified')
+                self.assertNotIn('fields', self.call('prepare', **dict(key, request='new'), **delete))
+                self.assertNotIn('fields', self.call('prepare', **key, **delete))
 
     def test_legacy_local_receipts_survive_adding_telegram_questions(self):
         ref = self.refs()['rest']

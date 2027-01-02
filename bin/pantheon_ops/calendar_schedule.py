@@ -37,13 +37,14 @@ def reserved(db, source):
                          AND json_extract(plan,'$.receiptRef') IS NOT NULL""", source).fetchone()
 
 
-def telegram_reserved(db, source, account):
-    # A managed instruction belongs to the account and private chat across calendars,
-    # even if submission was uncertain or the confirmation has since expired.
+def telegram_reserved(db, source, account, *, managed_only=False):
+    # A weekday cancellation can select a standalone question or a managed
+    # occurrence. Both spend the same instruction across all calendars.
     return account is not None and db.execute(
-        """SELECT 1 FROM operations WHERE owner=? AND request=?
-           AND json_extract(plan,'$.receiptRef') IS NOT NULL
-           AND json_extract(plan,'$.telegramAccount')=?""", (source[0], source[2], account)).fetchone()
+        """SELECT 1 FROM operations LEFT JOIN questions USING (owner, calendar, request, item)
+           WHERE owner=? AND request=? AND coalesce(account,json_extract(plan,'$.telegramAccount'))=?
+           AND (NOT ? OR json_extract(plan,'$.receiptRef') IS NOT NULL)""",
+        (source[0], source[2], account, managed_only)).fetchone()
 
 
 def protected(db, scope, target, parent=None, marker=None):
@@ -57,6 +58,14 @@ def protected(db, scope, target, parent=None, marker=None):
                              json_extract(plan,'$.readbackId') IN (?,?) OR
                              json_extract(plan,'$.marker.pantheonRequest')=?) LIMIT 1""",
                       (*scope, target, parent, target, target, parent, marker)).fetchone()
+
+
+def matches_parent(db, scope, parent, private):
+    row = db.execute("""SELECT json_extract(plan,'$.marker.pantheonRequest') FROM operations
+                        WHERE owner=? AND calendar=? AND status='verified'
+                          AND json_extract(plan,'$.operation')='series' AND json_extract(plan,'$.eventId')=?""",
+                     (*scope, parent)).fetchone()
+    return row and private.get('pantheonRequest', row[0]) == row[0]
 
 
 def series_fields(plan):
@@ -126,7 +135,7 @@ def propose(db, source, item, now, account, snapshot, times):
             return QUESTION_TOO_LONG
         return preview(saved, now)
 
-    if telegram_reserved(db, source, account):
+    if telegram_reserved(db, source, account, managed_only=True):
         return {'ask': 'schedule'}
     prompt = question(summary, rules, snapshot, times) if account is not None else None
     # Match JavaScript string.length. Even the preview can exceed the CLI buffer.
@@ -191,9 +200,10 @@ def by_reference(db, scope, ref, account):
                       (*scope, ref, account)).fetchone()
 
 
-def same_calendar(event, calendar):
+def valid_event(event, calendar):
     return (isinstance(event, dict) and event.get('calendarId', calendar) == calendar
-            and event.get('calendar', calendar) == calendar and 'error' not in event)
+            and event.get('calendar', calendar) == calendar and 'error' not in event
+            and 'rejected' not in event and not event.get('failed'))
 
 
 def prepare_occurrence(db, key, item, now, account):
@@ -215,7 +225,7 @@ def prepare_occurrence(db, key, item, now, account):
         return {'ask': 'target'}
     event = item.get('event')
     parent = by_reference(db, key[:2], item.get('seriesRef'), account)
-    if not parent or parent[2] != 'verified' or not same_calendar(event, key[1]):
+    if not parent or parent[2] != 'verified' or not valid_event(event, key[1]):
         return {'ask': 'target'}
     series = json.loads(parent[3])
     if (series['operation'] != 'series' or not later(key[2], parent[0], account)
@@ -233,7 +243,7 @@ def prepare_occurrence(db, key, item, now, account):
         return {'ask': 'target'}
     # Include ordinary pending changes, including ones prepared before this
     # calendar was known to contain the managed master.
-    prior = db.execute("""SELECT 1 FROM operations WHERE owner=? AND calendar=? AND (
+    prior = db.execute("""SELECT 1 FROM operations WHERE owner=? AND calendar=? AND status!='failed' AND (
                         json_extract(plan,'$.eventId')=? OR json_extract(plan,'$.readbackId')=? OR
                         json_extract(plan,'$.fields.eventId')=? OR
                         (json_extract(plan,'$.series')=? AND json_extract(plan,'$.original.start')=?))""",
@@ -253,7 +263,7 @@ def readback(db, scope, plan, item):
     if 'rejected' in item or not isinstance(events, list) or len(events) != 1:
         return 'unknown'
     event = events[0]
-    if not same_calendar(event, scope[1]):
+    if not valid_event(event, scope[1]):
         return 'unknown'
     if plan['operation'] == 'series':
         target = event.get('id')

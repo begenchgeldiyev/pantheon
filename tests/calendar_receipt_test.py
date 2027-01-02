@@ -26,6 +26,9 @@ class CalendarReceiptTest(unittest.TestCase):
         self.exercise(ADMISSION)
         self.assertFalse((self.home / 'calendar').exists())
 
+    def test_named_weekday_cancellation_can_ask_once_about_a_standalone_event(self):
+        self.exercise(STANDALONE)
+
     def test_question_and_readbacks(self):
         self.exercise(WORKFLOW)
         db = sqlite3.connect(self.home / 'calendar/calendar.sqlite')
@@ -36,6 +39,7 @@ class CalendarReceiptTest(unittest.TestCase):
             ('123', 'primary', '101', 'mon', 'verified'),
             ('123', 'primary', '101', 'rest', 'verified'),
             ('123', 'primary', '105', 'skip', 'verified'),
+            ('123', 'personal', '106', 'single', 'confirm'),
         ])
 
     def test_lost_question_and_changed_conflicts_never_grant_a_write(self):
@@ -177,6 +181,37 @@ await assert.rejects(stale.tool.execute('fixture',schedule),/instruction expired
 assert.equal(questions.length,0);
 """
 
+STANDALONE = r"""
+const words='Отмени встречу в ближайший вторник';
+const tool=text(10,words);
+const event={id:'single',summary:'Встреча',start:'2027-01-12T10:00:00+07:00',end:'2027-01-12T11:00:00+07:00'};
+const direct={action:'prepare',operation:'delete',calendar,item:'single',event};
+const ask={...direct,ask:true,conflicts:[]};
+assert.ok(!('weekdayCancellation' in tool.parameters.properties));
+await reject(text(10,cancel),ask);
+await reject(text(10,'Удали ближайший вторник'),ask);
+await reject(text(10,'Отмени встречу завтра'),{...ask,weekdayCancellation:true});
+for(const args of [direct,{...direct,ask:false},{...direct,ask:true},{...ask,operation:'create'},{...ask,operation:'update'},
+  {...ask,weekdayCancellation:false},{...ask,event:{...event,recurrence:[]}},
+  {...ask,event:{...event,recurringEventId:'parent'}},{...ask,event:{...event,originalStartTime:event.start}},
+  {action:'remember',calendar,item:'rule',ambiguous:true},schedule]){
+  await reject(tool,args);
+}
+assert.deepEqual(await call(tool,ask),{request:'10',status:'confirm',questionStatus:'accepted'});
+const [reply]=questions;
+assert.match(reply.text,/Удалить «Встреча» 12\.01\.2027 10:00–11:00/);
+await call(text(10,words),ask);
+for(const other of [calendar,'personal']){
+  await call(text(10,words),{...ask,calendar:other,item:'other',event:{...event,id:'other'}});
+}
+assert.equal(questions.length,1);
+const answer=text(12,'Да',{reply});
+const confirmDelete={action:'confirm',calendar,event,conflicts:[]};
+assert.deepEqual((await call(answer,confirmDelete)).fields,{eventId:event.id});
+assert.equal((await call(answer,confirmDelete)).status,'unknown');
+"""
+
+
 WORKFLOW = r"""
 // The provider acknowledges only an ID. Verification uses a separate read.
 const events=new Map();
@@ -264,6 +299,13 @@ function instance(day){
 }
 for(const day of ['12','13','19'])events.set(instance(day).id,instance(day));
 const event=read('instance-12'), deletion={...occurrence,seriesRef:rest.receiptRef,event};
+const named='Отмени встречу в ближайший вторник';
+const standalone={id:'single',summary:'Встреча',start:event.start,end:event.end};
+const ask={action:'prepare',operation:'delete',calendar,item:'single',event:standalone,ask:true,conflicts:[]};
+for(const target of [{...standalone,id:master.id},{...standalone,extendedProperties:master.extendedProperties}]){
+  assert.equal((await call(text(105,named),{...ask,event:target})).ask,'scope');
+}
+assert.equal(questions.length,1);
 for(const [words,weekday] of [['Удали только ближайший созвон во вторник','TU'],['Отмени ближайшую среду','WE']]){
   assert.equal((await call(text(105,words),{...deletion,weekday,seriesRef:'missing'})).ask,'target');
 }
@@ -274,6 +316,8 @@ assert.equal((await call(text(105,cancel,{accountId:'other'}),deletion)).fields,
 assert.equal((await call(next.tool,{...deletion,event:instance('05')})).fields,undefined);
 const removed=await call(next.tool,deletion);
 assert.equal(removed.status,'ready');
+// Changing paths and calendars cannot spend the same instruction twice.
+await call(text(105,named),{...ask,calendar:'personal'});
 assert.deepEqual(removed.fields,{eventId:event.id});
 assert.notEqual(removed.receiptRef,rest.receiptRef);
 const readback={action:'resolve',calendar,item:'skip',receiptRef:removed.receiptRef};
@@ -285,6 +329,9 @@ assert.equal((await call(text(105,'Гермес, отмени созвон в б
 assert.deepEqual(await call(first,schedule),before);
 assert.deepEqual([...events.values()],[master,mondayMaster,{...event,status:'cancelled'},instance('13'),instance('19')]);
 assert.equal(questions.length,1);
+const other=text(106,named);
+assert.equal((await call(other,{...ask,calendar:'personal'})).questionStatus,'accepted');
+assert.equal((await call(other,renamed)).fields,undefined);
 """
 
 

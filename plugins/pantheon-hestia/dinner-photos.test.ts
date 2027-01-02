@@ -16,6 +16,7 @@ const failure='Сами фотографии прикрепить не полу�
 const links=failure+' Нажмите на название блюда.\nПаста с креветками\n'+
   'https://yandex.ru/images/search?text=pasta\nhttps://yandex.ru/images/search?text=rice';
 const bare='Дай фотографии';
+const mediaLine='MEDIA:https://images.example.org/meals/dinner.jpg';
 const six=[3,0,4,2,1,5];
 const numbered=(indices:number[])=>indices.map((i,n)=>(n+1)+'. '+dishes[i][1]).join('\n');
 const hook=(key:string)=>Reflect.get(globalThis,Symbol.for('pantheon.'+key));
@@ -195,6 +196,42 @@ async function fixture(missing:number[]=[],format:'messages'|'responses'='messag
   }
   return {turn,suggest,photos,sent,queries,research,expectChoices,askSix,history,get prompt(){return prompt}};
 }
+
+test('a raw media directive without a photo call reports a miss without fetching or posting the URL',async()=>{
+  const f=await fixture();
+  await f.turn('Покажи фото шаурмы',mediaLine);
+  expect(f.sent.map(x=>x.body.text)).toEqual(['Не получилось прикрепить фото.']);
+  expect(f.queries).toEqual([]);
+});
+
+test('media directives leave recipe text and an actual photo intact',async()=>{
+  const f=await fixture();
+  const advice='Заверни начинку в лаваш.';
+  const reply=advice+' '+mediaLine+'\nmedia: https://images.example.org/second.jpg';
+  await f.turn('Как приготовить шаурму?',reply);
+  expect(f.sent.map(x=>x.body.text)).toEqual([advice]);
+  await f.turn('Дай рецепт шаурмы с фото',reply,{op:'photo',args:{subject:'shawarma'}});
+  expect(f.sent.map(x=>x.method)).toEqual(['sendPhoto','sendMessage']);
+  expect(f.sent[1].body.text).toBe(advice);
+  await f.turn('Покажи фото шаурмы',mediaLine,{op:'photo',args:{subject:'shawarma'}});
+  await f.photos([2]);
+});
+
+test('a follow-up uses the displayed menu even if the original answer contained a media directive',async()=>{
+  const f=await fixture([],'responses');
+  const menu=numbered([2,0]);
+  await f.turn('Что на ужин?',menu+'\n'+mediaLine);
+  expect(f.sent.map(x=>x.body.text)).toEqual([menu]);
+  await f.turn(bare,mediaLine);
+  await f.photos([2,0]);
+});
+
+test('removing a media directive preserves an ordinary source link',async()=>{
+  const f=await fixture([],'messages',true);
+  const source='Рецепт на сайте https://example.org/recipe';
+  await f.turn('Где посмотреть рецепт?',mediaLine+'\n'+source);
+  expect(f.sent.map(x=>x.body.text)).toEqual([source]);
+});
 
 test('dinner list then «Дай фотографии» uploads one Commons example per dish in suggestion order',async()=>{
   const f=await fixture();

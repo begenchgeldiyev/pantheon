@@ -69,6 +69,7 @@ budget.cashback {ref,revision,recipient:ID,expected?,received?,expectedDate?,rec
 search {kind:flights/concert/hotel/series/film/food/travel/general,subjects:ключи каталога[],month?:YYYY-MM}. watch.start {criteria:как search,threshold:число или null,once:boolean,deadline,cadence?}, change {ref,revision,cadence}, stop {ref,revision}.
 На «Дай фотографии» возьми предыдущий список блюд из переписки в этой теме. Вызови photo {subjects:[ключи]} один раз, без search, ссылок, count и generate. Передай 1–6 разных ключей в исходном порядке. Для 1–3 будет по одному фото, для 4–6 инструмент сам задаст вопрос из data.question (clarify), заверши NO_REPLY. На ответ «2 и 5» или названия возьми именно выбранные блюда из этого вопроса в истории текущей темы, вызови photo с их ключами в порядке выбора. Если блюд больше шести или не все есть в каталоге, перечисли варианты из переписки и спроси, какие 1–3 показать по названию или номеру. Не подменяй блюда похожими.
 photo {subject:ключ каталога,count?:1–3,generate?:true} — приложить к ответу фото из интернета, в том числе по своей инициативе, если полезно. Для «Скинь фотографию ужина» выбери предложенное в этой теме блюдо, например fried_rice. Это пример, а не снимок вашего ужина. Если неясно, уточни. generate:true — только по прямой просьбе нарисовать, один рисунок. Подпись и источник добавятся автоматически. Если нужен только снимок, заверши NO_REPLY. Не заявляй о доставке.
+Фото прикладывай только через photo. Не пиши MEDIA: и прямые ссылки на картинки в тексте ответа. Если фото приложить не удалось, скажи об этом коротко.
 Для подбора фильмов предложи несколько названий с краткими причинами. Уточнения и отказы действуют только в этой теме, не записывай их в память. Для афиши вызови search с kind:film и ключом города из каталога, если город известен. Не передавай вкусы и отклонённые варианты.
 Для разовой проверки вызови search. В ответе опирайся только на полученные факты. Ссылки добавятся автоматически. После получения источников не вызывай инструменты.
 Каталог включает распознанные в этом вопросе страны, города и компании только для разового поиска. Выбирай по смыслу до шести ключей, не передавай личные данные. Если названия нет или оно неоднозначно, уточни город, страну или написание. Для билетов через конкретный сервис проверь открытые источники через search с направлением и ключом сервиса, даже без доступа к его форме. Не выдавай общие цены за доступный тариф сервиса. Если тариф не подтверждён, предложи сравнить на сайте авиакомпании или через Авиасейлс.
@@ -128,6 +129,13 @@ function answer(messages:Message[]) {
   const text=typeof last.content==='string'?last.content:last.content?.filter((p:any)=>p.type==='text'&&typeof p.text==='string')
     .map((p:any)=>p.text).join('\n');
   return typeof text==='string'?text.trim():'';
+}
+
+// Only the photo tool can supply an attachment. Use the same visible text
+// when reconstructing a menu from the assistant's original session history.
+function withoutMediaLinks(text:string){
+  const clean=text.replace(/`?\bMEDIA[ \t]*:[ \t]*https?:\/\/\S+/giu,'');
+  return clean===text?text:clean.trim();
 }
 
 // Keep ordinary research intact. A bare photo follow-up must never become
@@ -283,16 +291,16 @@ function photoFollowup(msg:Message,history:Message[],terms:Record<string,string>
         }
       }
     }
+    const reply=withoutMediaLinks(historyText(assistant?.content));
     if(recorded){
       choices=recorded;
     }else if(request==='ask'){
-      choices??=fromQuestion(historyText(assistant?.content));
+      choices??=fromQuestion(reply);
     }else if(request&&pending){
       // Keep the selection for a bare repeat, even after a miss. Only an
       // oversized selection leaves a question pending for another number.
       choices=request;
     }else{
-      const reply=historyText(assistant?.content);
       choices=dishList(reply,terms);
       pending=reply.startsWith(photoQuestion+'\n')&&choices&&choices.length>3?choices:undefined;
       continue;
@@ -692,6 +700,8 @@ export async function start(agent:Agent,provider:Providers,provided?:Bridge,conf
       let text=film?.text??(flight?flightReply(flight,run.evidence?.answer):run.failed??answer(event.messages));
       if(!film&&!flight&&run.evidence && (containsLink(text)||text.length>3000))
         text=run.evidence.answer;
+      const visible=withoutMediaLinks(text);
+      if(visible!==text)text=visible||(run.photos?'':'Не получилось прикрепить фото.');
       if(run.tripResult&&(flight||run.failed))text=run.tripResult+'\n\n'+text;
       // Only a legacy illustration can accompany independent model advice.
       if(run.photos){

@@ -4,7 +4,7 @@ import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {request as httpsRequest} from 'node:https';
 import type {Settings} from './bridge.ts';
-import type {DeliveryIO,Part} from './outbound.ts';
+import type {DeliveryIO,OutgoingPart} from './outbound.ts';
 import type {PublicCriteria} from './research.ts';
 
 export type Rule={subject:string;unit:'flight'|'ticket'|'night'|'stay'|'episode';currency:'RUB'|null;
@@ -152,7 +152,7 @@ export class Providers {
     await this.telegram('setMessageReaction',{chat_id:target.forum,message_id:Number(target.message),
       reaction:emoji?[{type:'emoji',emoji}]:[]},3000);
   }
-  async send(target:Parameters<DeliveryIO['send']>[0],part:Part,voice?:Buffer,photos?:Photo[]):ReturnType<DeliveryIO['send']>{
+  async send(target:Parameters<DeliveryIO['send']>[0],part:OutgoingPart,voice?:Buffer,photos?:Photo[]):ReturnType<DeliveryIO['send']>{
     const {account,forum,topic}=target;
     if(account!==this.settings.account||forum!==this.settings.forum)return 'failed';
     const body={chat_id:forum,...(topic!=='general'&&{message_thread_id:Number(topic)})};
@@ -186,7 +186,7 @@ export class Providers {
       for(const [k,v] of Object.entries(body))form.set(k,String(v));
       form.set('voice',new Blob([new Uint8Array(voice)],{type:'audio/ogg'}),'answer.ogg');
       response=await this.telegram('sendVoice',form);
-    } else response=await this.telegram('sendMessage',{...body,text:part.text});
+    } else response=await this.telegram('sendMessage',{...body,text:part.text,entities:part.entities});
     return matches(response)?{sent:response.message_id}:'unknown';
   }
 }

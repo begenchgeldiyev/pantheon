@@ -21,21 +21,26 @@ function parseRow(line:string) {
   return {cells,leading,trailing,padding};
 }
 
-export function formatTables(text:string,limit:number) {
-  if (!text.includes('|')) return text;
-  const lines = text.split('\n');
+function proseLines(lines:string[]) {
   let fence = '';
-  const rows = lines.map(line=>{
+  return lines.map(line=>{
     const trimmed = line.trim();
     // A backtick fence cannot have another backtick in its info string.
     const marker = /^(`{3,}(?=[^`]*$)|~{3,})/.exec(trimmed)?.[0];
     if (fence) {
       if (marker?.startsWith(fence) && marker === trimmed) fence = '';
-      return parseRow('');
+      return false;
     }
     if (marker) fence = marker;
-    return parseRow(marker ? '' : trimmed);
+    return !marker;
   });
+}
+
+function formatTables(text:string,limit:number) {
+  if (!text.includes('|')) return text;
+  const lines = text.split('\n');
+  const prose = proseLines(lines);
+  const rows = lines.map((line,i)=>parseRow(prose[i] ? line.trim() : ''));
 
   function startsTable(i:number,adjacent=false) {
     const width = rows[i].cells.length;
@@ -95,4 +100,33 @@ export function formatTables(text:string,limit:number) {
     if (lines[i]?.trim()) append('');
   }
   return (size <= limit ? formatted : compact).join('\n');
+}
+
+export type Bold = {type:'bold';offset:number;length:number};
+
+export function formatReply(source:string,limit:number) {
+  const table = formatTables(source,limit);
+  const entities:Bold[] = [];
+  if (!table.includes('**')) return {text:table,entities};
+
+  // Match literal code and URLs first. Only paired, single-line ** spans
+  // produce entities. Telegram uses UTF-16 offsets, as does JS String.length.
+  const inline = /(`+).*?\1|https?:\/\/\S+|(?<![\\*])\*\*(?!\s)([^*`\n]+?)(?<![\\\s])\*\*(?!\*)/gi;
+  const lines = table.split('\n');
+  const prose = proseLines(lines);
+  let text = '';
+  for (const [i,line] of lines.entries()) {
+    if (i) text += '\n';
+    let start = 0;
+    if (prose[i]) for (const match of line.matchAll(inline)) {
+      const label = match[2];
+      if (!label) continue;
+      text += line.slice(start,match.index);
+      entities.push({type:'bold',offset:text.length,length:label.length});
+      text += label;
+      start = match.index + match[0].length;
+    }
+    text += line.slice(start);
+  }
+  return {text,entities};
 }

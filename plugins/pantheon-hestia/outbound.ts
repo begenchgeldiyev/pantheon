@@ -1,8 +1,9 @@
 import {active} from './admission.ts';
 import {command,type Access,type JobRef,type Origin,type Result,type Scope,type TrustedTurn} from './contracts.ts';
-import {formatTables} from './tables.ts';
+import {formatReply,type Bold} from './formatting.ts';
 
 export type Part = {kind:'text';text:string} | {kind:'voice'|'photo';ref:string} | {kind:'reaction';emoji:string};
+export type OutgoingPart = Part & {entities?:Bold[]};
 type Source = Origin | JobRef;
 type Target = Scope & {topic:string;message?:string};
 type Route = Scope & {topic:string;epoch:number;open:boolean;current:boolean};
@@ -12,7 +13,7 @@ export type DeliveryIO = {
   claim:(source:Source,index:number,part:Part,target:Target,slot:'part'|'question')=>Promise<'claimed'|Result>;
   submit:(source:Source,index:number,part:Part,target:Target)=>Promise<boolean>;
   settle:(source:Source,index:number,outcome:Result)=>Promise<void>;
-  send:(target:Target,part:Part)=>Promise<'sent'|'failed'|'unknown'|{sent:number}>;
+  send:(target:Target,part:OutgoingPart)=>Promise<'sent'|'failed'|'unknown'|{sent:number}>;
 };
 
 const textLimit = 4096;
@@ -54,8 +55,15 @@ export async function deliver(source:Source, parts:Part[], io:DeliveryIO,slot:'p
       (parts.some(p=>p.kind==='reaction') && (parts.length !== 1 || 'scope' in source))) return denied;
   const batch = structuredClone(parts);
   const fixed = structuredClone(source);
+  // Receipts use the visible text. Only the transport gets derived formatting.
+  const formatting = new Map<Part,Bold[]>();
   if ('actor' in fixed && slot === 'part') {
-    for (const part of batch) if (part.kind === 'text') part.text = formatTables(part.text,textLimit);
+    for (const part of batch) if (part.kind === 'text') {
+      const {text,entities} = formatReply(part.text,textLimit);
+      part.text = text;
+      if (!validPart(part)) return denied;
+      if (entities.length) formatting.set(part,entities);
+    }
   }
   try {
     const target = await destination(fixed,io);
@@ -78,7 +86,8 @@ export async function deliver(source:Source, parts:Part[], io:DeliveryIO,slot:'p
         await io.settle(fixed,index,denied);
         return denied;
       }
-      const status = await io.send(target,part);
+      const entities = formatting.get(part);
+      const status = await io.send(target,entities ? {...part,entities} : part);
       messageId=typeof status==='object' && Number.isSafeInteger(status.sent) && status.sent>0?status.sent:undefined;
       const outcome:Result = status === 'sent' || messageId ? {status:'ok',data:{sent:1,...(messageId && {messageId})}} :
         status === 'failed' ? {status:'failed',data:{}} : unknown;
